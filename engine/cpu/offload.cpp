@@ -25,7 +25,7 @@
 namespace lx::cpu {
 namespace {
 
-constexpr int kMaxTopK = 8;           // the GPU kernels' bound, and the bound the expert ops hold to
+constexpr int kMaxTopK = 16;          // the GPU kernels' bound (Metis-1.7's 16 slots), and the bound the expert ops hold to
 constexpr int64_t kMaxBlock = 64;     // rows per work item at most: the stack tiles below hold this many
 constexpr int64_t kParallelBytes = int64_t{4} << 20;  // copies this size and up are split over the pool
 constexpr int64_t kCopyGrain = int64_t{1} << 20;
@@ -229,9 +229,15 @@ int plan_layer(const int32_t* ids, const float* weights, const void* latent, int
   // Hits first, so their slots carry `now` before any victim is chosen. A pair served by a prefetched slot
   // counts as a prefetch hit (the counter's meaning: pairs served from a slot a prefetch filled); the flags
   // clear once the whole step has counted them.
-  int pair_miss[LX_OFFLOAD_MAX_PAIRS];  // the index of the pair's miss, -1 for a hit
+  int pair_miss[LX_OFFLOAD_MAX_PAIRS];  // the index of the pair's miss, -1 for a hit or a null slot
   int hits = 0, prefetch_hits = 0;
   for (int p = 0; p < P; ++p) {
+    if (ids[p] < 0) {  // a null slot: neither a hit nor a miss, and no table is indexed for it
+      pair_miss[p] = -1;
+      src[p] = lx_expert_ref{};
+      fill[p] = lx_expert_ref{};
+      continue;
+    }
     const int s = st.vram_slot[base + ids[p]];
     pair_miss[p] = s >= 0 ? -1 : 0;
     if (s < 0) continue;
@@ -242,7 +248,7 @@ int plan_layer(const int32_t* ids, const float* weights, const void* latent, int
     ++hits;
   }
   for (int p = 0; p < P; ++p)
-    if (pair_miss[p] < 0) st.slot_prefetched[st.vram_slot[base + ids[p]]] = 0;
+    if (ids[p] >= 0 && pair_miss[p] < 0) st.slot_prefetched[st.vram_slot[base + ids[p]]] = 0;
 
   // The distinct missed experts, in pair order.
   int n_miss = 0;
@@ -549,8 +555,8 @@ int lx_offload_plan(const int32_t* ids, const float* weights, const void* latent
   if (!ids || !weights || !latent || !state || !src || !fill) return fail(kInvalid);
   const lx_offload_state& st = *state;
   if (!state_ok(st) || layer < 0 || layer >= st.n_layers || T * st.top_k > LX_OFFLOAD_MAX_PAIRS) return fail(kInvalid);
-  for (int p = 0; p < T * st.top_k; ++p)
-    if (ids[p] < 0 || ids[p] >= st.n_experts) return fail(kInvalid);
+  for (int p = 0; p < T * st.top_k; ++p)  // a negative id is a null slot
+    if (ids[p] >= st.n_experts) return fail(kInvalid);
   return plan_layer(ids, weights, latent, layer, st, src, fill, T);
 }
 
@@ -593,8 +599,8 @@ int lx_offload_prefetch(const int32_t* predicted, int n, int layer, lx_offload_s
   if (n < 0 || (n > 0 && !predicted) || !state || !src || !dst || !count) return fail(kInvalid);
   const lx_offload_state& st = *state;
   if (!state_ok(st) || layer < 0 || layer >= st.n_layers) return fail(kInvalid);
-  for (int j = 0; j < n; ++j)
-    if (predicted[j] < 0 || predicted[j] >= st.n_experts) return fail(kInvalid);
+  for (int j = 0; j < n; ++j)  // a negative prediction is no expert, and is skipped
+    if (predicted[j] >= st.n_experts) return fail(kInvalid);
 
   // One past the clock: the slots the last plan used belong to that plan's step, and the next plan of this
   // layer sees the prefetched slots as used now, so it keeps them.
@@ -602,12 +608,14 @@ int lx_offload_prefetch(const int32_t* predicted, int n, int layer, lx_offload_s
   const uint32_t now = *st.clock + 1u;
   // Protect what is already resident among the predictions first.
   for (int j = 0; j < n; ++j) {
+    if (predicted[j] < 0) continue;
     const int s = st.vram_slot[base + predicted[j]];
     if (s >= 0 && st.slot_stamp[s] < now) st.slot_stamp[s] = now;
   }
   int c = 0;
   for (int j = 0; j < n; ++j) {
     const int e = predicted[j];
+    if (e < 0) continue;
     if (st.vram_slot[base + e] >= 0) continue;  // resident, or claimed by an earlier prediction
     const int h = st.host_slot[base + e];
     if (h < 0) continue;

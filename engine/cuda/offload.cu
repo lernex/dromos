@@ -32,7 +32,7 @@ using bf16 = __nv_bfloat16;
 
 constexpr int kThreads = 256;  // expert kernels: 8 warps per block, a warp per row
 constexpr int kWarps = kThreads / 32;
-constexpr int kMaxTopK = 8;
+constexpr int kMaxTopK = 16;  // Metis-1.7 routes 16 slots, a null slot among them
 constexpr int kMaxChunks = 4;  // 16-byte chunks per lane held in registers: rows up to 2048 bytes
 constexpr unsigned kFull = 0xffffffffu;
 
@@ -531,10 +531,17 @@ __global__ void ox_plan(const int32_t* __restrict__ ids, const float* __restrict
   if (lane == 0) now = atomicAdd(st.clock, 1u) + 1u;
   now = __shfl_sync(kFull, now, 0);
 
-  // Hits first, so their slots carry `now` before any victim is chosen.
+  // Hits first, so their slots carry `now` before any victim is chosen. A null slot (id < 0) is neither a hit
+  // nor a miss: its refs are null, and it is not indexed into the tables.
   int hits = 0, prefetch_hits = 0;
   for (int p = lane; p < P; p += 32) {
     const int e = ids[p];
+    if (e < 0) {
+      pair_miss[p] = -1;
+      src[p] = lx_expert_ref{};
+      fill[p] = lx_expert_ref{};
+      continue;
+    }
     const int s = st.vram_slot[base + e];
     pair_miss[p] = s >= 0 ? -1 : 0;
     if (s >= 0) {
@@ -715,6 +722,7 @@ __global__ void ox_prefetch(const int32_t* __restrict__ predicted, int n, int la
   const uint32_t now = *reinterpret_cast<volatile uint32_t*>(st.clock) + 1u;
   // Protect what is already resident among the predictions first.
   for (int j = lane; j < n; j += 32) {
+    if (predicted[j] < 0) continue;  // no expert
     const int s = st.vram_slot[base + predicted[j]];
     if (s >= 0 && st.slot_stamp[s] < now) st.slot_stamp[s] = now;
   }
@@ -722,6 +730,7 @@ __global__ void ox_prefetch(const int32_t* __restrict__ predicted, int n, int la
   int c = 0;
   for (int j = 0; j < n; ++j) {
     const int e = predicted[j];
+    if (e < 0) continue;  // no expert
     if (st.vram_slot[base + e] >= 0) continue;  // resident, or claimed by an earlier prediction
     const int h = st.host_slot[base + e];
     if (h < 0) continue;
@@ -768,6 +777,11 @@ int launch_decode(const void* latent, const float* weights, const lx_expert_ref*
   lx::launch_pdl(ox_gate_up<F>, P * rows1, kThreads, 0, s, static_cast<const bf16*>(latent), src, fill, inter, L, I, top_k, rows1);
   const int rows2 = (L + kWarps - 1) / kWarps;
   const size_t smem = static_cast<size_t>(top_k) * I * sizeof(bf16);
+  // A token's intermediates sit in shared memory: past the default 48 KB the kernel opts in to the device's larger size.
+  if (smem > 48 * 1024)
+    if (cudaError_t e = cudaFuncSetAttribute(ox_down<F>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem));
+        e != cudaSuccess)
+      return static_cast<int>(e);
   lx::launch_pdl(ox_down<F>, T * rows2, kThreads, smem, s, inter, weights, src, fill, out, L, I, top_k, rows2);
   return lx::launch_status();
 }

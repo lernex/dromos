@@ -177,7 +177,7 @@ struct ExpertOffload::Device {
 
 ExpertOffload::ExpertOffload(const ExpertShape& shape, const OffloadOptions& options)
     : shape_(shape), options_(options) {
-  if (shape.n_layers <= 0 || shape.n_experts <= 0 || shape.top_k <= 0 || shape.top_k > 8)
+  if (shape.n_layers <= 0 || shape.n_experts <= 0 || shape.top_k <= 0 || shape.top_k > kOffloadMaxTopK)
     throw std::runtime_error("offload: bad expert shape");
   if (shape.type != LX_W_BF16 && shape.type != LX_W_INT8 && shape.type != LX_W_FP8)
     throw std::runtime_error("offload: experts must be BF16, INT8 or FP8");
@@ -605,8 +605,14 @@ void ExpertOffload::prefill(int layer, const int32_t* ids, const float* weights,
   check(lx_rt_copy(h_clock, d.clock, 4, LX_COPY_D2H, stream), "copy");
   check(lx_rt_stream_sync(stream), "sync");
 
+  // A null slot (id < 0) names no expert: it is in no group, and it is not counted as a pair.
   std::vector<int> count(E, 0);
-  for (int p = 0; p < P; ++p) ++count[h_ids[p]];
+  int64_t real_pairs = 0;
+  for (int p = 0; p < P; ++p)
+    if (h_ids[p] >= 0) {
+      ++count[h_ids[p]];
+      ++real_pairs;
+    }
   std::vector<int> resident, missing;
   std::vector<uint8_t> used_slot(nl, 0);
   for (int e = 0; e < E; ++e) {
@@ -679,7 +685,8 @@ void ExpertOffload::prefill(int layer, const int32_t* ids, const float* weights,
     }
     offsets[G] = pos;
     std::vector<int> fillpos(start);
-    for (int p = 0; p < P; ++p) pairs[fillpos[h_ids[p]]++] = p;
+    for (int p = 0; p < P; ++p)
+      if (h_ids[p] >= 0) pairs[fillpos[h_ids[p]]++] = p;
   }
   const int resident_groups = static_cast<int>(resident.size());
   for (int g = 0; g < G; ++g)
@@ -766,7 +773,7 @@ void ExpertOffload::prefill(int layer, const int32_t* ids, const float* weights,
     check(lx_rt_copy(d.slot_stamp + first, o_stamp, 4ll * nl, LX_COPY_H2D, stream), "copy");
     check(lx_rt_memset(d.slot_prefetched + first, 0, nl, stream), "memset");
   }
-  prefill_pairs_ += P;
+  prefill_pairs_ += static_cast<uint64_t>(real_pairs);
   prefill_staged_ += missing.size();
 }
 
@@ -809,6 +816,7 @@ void ExpertOffload::serve_job() {
     int cnt[2] = {0, 0};
     for (int j = 0; j < n; ++j) {
       if (mailbox_->token[j] != t) continue;
+      if (mailbox_->expert[j] < 0) continue;  // a null slot names no expert (the plan never posts one)
       const int id = layer * E + mailbox_->expert[j];
       const int h = host_slot_[id];
       if (h >= 0) {

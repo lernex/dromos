@@ -23,7 +23,7 @@ from conftest import close
 BF16, INT8, FP8 = 0, 1, 2
 FORMATS = {"bf16": BF16, "int8": INT8, "fp8": FP8}
 OG_BEGIN, OG_END = 1, 2
-MAX_PAIRS = 64
+MAX_PAIRS = 128  # LX_OFFLOAD_MAX_PAIRS: 8 tokens of 16 slots
 OC = 8  # counters per layer
 OC_HITS, OC_GPU, OC_CPU, OC_FILLS, OC_PREFETCHES, OC_PREFETCH_HITS, OC_CALLS = range(7)
 
@@ -564,3 +564,132 @@ def test_prefetch_then_hit(lx):
     assert c.counter(0, OC_PREFETCH_HITS) == 2 and c.counter(0, OC_PREFETCHES) == 2
     want = reference(latent, weights, c.experts[0], ids)
     close(out, want.float(), atol=1e-3 * want.abs().max().item(), rtol=1e-3)
+
+
+# ---- null slots: Metis-1.7's routing gives id -1 to a slot it did not fill (top_k up to 16) ----------
+
+
+def keep_counts(T, K):
+    """Real slots per token, cycling over a pattern that holds full, partial and all-null tokens."""
+    pattern = [0, K, 5, 1, 0, 9, K, 3]
+    return [min(pattern[t % len(pattern)], K) for t in range(T)]
+
+
+def null_routing(T, E, K, seed):
+    """Routing with null slots: token t keeps keep_counts()[t] real experts, the rest are -1 with weight 123."""
+    ids, weights = make_routing(T, E, K, seed)
+    for t, keep in enumerate(keep_counts(T, K)):
+        ids[t, keep:] = -1
+    weights[ids < 0] = 123.0  # a null slot's weight must not matter
+    return ids, weights
+
+
+@pytest.mark.parametrize("fmt", ["bf16", "fp8"])
+@pytest.mark.parametrize("T", [1, 3, 8])
+def test_experts_decode_null_slots(lx, fmt, T):
+    L, I, K, E = 512, 896, 16, 24
+    base = Experts(E, L, I, FORMATS[fmt], seed=20 + T)
+    dev, host = base.placed("cuda"), base.placed("host")
+    ids, weights = null_routing(T, E, K, seed=30 + T)
+    latent = torch.randn(T, L).to(torch.bfloat16)
+    flat = ids.view(-1)
+    want = reference(latent, weights, base, ids, skip=(flat < 0).tolist())
+    refs = []
+    for p in range(T * K):
+        e = int(flat[p])
+        refs.append(NULL_REF if e < 0 else (host if p % 2 else dev).ref(e))
+    out = torch.full((T, L), float("nan"), device="cuda")
+    lx("offload_experts", latent.cuda(), weights.cuda().contiguous(), refs_tensor(refs), None, FORMATS[fmt], out,
+       workspace(lx, T, L, I, K), T, L, I, K)
+    close(out.cpu(), want.float(), atol=1e-3 * want.abs().max().item(), rtol=1e-3)
+    for t, keep in enumerate(keep_counts(T, K)):
+        if keep == 0:  # a token of only null slots gets zeros
+            assert int(out[t].cpu().count_nonzero()) == 0
+
+
+@pytest.mark.parametrize("fmt", ["bf16", "fp8"])
+@pytest.mark.parametrize("T", [9, 40])
+def test_experts_grouped_null_slots(lx, fmt, T):
+    L, I, K, E = 512, 896, 16, 24
+    base = Experts(E, L, I, FORMATS[fmt], seed=T + 1)
+    dev, host = base.placed("cuda"), base.placed("host")
+    ids, weights = null_routing(T, E, K, seed=T + 2)
+    latent = torch.randn(T, L).to(torch.bfloat16)
+    flat = ids.view(-1).tolist()
+    want = reference(latent, weights, base, ids, skip=[x < 0 for x in flat])
+    # null slots belong to no group: their pairs are left out of the lists
+    used = sorted(set(x for x in flat if x >= 0))
+    groups, offsets, pairs = [], [0], []
+    for g, e in enumerate(used):
+        groups.append((host if g % 2 else dev).ref(e))
+        pairs += [p for p, x in enumerate(flat) if x == e]
+        offsets.append(len(pairs))
+    groups_t = refs_tensor(groups)
+    offsets_t = torch.tensor(offsets, dtype=torch.int32, device="cuda")
+    pairs_t = torch.tensor(pairs, dtype=torch.int32, device="cuda")
+    out = torch.full((T, L), float("nan"), device="cuda")
+    lx("offload_experts_grouped", latent.cuda(), weights.cuda().contiguous(), groups_t, offsets_t, pairs_t, len(used),
+       FORMATS[fmt], out, workspace(lx, T, L, I, K), T, L, I, K, OG_BEGIN | OG_END)
+    close(out.cpu(), want.float(), atol=1e-3 * want.abs().max().item(), rtol=1e-3)
+
+
+def test_plan_null_slots_are_neither_hits_nor_misses(lx):
+    c = Cache(lx, K=16)
+    L, K = c.L, c.K
+    g = torch.Generator().manual_seed(4)
+    # token 0: expert 1 (pinned) and 3 hit, 7 and 9 miss, the other slots null; token 1 is all null
+    ids = torch.tensor([[1, -1, 7, -1, 3, 9] + [-1] * (K - 6), [-1] * K], dtype=torch.int32)
+    latent = torch.randn(2, L, generator=g).to(torch.bfloat16)
+    weights = torch.softmax(torch.randn(2, K, generator=g), -1)
+    weights[ids < 0] = 123.0
+    out, src, fill = c.step(0, ids, weights, latent)
+    assert classify(src, c) == ["vram", "skip", "host", "skip", "vram", "host"] + ["skip"] * (2 * K - 6)
+    assert all(r == [0, 0, 0, 0] for p, r in enumerate(fill.tolist()) if int(ids.view(-1)[p]) < 0)
+    # the null slots counted nothing and stamped nothing: two hits, two misses, two fills, one call
+    assert c.counter(0, OC_HITS) == 2 and c.counter(0, OC_GPU) == 2 and c.counter(0, OC_CPU) == 0
+    assert c.counter(0, OC_FILLS) == 2 and c.counter(0, OC_CALLS) == 1
+    assert int(c.slot_stamp.cpu()[0]) == 0  # the pinned expert 0's slot was not used
+    resident = c.vram_expert_of(0)
+    assert resident[1] == 1 and resident[3] == 3 and resident[7] in (2, 4) and resident[9] in (2, 4)
+    assert resident[7] != resident[9]
+    want = reference(latent, weights, c.experts[0], ids, skip=(ids.view(-1) < 0).tolist())
+    close(out, want.float(), atol=1e-3 * want.abs().max().item(), rtol=1e-3)
+    assert int(out[1].cpu().count_nonzero()) == 0
+
+
+@pytest.mark.parametrize("fmt", [BF16, FP8])
+def test_cpu_lane_top16_t8_with_nulls(lx, fmt):
+    # 8 tokens of 16 slots: 128 pairs, past the old 64, with null slots and the CPU lane's share
+    c = Cache(lx, fmt=fmt, E=24, K=16, L=64, I=32)
+    c.set_policy(cpu_fraction=0.5, max_cpu=8)
+    c.cpu_first[0 * c.E + 9] = 1
+    stop = threading.Event()
+    worker = threading.Thread(target=c.cpu_worker, args=(stop,), daemon=True)
+    worker.start()
+    try:
+        ids, weights = null_routing(8, c.E, c.K, seed=52)
+        latent = torch.randn(8, c.L, generator=torch.Generator().manual_seed(53)).to(torch.bfloat16)
+        out, src, _ = c.step(0, ids, weights, latent)
+        want = reference(latent, weights, c.experts[0], ids, skip=(ids.view(-1) < 0).tolist())
+        close(out, want.float(), atol=1e-3 * want.abs().max().item(), rtol=1e-3)
+        assert int(c.error) == 0
+        assert c.counter(0, OC_CPU) > 0
+        assert all(e >= 0 for _, e in c.served)  # the CPU lane never computes a null slot
+        assert int(out[0].cpu().count_nonzero()) == 0  # token 0 has no real slot
+    finally:
+        stop.set()
+        worker.join()
+
+
+def test_prefetch_skips_null_predictions(lx):
+    c = Cache(lx)
+    psrc = torch.zeros(16 * 4, dtype=torch.int64, device="cuda")
+    pdst = torch.zeros(16 * 4, dtype=torch.int64, device="cuda")
+    count = torch.zeros(1, dtype=torch.int32, device="cuda")
+    predicted = torch.tensor([-1, 12, -1, 2, 14], dtype=torch.int32, device="cuda")  # 2 is resident, -1 is none
+    lx("offload_prefetch", predicted, 5, 0, c.state, psrc, pdst, count)
+    assert int(count) == 2
+    lx("offload_copy", psrc, pdst, count, 16, c.fmt, c.L, c.I)
+    resident = c.vram_expert_of(0)
+    assert 12 in resident and 14 in resident and 2 in resident
+    assert c.counter(0, OC_PREFETCHES) == 2

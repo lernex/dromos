@@ -14,7 +14,7 @@
 
 constant constexpr int kOxThreads = 256;
 constant constexpr int kOxSimds = kOxThreads / 32;
-constant constexpr int kOxMaxPairs = 64;  // LX_OFFLOAD_MAX_PAIRS
+constant constexpr int kOxMaxPairs = 128;  // LX_OFFLOAD_MAX_PAIRS (the mailbox's layout follows it)
 constant constexpr int kOxCounters = 8;   // LX_OFFLOAD_COUNTERS: hits, gpu, cpu, fills, prefetches, prefetch hits, calls
 
 // The GPU address of CPU address `cpu`, or null when it is null or no range holds it.
@@ -422,7 +422,7 @@ kernel void ox_plan(constant OxCacheArgs& a [[buffer(0)]], uint lane [[thread_in
   }
   simdgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
 
-  // The distinct missed experts, in pair order (lane 0; at most 64 pairs).
+  // The distinct missed experts, in pair order (lane 0; at most kOxMaxPairs pairs).
   if (lane == 0) {
     int n_miss = 0;
     for (int p = 0; p < P; ++p) {

@@ -53,6 +53,11 @@ struct ProbeOptions {
 };
 MachineProfile probe_machine(const ProbeOptions& options);
 
+// The most slots a token routes (Metis-1.7's 16, a null slot among them). A decode step of 8 tokens then has
+// LX_OFFLOAD_MAX_PAIRS pairs exactly.
+inline constexpr int kOffloadMaxTopK = 16;
+static_assert(8 * kOffloadMaxTopK <= LX_OFFLOAD_MAX_PAIRS, "a decode step's pairs must fit the mailbox");
+
 // The shape of the routed experts: n_layers stacks of n_experts experts, each gate_up [2I, L] and
 // down [L, I] in `type` (scales f32 [2I] and [L] for INT8 / FP8).
 struct ExpertShape {

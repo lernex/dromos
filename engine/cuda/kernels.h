@@ -795,7 +795,9 @@ typedef struct {
 // whose fill[p].gate_up is non-null also writes the bytes it reads (weights and scales) to fill[p]:
 // an expert read across PCIe lands in its VRAM cache slot in the same pass. latent bf16 [T, L];
 // weights f32 [T, top_k]; src, fill [T * top_k] in device memory; out f32 [T, L]. type: LX_W_BF16,
-// LX_W_INT8 or LX_W_FP8. Requires L % 16 == 0 and I % 16 == 0, top_k <= 8.
+// LX_W_INT8 or LX_W_FP8. Requires L % 16 == 0 and I % 16 == 0, top_k <= 16. A null slot (Metis-1.7's routing
+// gives id -1) is a pair whose src gate_up is null: it adds nothing whatever its weight, and a token whose
+// slots are all null gets zeros.
 // Workspace: lx_offload_workspace_bytes(T, L, I, top_k).
 LX_API int lx_offload_experts(const void* latent, const float* weights, const lx_expert_ref* src,
                               const lx_expert_ref* fill, lx_wtype type, float* out, void* workspace, int T, int L,
@@ -804,7 +806,8 @@ LX_API int lx_offload_experts(const void* latent, const float* weights, const lx
 // applies groups[g] to the pairs pairs[offsets[g] .. offsets[g + 1]) (pair index t * top_k + k).
 // groups, offsets [G + 1], pairs in device memory. A layer's groups may come in several calls (the
 // experts staged into VRAM in batches): LX_OG_BEGIN on the first clears the per-pair partial sums in
-// the workspace, LX_OG_END on the last writes out; a pair no call covered contributes zero.
+// the workspace, LX_OG_END on the last writes out; a pair no call covered contributes zero. So a null slot (id -1)
+// belongs to no group: its pair is left out, and it contributes zero.
 #define LX_OG_BEGIN 1
 #define LX_OG_END 2
 LX_API int lx_offload_experts_grouped(const void* latent, const float* weights, const lx_expert_ref* groups,
@@ -821,7 +824,8 @@ LX_API int lx_offload_copy(const lx_expert_ref* src, const lx_expert_ref* dst, c
 // in latent_rows) and rings the doorbell with the job's sequence number; the CPU writes
 // result[t, :] = sum over the job's pairs of token t of weight * expert(...) for every t < T (zeros
 // where a token has none), then sets done to the same number.
-#define LX_OFFLOAD_MAX_PAIRS 64
+// Pairs of one decode step at most: 8 tokens of 16 slots (the decode contract's T, and Metis-1.7's routing).
+#define LX_OFFLOAD_MAX_PAIRS 128
 typedef struct {
   volatile uint32_t doorbell;
   uint32_t pad0[15];
@@ -879,14 +883,16 @@ typedef struct {
 // a miss is either read across PCIe by lx_offload_experts (written into the layer's least recently
 // used dynamic slot as it is read, when fill is on and a slot is free this step) or posted to the
 // CPU lane (cold experts first, up to the policy's share; experts that are only on disk always).
+// A slot whose id is negative is a null slot: it is neither a hit nor a miss (no slot is stamped, filled or
+// claimed, nothing is posted to the CPU lane, no counter counts it), and its src and fill are null refs.
 // Writes src and fill [T * top_k] for lx_offload_experts. One warp; T * top_k <= LX_OFFLOAD_MAX_PAIRS.
 LX_API int lx_offload_plan(const int32_t* ids, const float* weights, const void* latent, int layer,
                            lx_offload_state* state, lx_expert_ref* src, lx_expert_ref* fill, int T, void* stream);
 // Adds the CPU lane's result to out [T, L] once it is done (waits on the mailbox; returns at once
 // when the plan posted no job). After a timeout it sets state->error and adds nothing.
 LX_API int lx_offload_join(lx_offload_state* state, float* out, int T, int L, void* stream);
-// Prefetch for a layer about to run: for the first n experts of predicted [n] (any order) that are
-// not in VRAM and can come from host memory, claims the layer's least recently used dynamic slots
+// Prefetch for a layer about to run: for the first n experts of predicted [n] (any order, a negative one skipped)
+// that are not in VRAM and can come from host memory, claims the layer's least recently used dynamic slots
 // (never one the layer's pinned set or another prediction holds) and writes copy jobs (src host,
 // dst VRAM, *count) for lx_offload_copy. The cache tables point at the slots at once, so the plan
 // that follows must run after the copy (a graph join), which is how the engine launches it.
