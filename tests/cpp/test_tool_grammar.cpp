@@ -216,3 +216,40 @@ TEST_CASE("the token mask allows what the state allows, and stop ids only when t
   CHECK((mask[0] & 4u) == 0);   // an empty token is never allowed
   CHECK((mask[0] & 8u) == 0);   // the stop id, before any call
 }
+
+TEST_CASE("metis-chat v2: the reasoning ends at <|think_end|>, and a call ends at <|tool_call_end|> after </function>") {
+  const ToolGrammarSpec spec{false, {{"get_weather", kWeather}}};
+  ToolGrammar g(spec, true, "<|think_end|>", "<|tool_call_end|>");
+  REQUIRE(g.accept("Let me check the weather."));
+  REQUIRE(g.accept("<|think_end|>"));
+  CHECK_FALSE(g.allows("Sure."));  // after the reasoning only a call may start
+  REQUIRE(g.accept("<|tool_call|><function=get_weather>\n<parameter=city>\nOslo\n</parameter>\n"));
+  REQUIRE(g.accept("</function>"));
+  CHECK_FALSE(g.may_end());  // the call's end marker is still due
+  CHECK_FALSE(g.allows("<|tool_call|><function=get_weather>\n"));
+  CHECK(g.allows("<|tool_call_end|>"));
+  REQUIRE(g.accept("<|tool_call_end|>"));
+  CHECK(g.may_end());
+  CHECK(g.allows("<|tool_call|><function=get_weather>\n"));  // a further call may follow
+
+  // The v1 format ends a call at </function>, with no marker after it.
+  ToolGrammar v1(spec, true);
+  REQUIRE(v1.accept("x</think>"));
+  REQUIRE(v1.accept("<|tool_call|><function=get_weather>\n<parameter=city>\nOslo\n</parameter>\n</function>"));
+  CHECK(v1.may_end());
+}
+
+TEST_CASE("metis-chat v2: the end marker is in the mask until it is written, and the stop id only after it") {
+  const ToolGrammarSpec spec{false, {{"get_weather", kWeather}}};
+  ToolGrammar g(spec, false, "<|think_end|>", "<|tool_call_end|>");
+  REQUIRE(g.accept("<|tool_call|><function=get_weather>\n<parameter=city>\nOslo\n</parameter>\n</function>"));
+  const std::vector<std::string> texts = {"<|tool_call_end|>", "<|end|>"};
+  const std::vector<int32_t> stops = {1};
+  const std::vector<uint32_t> before = g.mask(texts, stops);
+  CHECK((before[0] & 1u) != 0);  // the end marker may come
+  CHECK((before[0] & 2u) == 0);  // the output may not stop yet
+  REQUIRE(g.accept("<|tool_call_end|>"));
+  const std::vector<uint32_t> after = g.mask(texts, stops);
+  CHECK((after[0] & 1u) == 0);
+  CHECK((after[0] & 2u) != 0);
+}

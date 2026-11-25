@@ -12,8 +12,8 @@
 namespace lx::runtime {
 namespace {
 
-// The format's literal pieces (see the header).
-constexpr const char* kThinkEnd = "</think>";
+// The format's literal pieces (see the header). The reasoning's end and a call's end differ between metis-chat v1 and
+// v2; the constructor takes them.
 constexpr const char* kCallStart = "<|tool_call|><function=";
 constexpr const char* kParamOpen = "<parameter=";
 constexpr const char* kFuncClose = "</function>";
@@ -22,7 +22,7 @@ constexpr const char* kValueEnd = "\n</parameter>\n";  // what follows a value, 
 constexpr size_t kMaxProps = 64;
 
 enum class Mode : uint8_t {
-  kThink,      // reasoning: any text up to "</think>"
+  kThink,      // reasoning: any text up to the think end
   kLead,       // before a call: whitespace, then kCallStart
   kName,       // the function's name, then ">"
   kOpen,       // the newline after the function's header
@@ -31,6 +31,7 @@ enum class Mode : uint8_t {
   kPNl,        // the newline after an argument's header
   kValue,      // the argument's value (its kind decides how it is read)
   kTermLit,    // the value's end: kValueEnd
+  kCallEnd,    // metis-chat/v2: the call's end marker, after kFuncClose
   kAfterCall,  // a call is complete: another kCallStart, or the end
 };
 
@@ -122,12 +123,12 @@ bool ends_with(const std::string& s, std::string_view p) {
 
 // The longest suffix of `s` that is a proper prefix of one of the patterns. Matching across tokens
 // only ever needs this suffix, so it is also the state a mask is cached by.
-std::string tail_state(const std::string& s, std::initializer_list<const char*> patterns) {
+std::string tail_state(const std::string& s, std::initializer_list<std::string_view> patterns) {
   size_t best = 0;
-  for (const char* p : patterns) {
-    const size_t len = std::strlen(p);
+  for (std::string_view p : patterns) {
+    const size_t len = p.size();
     for (size_t k = std::min(len - 1, s.size()); k > best; --k) {
-      if (s.compare(s.size() - k, k, p, k) == 0) {
+      if (s.compare(s.size() - k, k, p.data(), k) == 0) {
         best = k;
         break;
       }
@@ -172,6 +173,8 @@ struct State {
 struct ToolGrammar::Impl {
   std::vector<Tool> tools;
   std::vector<int> names;  // tools that may be called
+  std::string think_end;   // closes the reasoning
+  std::string call_end;    // closes a call after its </function>, or "" for none
   bool thinking = true;
   State start;
   State state;
@@ -187,18 +190,20 @@ namespace {
 // work on a copy).
 class Stepper {
  public:
-  Stepper(const std::vector<Tool>& tools, const std::vector<int>& names) : tools_(tools), names_(names) {}
+  Stepper(const std::vector<Tool>& tools, const std::vector<int>& names, std::string_view think_end,
+          std::string_view call_end)
+      : tools_(tools), names_(names), think_end_(think_end), call_end_(call_end) {}
 
   bool step(State& s, unsigned char c) const {
     switch (s.mode) {
       case Mode::kThink: {
         const std::string nb = s.buf + static_cast<char>(c);
-        if (ends_with(nb, kThinkEnd)) {
+        if (ends_with(nb, think_end_)) {
           s.mode = Mode::kLead;
           s.buf.clear();
           return true;
         }
-        s.buf = tail_state(nb, {kThinkEnd});
+        s.buf = tail_state(nb, {think_end_});
         return true;
       }
       default:
@@ -224,6 +229,8 @@ class Stepper {
 
   const std::vector<Tool>& tools_;
   const std::vector<int>& names_;
+  std::string_view think_end_;
+  std::string_view call_end_;
 };
 
 bool Stepper::step_format(State& s, unsigned char c) const {
@@ -290,12 +297,22 @@ bool Stepper::step_format(State& s, unsigned char c) const {
       if (may_close && std::strncmp(kFuncClose, nb.c_str(), nb.size()) == 0) {
         s.buf = nb;
         if (s.buf.size() == std::strlen(kFuncClose)) {
-          s.mode = Mode::kAfterCall;
+          s.mode = call_end_.empty() ? Mode::kAfterCall : Mode::kCallEnd;
           s.buf.clear();
         }
         return true;
       }
       return false;
+    }
+    case Mode::kCallEnd: {
+      const std::string nb = s.buf + static_cast<char>(c);
+      if (nb.size() > call_end_.size() || call_end_.compare(0, nb.size(), nb) != 0) return false;
+      s.buf = nb;
+      if (s.buf.size() == call_end_.size()) {
+        s.mode = Mode::kAfterCall;
+        s.buf.clear();
+      }
+      return true;
     }
     case Mode::kPName: {
       const Tool& tool = tools_[s.tool];
@@ -546,8 +563,13 @@ bool Stepper::json_step(State& s, unsigned char c, const Prop& p, bool top_level
 
 }  // namespace
 
-ToolGrammar::ToolGrammar(const ToolGrammarSpec& spec, bool thinking) : impl_(std::make_unique<Impl>()) {
+ToolGrammar::ToolGrammar(const ToolGrammarSpec& spec, bool thinking, std::string_view think_end,
+                         std::string_view call_end)
+    : impl_(std::make_unique<Impl>()) {
   if (spec.tools.empty()) throw std::invalid_argument("tool_choice needs at least one tool");
+  if (think_end.empty()) throw std::invalid_argument("the reasoning's end marker cannot be empty");
+  impl_->think_end = std::string(think_end);
+  impl_->call_end = std::string(call_end);
   for (const auto& [name, schema_text] : spec.tools) {
     if (name.empty() || name.find_first_of("<>\n") != std::string::npos)
       throw std::invalid_argument("the tool name '" + name + "' cannot be called by this grammar");
@@ -633,7 +655,7 @@ ToolGrammar& ToolGrammar::operator=(ToolGrammar&&) noexcept = default;
 
 bool ToolGrammar::accept_byte(unsigned char c) {
   State next = impl_->state;
-  Stepper stepper(impl_->tools, impl_->names);
+  Stepper stepper(impl_->tools, impl_->names, impl_->think_end, impl_->call_end);
   if (!stepper.step(next, c)) return false;
   impl_->state = std::move(next);
   return true;
@@ -641,7 +663,7 @@ bool ToolGrammar::accept_byte(unsigned char c) {
 
 bool ToolGrammar::accept(std::string_view text) {
   State next = impl_->state;
-  Stepper stepper(impl_->tools, impl_->names);
+  Stepper stepper(impl_->tools, impl_->names, impl_->think_end, impl_->call_end);
   for (unsigned char c : text)
     if (!stepper.step(next, c)) return false;
   impl_->state = std::move(next);
@@ -651,7 +673,7 @@ bool ToolGrammar::accept(std::string_view text) {
 bool ToolGrammar::allows(std::string_view text) const {
   if (text.empty()) return false;
   State next = impl_->state;
-  Stepper stepper(impl_->tools, impl_->names);
+  Stepper stepper(impl_->tools, impl_->names, impl_->think_end, impl_->call_end);
   for (unsigned char c : text)
     if (!stepper.step(next, c)) return false;
   return true;

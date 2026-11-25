@@ -290,6 +290,8 @@ class BpeTokenizer final : public Tokenizer {
 
   std::vector<int32_t> stop_ids() const override { return stops_; }
 
+  ChatFormat chat_format() const override { return chat_; }
+
   // Appends the bytes of one token. False for an id outside the vocabulary (or a skipped special).
   bool append_token_bytes(int32_t id, bool skip_special, std::string& out) const {
     if (id < 0 || static_cast<size_t>(id) >= id_bytes_.size()) return false;
@@ -315,6 +317,7 @@ class BpeTokenizer final : public Tokenizer {
   std::array<bool, 256> first_byte_{};              // the first byte of some added token
   std::vector<int32_t> stops_;
   PreTokenizer pre_ = PreTokenizer::kGpt2;
+  ChatFormat chat_;
   BytePair bpe_;
 };
 
@@ -414,6 +417,9 @@ void BpeTokenizer::init(const JValue& tj, const std::string& model_dir) {
   } catch (const std::runtime_error&) {
     // no tokenizer_config.json
   }
+
+  // The reasoning and tool-call markers are the chat template's (metis-chat/v1 or v2).
+  chat_ = chat_format_of(chat_template_text(model_dir));
 }
 
 std::unique_ptr<Tokenizer> Tokenizer::load(const std::string& model_dir) {

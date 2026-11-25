@@ -13,6 +13,10 @@
 //      trailing whitespace is dropped when a call is kept.
 //   3. Special tokens that are not markup (<|fim_suffix|> and friends) are removed everywhere.
 //
+// metis-chat v2 (Metis-1.7) has the same call markup. Its reasoning ends at the special token <|think_end|> (with the
+// newline after it, as </think>\n does), and <|tool_call_end|> closes each call (its text is dropped). ChatFormat
+// (text/chat_format.h) selects the table; v1 is the default.
+//
 // Streaming emits the same text the whole-text parse gives, in pieces: trailing whitespace is
 // held until it is known whether it stays, and a call is emitted when its closing tag arrives (or
 // at finish() when the output ends inside it).
@@ -50,10 +54,21 @@ struct Literal {
   Kind kind;
 };
 
-// Longest match wins at each position. A literal that is only a prefix of the unlexed text waits
-// for more text (unless the stream has ended), so chunking never changes the result.
-const std::vector<Literal>& literals() {
-  static const std::vector<Literal> table = {
+// The Metis special tokens that carry no markup; the reference parser drops their text.
+std::vector<Literal> drop_literals() {
+  return {
+      {"<|fim_suffix|>", Kind::kDrop},
+      {"<|padding|>", Kind::kDrop},
+      {"<|endoftext|>", Kind::kDrop},
+      {"<|fim_prefix|>", Kind::kDrop},
+      {"<|fim_middle|>", Kind::kDrop},
+      {"<|tool_result|>", Kind::kDrop},
+  };
+}
+
+// metis-chat/v1 (Metis-1.6): reasoning is closed by the text "</think>".
+std::vector<Literal> v1_literals() {
+  std::vector<Literal> out = {
       {"<think>\n", Kind::kThinkStart},
       {"<think>", Kind::kThinkStart},
       {"</think>\n", Kind::kThinkEnd},
@@ -64,35 +79,52 @@ const std::vector<Literal>& literals() {
       {"<parameter=", Kind::kParamStart},
       {"</parameter>", Kind::kParamEnd},
       {">", Kind::kCloseAngle},
-      // The Metis special tokens that carry no markup; the reference parser drops their text.
-      {"<|fim_suffix|>", Kind::kDrop},
-      {"<|padding|>", Kind::kDrop},
-      {"<|endoftext|>", Kind::kDrop},
-      {"<|fim_prefix|>", Kind::kDrop},
-      {"<|fim_middle|>", Kind::kDrop},
-      {"<|tool_result|>", Kind::kDrop},
   };
-  return table;
+  for (Literal& lit : drop_literals()) out.push_back(std::move(lit));
+  return out;
 }
 
-const std::unordered_set<std::string>& proper_prefixes() {
-  static const std::unordered_set<std::string> prefixes = [] {
-    std::unordered_set<std::string> set;
-    for (const Literal& lit : literals()) {
-      for (size_t n = 1; n < lit.text.size(); ++n) set.insert(lit.text.substr(0, n));
-    }
-    return set;
-  }();
-  return prefixes;
+// metis-chat/v2 (Metis-1.7): reasoning is closed by the special token <|think_end|>, and each call by <|tool_call_end|>
+// (its text is dropped: the call is complete at </function>). The call's markup is v1's.
+std::vector<Literal> v2_literals() {
+  std::vector<Literal> out = {
+      {"<|think_start|>", Kind::kThinkStart},
+      {"<|think_end|>\n", Kind::kThinkEnd},
+      {"<|think_end|>", Kind::kThinkEnd},
+      {"<|tool_call|>", Kind::kToolStart},
+      {"<function=", Kind::kFuncPrefix},
+      {"</function>", Kind::kFuncEnd},
+      {"<parameter=", Kind::kParamStart},
+      {"</parameter>", Kind::kParamEnd},
+      {">", Kind::kCloseAngle},
+      {"<|tool_call_end|>", Kind::kDrop},
+  };
+  for (Literal& lit : drop_literals()) out.push_back(std::move(lit));
+  return out;
 }
 
-size_t longest_literal() {
-  static const size_t longest = [] {
-    size_t n = 0;
-    for (const Literal& lit : literals()) n = lit.text.size() > n ? lit.text.size() : n;
-    return n;
-  }();
-  return longest;
+// One format's literals, with what lexing needs of them. Longest match wins at each position. A literal that is only a
+// prefix of the unlexed text waits for more text (unless the stream has ended), so chunking never changes the result.
+struct Table {
+  std::vector<Literal> literals;
+  std::unordered_set<std::string> proper_prefixes;
+  size_t longest = 0;
+};
+
+Table make_table(std::vector<Literal> literals) {
+  Table t;
+  for (const Literal& lit : literals) {
+    for (size_t n = 1; n < lit.text.size(); ++n) t.proper_prefixes.insert(lit.text.substr(0, n));
+    if (lit.text.size() > t.longest) t.longest = lit.text.size();
+  }
+  t.literals = std::move(literals);
+  return t;
+}
+
+const Table& table_for(bool v2) {
+  static const Table v1 = make_table(v1_literals());
+  static const Table metis17 = make_table(v2_literals());
+  return v2 ? metis17 : v1;
 }
 
 }  // namespace
@@ -105,6 +137,7 @@ struct OutputParserState {
 
   // The stream is in the reasoning block (thinking mode, before its end).
   bool reasoning_phase = false;
+  bool v2 = false;  // metis-chat/v2's markers (ChatFormat::v2)
 
   enum class Tool : uint8_t { kContent, kPreamble, kName, kArgs, kBetween };
   Tool tool = Tool::kContent;
@@ -297,19 +330,19 @@ void on_terminal(OutputParserState& st, Kind kind, const std::string& text) {
 }
 
 void lex(OutputParserState& st, bool final_chunk) {
-  const auto& table = literals();
-  const size_t max_len = longest_literal();
+  const Table& table = table_for(st.v2);
+  const size_t max_len = table.longest;
   // Until the stream ends, only whole code points are lexed: the bytes of a character that a chunk
   // boundary splits wait in pending for the rest of it.
   const size_t limit = final_chunk ? st.pending.size() : st.pending.size() - utf8_incomplete_tail(st.pending);
   size_t pos = 0;
   while (pos < limit) {
     const std::string_view rest(st.pending.data() + pos, limit - pos);
-    if (!final_chunk && rest.size() <= max_len && proper_prefixes().count(std::string(rest)) != 0) {
+    if (!final_chunk && rest.size() <= max_len && table.proper_prefixes.count(std::string(rest)) != 0) {
       break;  // could still become a literal: wait for more text
     }
     const Literal* best = nullptr;
-    for (const Literal& lit : table) {
+    for (const Literal& lit : table.literals) {
       if (rest.size() >= lit.text.size() && rest.compare(0, lit.text.size(), lit.text) == 0 &&
           (best == nullptr || lit.text.size() > best->text.size())) {
         best = &lit;
@@ -339,8 +372,12 @@ OutputParser::Delta take(OutputParserState& st) {
 
 OutputParser::OutputParser(bool thinking) : OutputParser(thinking, std::string_view()) {}
 
-OutputParser::OutputParser(bool thinking, std::string_view tools_json) : state_(std::make_unique<OutputParserState>()) {
+OutputParser::OutputParser(bool thinking, std::string_view tools_json) : OutputParser(thinking, tools_json, ChatFormat{}) {}
+
+OutputParser::OutputParser(bool thinking, std::string_view tools_json, const ChatFormat& format)
+    : state_(std::make_unique<OutputParserState>()) {
   state_->reasoning_phase = thinking;
+  state_->v2 = format.v2;
   if (!tools_json.empty()) {
     JValue tools;
     if (json_loads(tools_json, tools) && tools.is_array()) state_->tools = std::move(tools);

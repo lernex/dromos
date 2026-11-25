@@ -23,6 +23,12 @@ inline std::string model_dir() {
   return env ? std::string(env) : std::string();
 }
 
+// The Metis-1.7 model folder from LX_TEXT_MODEL17, for the checks only its metis-chat v2 template passes.
+inline std::string model17_dir() {
+  const char* env = std::getenv("LX_TEXT_MODEL17");
+  return env ? std::string(env) : std::string();
+}
+
 // Calls fn for each non-empty line of a JSON-lines file, parsed. Returns false when the file cannot
 // be read.
 inline bool for_each_json_line(const std::string& path, const std::function<void(const JValue&)>& fn) {

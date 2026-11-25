@@ -161,4 +161,12 @@ std::string render_chat(const std::vector<Message>& messages, const ChatOptions&
   return tpl->render(variables);
 }
 
+std::string chat_template_text(const std::string& model_dir) {
+  try {
+    return template_source(model_dir);
+  } catch (const std::runtime_error&) {
+    return {};  // a folder with no chat template
+  }
+}
+
 }  // namespace lx::text

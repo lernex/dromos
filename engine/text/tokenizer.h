@@ -10,13 +10,19 @@
 #include <string_view>
 #include <vector>
 
+#include "text/chat_format.h"
+
 namespace lx::text {
 
 class Tokenizer {
  public:
-  // Reads tokenizer.json, tokenizer_config.json and generation_config.json from a model folder.
+  // Reads tokenizer.json, tokenizer_config.json and generation_config.json from a model folder, and the chat format
+  // of its template (chat_format()).
   static std::unique_ptr<Tokenizer> load(const std::string& model_dir);
   virtual ~Tokenizer() = default;
+
+  // The reasoning and tool-call markers of the folder's chat template (v1 when it has none).
+  virtual ChatFormat chat_format() const = 0;
 
   // With parse_special, added/special tokens written in the text ("<|im_start|>") become their ids.
   virtual std::vector<int32_t> encode(std::string_view text, bool parse_special = true) const = 0;
@@ -69,6 +75,9 @@ struct ChatOptions {
 // transformers' apply_chat_template(tokenize=False)). Rendered by the Jinja interpreter in jinja.h.
 std::string render_chat(const std::vector<Message>& messages, const ChatOptions& options);
 
+// The text of a model folder's chat template (chat_template.jinja, else tokenizer_config.json's), or "" when it has none.
+std::string chat_template_text(const std::string& model_dir);
+
 struct OutputParserState;  // defined in output_parser.cpp
 
 // Splits streamed model output into reasoning, visible content and tool calls, incrementally.
@@ -79,10 +88,11 @@ class OutputParser {
     std::vector<ToolCall> tool_calls;  // complete calls only
   };
   // thinking: the prompt opened a reasoning block (thinking on). Without a tools array, arguments
-  // stay strings.
+  // stay strings. The markers are those of metis-chat/v1 unless the format says otherwise.
   explicit OutputParser(bool thinking);
   // tools_json: the request's OpenAI-style tools array, used to type each argument by its schema.
   OutputParser(bool thinking, std::string_view tools_json);
+  OutputParser(bool thinking, std::string_view tools_json, const ChatFormat& format);
   ~OutputParser();
   Delta push(std::string_view text);
   Delta finish();

@@ -11,6 +11,10 @@
 // object or array is checked as JSON, not against its nested schema). The reasoning comes first in
 // thinking mode and is not constrained. A call that is started is always finished, so the output
 // always parses into the calls the schema allows.
+//
+// metis-chat/v1 closes the reasoning with the text "</think>" and ends no call with a marker; v2
+// closes the reasoning with "<|think_end|>" and each call with "<|tool_call_end|>" after its
+// </function>. The markers are the constructor's arguments.
 #pragma once
 
 #include <cstdint>
@@ -30,7 +34,10 @@ struct ToolGrammarSpec {
 class ToolGrammar {
  public:
   // Throws std::invalid_argument naming what the grammar cannot express (a schema it does not read).
-  ToolGrammar(const ToolGrammarSpec& spec, bool thinking);
+  // think_end closes the reasoning (thinking only); call_end, when not empty, closes each call after its
+  // </function>. The defaults are metis-chat/v1's.
+  ToolGrammar(const ToolGrammarSpec& spec, bool thinking, std::string_view think_end = "</think>",
+              std::string_view call_end = "");
   ~ToolGrammar();
   ToolGrammar(const ToolGrammar& other);
   ToolGrammar& operator=(const ToolGrammar& other);

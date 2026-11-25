@@ -31,7 +31,8 @@ namespace lx::runtime {
 struct JsonFormat {
   bool object = false;
   std::string schema;      // JSON text; empty when object
-  bool thinking = false;   // the reply's reasoning comes first, unconstrained, up to "</think>"
+  bool thinking = false;   // the reply's reasoning comes first, unconstrained, up to think_end
+  std::string think_end = "</think>";  // metis-chat v1's; v2 closes the reasoning with "<|think_end|>"
 };
 
 // The vocabulary as a byte trie: every token's raw bytes, for walking the grammar over all tokens.

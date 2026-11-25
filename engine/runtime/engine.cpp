@@ -345,22 +345,25 @@ uint64_t Engine::submit(GenerateRequest request, RequestCallbacks callbacks) {
     throw std::invalid_argument("stop strings need a tokenizer, and this engine has none");
   request.max_tokens = std::min(request.max_tokens, m.kv_capacity - static_cast<int>(request.prompt.size()));
 
+  // The reasoning and tool-call markers of the model's chat template: metis-chat v1 or v2 (text/chat_format.h).
+  const lx::text::ChatFormat chat = m.tokenizer ? m.tokenizer->chat_format() : lx::text::ChatFormat{};
   auto seq = std::make_shared<Sequence>();
   if (request.tool_grammar) {
     if (!m.tokenizer) throw std::invalid_argument("a tool grammar needs a tokenizer, and this engine has none");
-    seq->grammar = std::make_unique<ToolGrammar>(*request.tool_grammar, request.thinking);
+    seq->grammar = std::make_unique<ToolGrammar>(*request.tool_grammar, request.thinking, chat.think_end, chat.call_end);
   }
   seq->stop_ids = request.stop_ids;
   if (!request.ignore_eos && m.tokenizer)
     for (int32_t id : m.tokenizer->stop_ids()) seq->stop_ids.push_back(id);
   if (m.tokenizer) {
     seq->detok = m.tokenizer->stream(false);
-    seq->parser = std::make_unique<lx::text::OutputParser>(request.thinking, request.tools_json);
+    seq->parser = std::make_unique<lx::text::OutputParser>(request.thinking, request.tools_json, chat);
   }
   if (request.json) {
     if (!m.tokenizer) throw std::invalid_argument("a JSON grammar needs a tokenizer, and this engine has none");
     JsonFormat format = *request.json;
     format.thinking = request.thinking;
+    format.think_end = chat.think_end;
     seq->json = std::make_unique<JsonGrammar>(m.json_program(format), *m.vocab_index);
   }
   seq->request = std::move(request);
@@ -405,8 +408,8 @@ EngineStats Engine::stats() const {
 // The compiled schema for a format: compiled once per (thinking, schema) and shared by its requests. Throws what
 // compile_json throws for a schema it cannot express. Runs on the submitting thread.
 std::shared_ptr<JsonProgram> Engine::Impl::json_program(const JsonFormat& format) {
-  const std::string key = std::string(format.thinking ? "T" : "F") + (format.object ? "object" : "schema") + "\n" +
-                          format.schema;
+  const std::string key = std::string(format.thinking ? "T" : "F") + format.think_end + "\n" +
+                          (format.object ? "object" : "schema") + "\n" + format.schema;
   std::lock_guard<std::mutex> lock(json_mu);
   const auto found = json_programs.find(key);
   if (found != json_programs.end()) return found->second;

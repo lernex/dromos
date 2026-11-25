@@ -362,3 +362,14 @@ TEST_CASE("a clone is in the same state and advances on its own") {
   CHECK(g.accept("title"));
   CHECK(copy->mask(stops()) != g.mask(stops()));
 }
+
+TEST_CASE("the thinking prefix of metis-chat v2 ends at <|think_end|>, and </think> does not end it") {
+  const std::string schema =
+      R"({"type":"object","properties":{"a":{"type":"integer"}},"additionalProperties":false})";
+  const auto p = compile_json(JsonFormat{false, schema, true, "<|think_end|>"});
+  CHECK(complete(p, "hmm, let me think {[ ]} </think> still thinking<|think_end|>{\"a\":1}"));
+  CHECK_FALSE(complete(p, "hmm <|think_end|>{\"a\":1} x"));  // the value is {"a":1}, then nothing
+  CHECK_FALSE(complete(p, "x</think>{\"a\":1}"));            // v1's marker is reasoning text here
+  CHECK(prefix_ok(p, "one <|think_en"));                    // a partial marker is still reasoning
+  CHECK(complete(p, "<|<|think_end|>{\"a\":1}"));           // a marker's own prefix overlaps it: still found
+}

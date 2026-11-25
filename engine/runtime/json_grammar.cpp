@@ -173,7 +173,8 @@ uint32_t bump(const Node& nd, uint32_t n) {
 // needs the stack below it, yields a kPop marker instead of nothing.
 class Machine {
  public:
-  explicit Machine(const std::vector<Node>& nodes) : nodes_(nodes) {}
+  // think_end: the marker that closes a thinking reply's reasoning (metis-chat v1 "</think>", v2 "<|think_end|>").
+  Machine(const std::vector<Node>& nodes, std::string_view think_end) : nodes_(nodes), think_end_(think_end) {}
 
   void feed(const Stack& s, uint8_t c, std::vector<Stack>& out, bool local) const {
     if (s.empty()) return;
@@ -268,19 +269,20 @@ class Machine {
     feed(t, c, out, local);
   }
 
+  // The reasoning's end is matched as a prefix automaton. The state is the length n of the longest suffix of the
+  // reasoning so far that is a proper prefix of the end; that suffix is the end's first n bytes, so n alone is the state.
   void consume_think(const Stack& s, uint8_t c, std::vector<Stack>& out) const {
-    static const std::string kEnd = "</think>";
     const Frame& f = s.back();
-    std::string cand;
-    for (uint32_t i = 0; i < f.n; ++i) cand.push_back(static_cast<char>((f.mask >> (8 * i)) & 0xff));
+    std::string cand(think_end_.substr(0, f.n));
     cand.push_back(static_cast<char>(c));
-    if (cand == kEnd) {
+    if (cand.size() == think_end_.size() && think_end_ == cand) {
       out.push_back(below(s));
       return;
     }
     size_t best = 0;
-    for (size_t k = std::min<size_t>(7, cand.size()); k > 0; --k)
-      if (kEnd.compare(0, k, cand, cand.size() - k, k) == 0) {
+    const std::string_view tail_of_cand(cand);
+    for (size_t k = std::min<size_t>(think_end_.size() - 1, cand.size()); k > 0; --k)
+      if (think_end_.substr(0, k) == tail_of_cand.substr(cand.size() - k)) {
         best = k;
         break;
       }
@@ -288,8 +290,6 @@ class Machine {
     Frame& g = ns.back();
     g.n = static_cast<uint16_t>(best);
     g.mask = 0;
-    for (size_t i = 0; i < best; ++i)
-      g.mask |= static_cast<uint64_t>(static_cast<uint8_t>(cand[cand.size() - best + i])) << (8 * i);
     out.push_back(std::move(ns));
   }
 
@@ -569,6 +569,7 @@ class Machine {
   }
 
   const std::vector<Node>& nodes_;
+  std::string_view think_end_;
 };
 
 // Sets the bits of `ids` in a mask.
@@ -1141,6 +1142,7 @@ class JsonProgram {
   std::vector<jx::Node> nodes;
   int root = -1;
   bool thinking = false;
+  std::string think_end;  // closes the reasoning, when thinking
   std::vector<jx::Entry> entries;
   std::unordered_map<std::string, int> entry_ids;
   std::unordered_map<std::string, std::vector<uint32_t>> below_cache;
@@ -1149,6 +1151,8 @@ class JsonProgram {
 std::shared_ptr<JsonProgram> compile_json(const JsonFormat& format) {
   auto prog = std::make_shared<JsonProgram>();
   prog->thinking = format.thinking;
+  prog->think_end = format.think_end;
+  if (prog->thinking && prog->think_end.empty()) throw std::invalid_argument("the reasoning's end marker cannot be empty");
   lx::text::JValue doc;
   if (format.object) {
     doc.type = lx::text::JValue::Type::kObject;
@@ -1251,7 +1255,7 @@ JsonGrammar::JsonGrammar(std::shared_ptr<JsonProgram> program, const VocabIndex&
 JsonGrammar::~JsonGrammar() = default;
 
 bool JsonGrammar::accept(std::string_view bytes) {
-  const jx::Machine m(impl_->program->nodes);
+  const jx::Machine m(impl_->program->nodes, impl_->program->think_end);
   std::vector<jx::Stack> cur = impl_->configs;
   for (unsigned char c : bytes) {
     cur = jx::advance_full(m, cur, c);
@@ -1263,7 +1267,7 @@ bool JsonGrammar::accept(std::string_view bytes) {
 }
 
 bool JsonGrammar::may_end() const {
-  const jx::Machine m(impl_->program->nodes);
+  const jx::Machine m(impl_->program->nodes, impl_->program->think_end);
   return jx::may_end_configs(m, impl_->configs);
 }
 
@@ -1272,7 +1276,7 @@ const std::vector<uint32_t>& JsonGrammar::mask(const std::vector<int32_t>& stops
   if (im.cached) return im.cache;
   JsonProgram& p = *im.program;
   const VocabIndex& v = *im.vocab;
-  const jx::Machine m(p.nodes);
+  const jx::Machine m(p.nodes, p.think_end);
   im.cache.assign(v.words(), 0);
   for (const jx::Stack& cfg : im.configs) {
     if (cfg.empty()) continue;  // a complete reply consumes nothing
