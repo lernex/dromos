@@ -8,6 +8,7 @@ were checked against; see the probe in the commit that added this file). The tab
 classes the Metis pre-tokenizer regex and the Python-semantics helpers depend on:
 
   kLetter       \\p{L}: Lu Ll Lt Lm Lo
+  kMark         \\p{M}: Mn Mc Me (the Metis-1.7 pattern's letter runs are [\\p{L}\\p{M}])
   kNumber       \\p{N}: Nd Nl No
   kRegexSpace   \\s as the regex engines use it: the White_Space property
   kPySpace      str.isspace(), what str.strip() removes (it adds U+001C..U+001F)
@@ -47,6 +48,7 @@ def ranges(members):
 def main():
     cats = [unicodedata.category(chr(cp)) for cp in range(0x110000)]
     letters = [cp for cp, c in enumerate(cats) if c in ("Lu", "Ll", "Lt", "Lm", "Lo")]
+    marks = [cp for cp, c in enumerate(cats) if c in ("Mn", "Mc", "Me")]
     numbers = [cp for cp, c in enumerate(cats) if c in ("Nd", "Nl", "No")]
     regex_space = [cp for cp in range(0x110000) if regex.match(r"\s", chr(cp))]
     assert regex_space == sorted(WHITE_SPACE), "regex \\s is not the White_Space set"
@@ -74,6 +76,7 @@ def main():
         out.write("};\n\n")
 
     emit("kLetter", ranges(letters))
+    emit("kMark", ranges(marks))
     emit("kNumber", ranges(numbers))
     emit("kRegexSpace", ranges(regex_space))
     emit("kPySpace", ranges(py_space))

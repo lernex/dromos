@@ -7,6 +7,7 @@
 namespace lx::text::uni {
 
 bool is_letter(uint32_t cp);       // \p{L}
+bool is_mark(uint32_t cp);         // \p{M}
 bool is_number(uint32_t cp);       // \p{N}
 bool is_regex_space(uint32_t cp);  // \s: the White_Space property
 bool is_py_space(uint32_t cp);     // str.isspace(): the characters str.strip() removes

@@ -2,6 +2,7 @@
 // decoder, BPE model, added tokens split out first), with decode and streaming decode as
 // tokenizers implements them: the bytes of all tokens, concatenated, decoded as UTF-8 with
 // replacement.
+#include <array>
 #include <fstream>
 #include <memory>
 #include <sstream>
@@ -100,17 +101,54 @@ const JValue& require(const JValue* v, const char* what) {
   return *v;
 }
 
+// The Metis-1.7 split pattern, as tokenizer.json writes it in the Split of its pre-tokenizer sequence.
+constexpr const char* kMetis17Split =
+    R"RE('s|'t|'re|'ve|'m|'ll|'d| ?[\p{L}\p{M}]+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+)RE";
+
+bool type_is(const JValue* v, const char* type) {
+  const JValue* t = v == nullptr ? nullptr : v->get("type");
+  return t != nullptr && t->text == type;
+}
+
+// A field that is the boolean `want` (a missing field is not).
+bool flag_is(const JValue* obj, const char* field, bool want) {
+  const JValue* v = obj == nullptr ? nullptr : obj->get(field);
+  return v != nullptr && v->type == JValue::Type::kBool && v->boolean == want;
+}
+
+// The pre-tokenizer pipeline the file names: ByteLevel with its regex (Metis-1.6), or the Metis-1.7 sequence
+// Digits, Split (its pattern, Isolated), ByteLevel without a regex. Anything else is refused.
+PreTokenizer pre_tokenizer_of(const JValue& tj) {
+  const JValue* pre = tj.get("pre_tokenizer");
+  if (type_is(pre, "ByteLevel") && flag_is(pre, "use_regex", true) && flag_is(pre, "add_prefix_space", false)) {
+    return PreTokenizer::kGpt2;
+  }
+  const JValue* parts = pre == nullptr ? nullptr : pre->get("pretokenizers");
+  if (type_is(pre, "Sequence") && parts != nullptr && parts->is_array() && parts->items.size() == 3) {
+    const JValue& digits = parts->items[0];
+    const JValue& split = parts->items[1];
+    const JValue& bytes = parts->items[2];
+    const JValue* pattern = split.get("pattern");
+    const JValue* regex = pattern == nullptr ? nullptr : pattern->get("Regex");
+    const JValue* behavior = split.get("behavior");
+    if (type_is(&digits, "Digits") && flag_is(&digits, "individual_digits", true) && type_is(&split, "Split") &&
+        regex != nullptr && regex->is_string() && regex->text == kMetis17Split && behavior != nullptr &&
+        behavior->is_string() && behavior->text == "Isolated" && flag_is(&split, "invert", false) &&
+        type_is(&bytes, "ByteLevel") && flag_is(&bytes, "add_prefix_space", false) &&
+        flag_is(&bytes, "use_regex", false)) {
+      return PreTokenizer::kMetis17;
+    }
+  }
+  throw std::runtime_error(
+      "tokenizer.json: only the GPT-2 ByteLevel pre-tokenizer and the Metis-1.7 Digits, Split, ByteLevel sequence are "
+      "implemented");
+}
+
 // Only the configurations the Metis files use. Anything else is refused, not silently wrong.
 void check_supported(const JValue& tj) {
   const JValue* normalizer = tj.get("normalizer");
   if (normalizer != nullptr && !normalizer->is_null()) {
     throw std::runtime_error("tokenizer.json: normalizers are not implemented");
-  }
-  const JValue* pre = tj.get("pre_tokenizer");
-  if (pre == nullptr || pre->get("type") == nullptr || pre->get("type")->text != "ByteLevel" ||
-      pre->get("use_regex") == nullptr || !pre->get("use_regex")->boolean ||
-      pre->get("add_prefix_space")->boolean) {
-    throw std::runtime_error("tokenizer.json: only the GPT-2 ByteLevel pre-tokenizer is implemented");
   }
   const JValue* decoder = tj.get("decoder");
   if (decoder == nullptr || decoder->get("type") == nullptr || decoder->get("type")->text != "ByteLevel") {
@@ -125,6 +163,11 @@ void check_supported(const JValue& tj) {
     if (v != nullptr && !v->is_null()) {
       throw std::runtime_error(std::string("tokenizer.json: BPE option ") + field + " is not implemented");
     }
+  }
+  // byte_fallback is harmless here: a byte-level vocabulary has a token for every byte, so it never applies
+  // (the Metis-1.6 files set it). ignore_merges takes whole-word entries, which is not implemented.
+  if (flag_is(&model, "ignore_merges", true)) {
+    throw std::runtime_error("tokenizer.json: BPE option ignore_merges is not implemented");
   }
   const JValue* added = tj.get("added_tokens");
   if (added != nullptr && added->is_array()) {
@@ -191,12 +234,13 @@ class BpeTokenizer final : public Tokenizer {
       encode_plain(s, ids);
       return ids;
     }
-    // Leftmost, then longest: an added token starts with '<', which never sits inside a UTF-8 sequence.
+    // Leftmost, then longest. Only a byte that opens some added token is tried: a match has to begin
+    // with that byte.
     size_t segment = 0;
     size_t i = 0;
     while (i < s.size()) {
       const Added* best = nullptr;
-      if (s[i] == '<') {
+      if (first_byte_[static_cast<uint8_t>(s[i])]) {
         for (const Added& a : added_) {
           if (s.substr(i, a.content.size()) == a.content && (best == nullptr || a.content.size() > best->content.size())) {
             best = &a;
@@ -258,7 +302,7 @@ class BpeTokenizer final : public Tokenizer {
   void encode_plain(std::string_view s, std::vector<int32_t>& ids) const {
     if (s.empty()) return;
     std::vector<std::pair<uint32_t, uint32_t>> pieces;
-    pretokenize(s, pieces);
+    pretokenize(s, pre_, pieces);
     for (const auto& [begin, end] : pieces) {
       bpe_.encode(s.substr(begin, end - begin), ids);
     }
@@ -268,12 +312,15 @@ class BpeTokenizer final : public Tokenizer {
   std::vector<std::string> id_bytes_;               // the bytes each id decodes to
   std::vector<bool> special_;                       // per id: an added special token
   std::vector<Added> added_;
+  std::array<bool, 256> first_byte_{};              // the first byte of some added token
   std::vector<int32_t> stops_;
+  PreTokenizer pre_ = PreTokenizer::kGpt2;
   BytePair bpe_;
 };
 
 void BpeTokenizer::init(const JValue& tj, const std::string& model_dir) {
   check_supported(tj);
+  pre_ = pre_tokenizer_of(tj);
   const JValue& model = require(tj.get("model"), "model");
   const JValue& vocab = require(model.get("vocab"), "model.vocab");
   if (!vocab.is_object()) throw std::runtime_error("tokenizer.json: model.vocab is not an object");
@@ -331,6 +378,7 @@ void BpeTokenizer::init(const JValue& tj, const std::string& model_dir) {
       const JValue* special = a.get("special");
       const bool is_special_token = special != nullptr && special->boolean;
       added_.push_back(Added{content.text, id, is_special_token});
+      if (!content.text.empty()) first_byte_[static_cast<uint8_t>(content.text[0])] = true;
       if (id >= 0 && static_cast<size_t>(id) < id_bytes_.size()) {
         id_bytes_[id] = content.text;  // an added token decodes to its text
         special_[id] = is_special_token;

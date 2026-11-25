@@ -23,7 +23,7 @@ from pathlib import Path
 
 import tokenizers
 import transformers
-from transformers import AutoTokenizer
+from transformers import AutoTokenizer, PreTrainedTokenizerFast
 from tokenizers import Tokenizer as RawTokenizer
 
 SEPARATOR = "\n\x1e\n"  # tok_texts.txt: entries are joined by this (cat -A shows the 0x1E as ^^)
@@ -64,6 +64,16 @@ SPECIALS = [
     "<parameter=", "</parameter>", "<|fim_suffix", "<|fim_suffix|", "<|tool_call", "<|endoftext|><|endoftext|>",
 ]
 ALL_SPECIAL_LIKE = SPECIALS + ["<", ">", "|", "<|", "|>"]
+
+
+def load_tokenizer(model_dir):
+    """The folder's tokenizer as transformers loads it. AutoTokenizer picks the class from config.json's model_type; a
+    model_type transformers does not know (Metis-1.7's metis17) has no class there, so the tokenizer_config.json class
+    (PreTrainedTokenizerFast for every Metis folder) loads the same tokenizer.json directly."""
+    try:
+        return AutoTokenizer.from_pretrained(str(model_dir))
+    except Exception:  # transformers raises several types for an unknown model_type
+        return PreTrainedTokenizerFast.from_pretrained(str(model_dir))
 
 
 def valid_cp(rng, lo, hi):
@@ -262,7 +272,7 @@ def main():
     out_dir.mkdir(parents=True, exist_ok=True)
     rng = random.Random(args.seed)
 
-    hf = AutoTokenizer.from_pretrained(str(model_dir))
+    hf = load_tokenizer(model_dir)
     spec = json.loads((model_dir / "tokenizer.json").read_text(encoding="utf-8"))
     added_spec = spec["added_tokens"]
     spec["added_tokens"] = []

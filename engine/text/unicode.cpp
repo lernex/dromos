@@ -39,6 +39,11 @@ bool is_letter(uint32_t cp) {
   return in_ranges(kLetter, cp);
 }
 
+bool is_mark(uint32_t cp) {
+  if (cp < 0x300) return false;  // no mark below U+0300
+  return in_ranges(kMark, cp);
+}
+
 bool is_number(uint32_t cp) {
   if (cp < 0x80) return cp >= '0' && cp <= '9';
   return in_ranges(kNumber, cp);
