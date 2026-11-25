@@ -1,0 +1,268 @@
+// Metis-1.7's kernels on Metal (kernels/metis17.metal): the contracts of kernels.h's "Metis-1.7" section, as
+// engine/cuda/metis17.cu implements them. One dispatch per kernel. Every output is written by one thread, so a row's
+// bits never depend on the other rows of its step.
+#include <algorithm>
+
+#include "metal/backend.h"
+#include "metal/kernels/args.h"
+
+using namespace lx::metal;
+
+namespace {
+
+constexpr int kS = 4;            // residual streams
+constexpr int kP = 64;           // Mamba-3 head dim
+constexpr int kN = 128;          // state dims
+constexpr int kR = 32;           // rotary angles
+constexpr int kHeads = 16;       // attention heads
+constexpr int kDh = 256;         // attention head dim
+constexpr int kWindow = 128;     // the window ring
+constexpr int kMhcMaxD = 2048;   // the hyper-connection kernel: 256 threads x 8 columns
+constexpr int kMaxSlots = 16;    // routed slots per token
+constexpr int kMaxExperts = 512; // routing: 32 lanes x 16 experts
+
+// The step's arrays. A count the caller does not know (-1) gives its array an unknown extent: the range then runs to
+// the end of the buffer that holds it. The tokens, starts and has_state arrays are taken only when the kernel reads them.
+M17StepArgs step_args(void* stream, const lx_m17_step* s, int T, int n_seq, bool tokens, bool starts, bool has_state) {
+  const size_t tb = T >= 0 ? size_t(T) * 4 : kUnknownExtent;
+  const size_t sb = n_seq >= 0 ? size_t(n_seq) * 4 : kUnknownExtent;
+  M17StepArgs r{};
+  if (tokens) {
+    r.tok_seq = addr(stream, s->tok_seq, tb);
+    r.tok_pos = addr(stream, s->tok_pos, tb);
+  }
+  r.cu = addr(stream, s->cu, n_seq >= 0 ? size_t(n_seq + 1) * 4 : kUnknownExtent);
+  r.slots = addr(stream, s->slots, sb);
+  if (starts) r.start = addr(stream, s->start, sb);
+  if (has_state) r.has_state = addr(stream, s->has_state, sb);
+  return r;
+}
+
+// The cache's sizes and ring geometry; its arrays are added by the caller, for the access it makes.
+M17CacheArgs cache_shape(const lx_m17_cache* c) {
+  M17CacheArgs r{};
+  r.ring = c->ring;
+  r.raw_width = c->raw_width;
+  r.cap = c->cap;
+  r.ratio = c->ratio;
+  return r;
+}
+
+}  // namespace
+
+extern "C" {
+
+int lx_m17_mhc_read(float* streams, const float* proj, int ld_proj, const float* base, const float* alpha, int iters,
+                    const void* norm_w, float eps, void* h, lx_dtype h_dtype, float* write_out, float scale, int T, int D,
+                    void* stream) {
+  static Kernel k("m17_mhc_read");
+  if (T <= 0) return kOk;
+  if (!streams || !proj || !base || !alpha || !norm_w || !h || !write_out || D <= 0 || D > kMhcMaxD || ld_proj < 24 ||
+      !valid_dtype(h_dtype))
+    return kInvalidValue;
+  M17MhcReadArgs a{};
+  a.streams = addr_w(stream, streams, size_t(T) * kS * D * 4);
+  a.proj = addr(stream, proj, span(T, 24, ld_proj, 4));
+  a.base = addr(stream, base, 24 * 4);
+  a.alpha = addr(stream, alpha, 3 * 4);
+  a.norm_w = addr(stream, norm_w, size_t(D) * 2);
+  a.h = addr_w(stream, h, size_t(T) * D * dtype_size(h_dtype));
+  a.write_out = addr_w(stream, write_out, size_t(T) * kS * 4);
+  a.eps = eps;
+  a.scale = scale;
+  a.ld_proj = ld_proj;
+  a.iters = iters;
+  a.D = D;
+  a.h_bf16 = h_dtype == LX_BF16;
+  return k.launch(stream, a, size1(NSUInteger(T)), size1(256));
+}
+
+int lx_m17_mhc_write(float* streams, const float* write, const float* update, float* save, const float* gate,
+                     const float* src, int T, int D, void* stream) {
+  static Kernel k("m17_mhc_write");
+  if (T <= 0) return kOk;
+  if (!streams || !write || !update || (gate && !src) || D <= 0) return kInvalidValue;
+  const size_t sb = size_t(T) * kS * D * 4;
+  M17MhcWriteArgs a{};
+  a.streams = addr_w(stream, streams, sb);
+  a.write = addr(stream, write, size_t(T) * kS * 4);
+  a.update = addr(stream, update, size_t(T) * D * 4);
+  a.save = addr_w(stream, save, save ? sb : 0);
+  a.gate = addr(stream, gate, gate ? size_t(D) * 4 : 0);
+  a.src = addr(stream, src, gate ? sb : 0);
+  a.T = T;
+  a.D = D;
+  return k.launch(stream, a, size2(ceil_div(D, 256), NSUInteger(T)), size2(256, 1));
+}
+
+int lx_m17_final(const float* streams, const float* gate, const float* exit, float* out, int T, int D, void* stream) {
+  static Kernel k("m17_final");
+  if (T <= 0) return kOk;
+  if (!streams || !out || (gate && !exit) || D <= 0) return kInvalidValue;
+  M17FinalArgs a{};
+  a.streams = addr(stream, streams, size_t(T) * kS * D * 4);
+  a.gate = addr(stream, gate, gate ? size_t(D) * 4 : 0);
+  a.exit = addr(stream, exit, gate ? size_t(T) * D * 4 : 0);
+  a.out = addr_w(stream, out, size_t(T) * D * 4);
+  a.T = T;
+  a.D = D;
+  return k.launch(stream, a, size2(ceil_div(D, 256), NSUInteger(T)), size2(256, 1));
+}
+
+int lx_m17_mamba3(const float* zx, int ld_zx, const float* ctrl, int ld_ctrl, const lx_m17_mamba* params, float* angle,
+                  float* ssm, float* k, float* v, const lx_m17_step* step, int n_seq, void* out, lx_dtype out_dtype,
+                  int H, float eps, void* stream) {
+  static Kernel kern("m17_mamba3");
+  if (n_seq <= 0) return kOk;
+  if (!zx || !ctrl || !params || !angle || !ssm || !k || !v || !step || !out || H <= 0 ||
+      ld_ctrl < 2 * kN + 3 * H + kR || ld_zx < 2 * H * kP || !valid_dtype(out_dtype))
+    return kInvalidValue;
+  M17MambaArgs a{};
+  // The token rows are not counted on the ABI: their extents run to the end of their buffers.
+  a.zx = addr(stream, zx, kUnknownExtent);
+  a.ctrl = addr(stream, ctrl, kUnknownExtent);
+  a.dt_bias = addr(stream, params->dt_bias, size_t(H) * 4);
+  a.B_norm = addr(stream, params->B_norm, size_t(kN) * 2);
+  a.C_norm = addr(stream, params->C_norm, size_t(kN) * 2);
+  a.B_bias = addr(stream, params->B_bias, size_t(H) * kN * 4);
+  a.C_bias = addr(stream, params->C_bias, size_t(H) * kN * 4);
+  a.D = addr(stream, params->D, size_t(H) * 4);
+  a.gate_w = addr(stream, params->gate_w, size_t(H) * kP * 2);
+  a.angle = addr_w(stream, angle, kUnknownExtent);
+  a.ssm = addr_w(stream, ssm, kUnknownExtent);
+  a.kst = addr_w(stream, k, kUnknownExtent);
+  a.vst = addr_w(stream, v, kUnknownExtent);
+  a.cu = addr(stream, step->cu, size_t(n_seq + 1) * 4);
+  a.slots = addr(stream, step->slots, size_t(n_seq) * 4);
+  a.has_state = addr(stream, step->has_state, size_t(n_seq) * 4);
+  a.out = addr_w(stream, out, kUnknownExtent);
+  a.ld_zx = ld_zx;
+  a.ld_ctrl = ld_ctrl;
+  a.H = H;
+  a.out_bf16 = out_dtype == LX_BF16;
+  a.eps = eps;
+  return kern.launch(stream, a, size2(NSUInteger(H), NSUInteger(n_seq)), size1(256));
+}
+
+int lx_m17_attn_prep(const float* proj, int ld, const void* q_norm, const void* kv_norm, float eps, void* q_lat,
+                     void* key, int T, void* stream) {
+  static Kernel k("m17_attn_prep");
+  if (T <= 0) return kOk;
+  if (!proj || ld < 768 || !q_norm || !kv_norm || !q_lat || !key) return kInvalidValue;
+  M17PrepArgs a{};
+  a.proj = addr(stream, proj, span(T, 768, ld, 4));
+  a.q_norm = addr(stream, q_norm, 512 * 2);
+  a.kv_norm = addr(stream, kv_norm, kDh * 2);
+  a.q_lat = addr_w(stream, q_lat, size_t(T) * 512 * 2);
+  a.key = addr_w(stream, key, size_t(T) * kDh * 2);
+  a.ld = ld;
+  a.eps = eps;
+  return k.launch(stream, a, size1(NSUInteger(T)), size1(256));
+}
+
+int lx_m17_attn_pool(const float* proj, int ld, const lx_m17_cache* cache, const lx_m17_step* step, int n_seq,
+                     int max_blocks, float eps, void* stream) {
+  static Kernel k("m17_attn_pool");
+  if (n_seq <= 0 || max_blocks <= 0) return kOk;
+  if (!proj || !cache || !step || (cache->ratio != 128 && cache->ratio != 4)) return kInvalidValue;
+  M17PoolArgs a{};
+  a.proj = addr(stream, proj, kUnknownExtent);
+  a.cache = cache_shape(cache);
+  a.cache.raw = addr(stream, cache->raw, kUnknownExtent);
+  a.cache.blocks = addr_w(stream, cache->blocks, kUnknownExtent);
+  a.cache.index = addr_w(stream, cache->index, cache->index ? kUnknownExtent : 0);
+  const bool csa = cache->ratio == 4;
+  a.cache.pos_bias = addr(stream, cache->pos_bias, csa ? size_t(2) * 4 * kDh * 2 : size_t(kWindow) * kDh * 2);
+  a.cache.kv_norm = addr(stream, cache->kv_norm, size_t(kDh) * 2);
+  if (cache->index) {
+    a.cache.idx_bias = addr(stream, cache->idx_bias, size_t(2) * 4 * 64 * 2);
+    a.cache.idx_norm = addr(stream, cache->idx_norm, size_t(64) * 2);
+  }
+  a.step = step_args(stream, step, -1, n_seq, false, true, false);
+  a.ld = ld;
+  a.eps = eps;
+  return k.launch(stream, a, size2(NSUInteger(n_seq), NSUInteger(max_blocks)), size1(256));
+}
+
+int lx_m17_attention(const float* qfull, const void* q_head_norm, float eps, const void* key, const lx_m17_cache* cache,
+                     const float* sink, const float* rope, int horizon, const int32_t* selected, int top_k,
+                     const lx_m17_step* step, float* out, int T, void* stream) {
+  static Kernel k("m17_attention");
+  if (T <= 0) return kOk;
+  if (!qfull || !q_head_norm || !key || !cache || !sink || !rope || !step || !out) return kInvalidValue;
+  M17AttnArgs a{};
+  a.qfull = addr(stream, qfull, size_t(T) * kHeads * kDh * 4);
+  a.q_head_norm = addr(stream, q_head_norm, size_t(kDh) * 2);
+  a.key = addr(stream, key, size_t(T) * kDh * 2);
+  a.sink = addr(stream, sink, size_t(kHeads) * 4);
+  a.rope = addr(stream, rope, 64 * 4);
+  // A non-null selected is taken even at top_k 0: the kernel's test for it is the presence of the array.
+  a.selected = addr(stream, selected, size_t(T) * size_t(std::max(top_k, 0)) * 4);
+  a.out = addr_w(stream, out, size_t(T) * kHeads * kDh * 4);
+  a.cache = cache_shape(cache);
+  a.cache.window = addr(stream, cache->window, kUnknownExtent);
+  a.cache.blocks = addr(stream, cache->blocks, kUnknownExtent);
+  a.step = step_args(stream, step, T, -1, true, true, false);
+  a.horizon = horizon;
+  a.top_k = top_k;
+  a.eps = eps;
+  return k.launch(stream, a, size1(NSUInteger(T)), size1(512));
+}
+
+int lx_m17_attn_store(const float* proj, int ld, const void* key, const lx_m17_cache* cache, const lx_m17_step* step,
+                      int T, void* stream) {
+  static Kernel k("m17_attn_store");
+  if (T <= 0) return kOk;
+  if (!proj || !key || !cache || !step) return kInvalidValue;
+  M17StoreArgs a{};
+  a.proj = addr(stream, proj, span(T, 768 + cache->raw_width, ld, 4));
+  a.key = addr(stream, key, size_t(T) * kDh * 2);
+  a.cache = cache_shape(cache);
+  a.cache.window = addr_w(stream, cache->window, kUnknownExtent);
+  a.cache.raw = addr_w(stream, cache->raw, kUnknownExtent);
+  a.step = step_args(stream, step, T, -1, true, true, false);
+  a.ld = ld;
+  return k.launch(stream, a, size1(NSUInteger(T)), size1(256));
+}
+
+int lx_m17_route(const float* logits, int ld, const float* bias, int32_t* ids, float* weights, int T, int E, int slots,
+                 int top_k, float null_bias, void* stream) {
+  static Kernel k("m17_route");
+  if (T <= 0) return kOk;
+  if (!logits || !bias || !ids || !weights || E <= 0 || E > kMaxExperts || slots < top_k || slots > kMaxSlots ||
+      top_k < 1 || ld < E + (slots > top_k ? 1 : 0))
+    return kInvalidValue;
+  const bool has_null = slots > top_k;
+  M17RouteArgs a{};
+  a.logits = addr(stream, logits, span(T, E + (has_null ? 1 : 0), ld, 4));
+  a.bias = addr(stream, bias, size_t(E) * 4);
+  a.ids = addr_w(stream, ids, size_t(T) * slots * 4);
+  a.weights = addr_w(stream, weights, size_t(T) * slots * 4);
+  a.ld = ld;
+  a.T = T;
+  a.E = E;
+  a.slots = slots;
+  a.top_k = top_k;
+  a.null_bias = null_bias;
+  return k.launch(stream, a, size1(ceil_div(T, 8)), size1(256));
+}
+
+int lx_m17_engram(void* h, lx_dtype h_dtype, const float* kv, int ld_kv, const void* qw, const void* kw, float eps, int T,
+                  int D, void* stream) {
+  static Kernel k("m17_engram");
+  if (T <= 0) return kOk;
+  if (!h || !kv || !qw || !kw || D <= 0 || ld_kv < 2 * D || !valid_dtype(h_dtype)) return kInvalidValue;
+  M17EngramArgs a{};
+  a.h = addr_w(stream, h, size_t(T) * D * dtype_size(h_dtype));
+  a.kv = addr(stream, kv, span(T, 2 * D, ld_kv, 4));
+  a.qw = addr(stream, qw, size_t(D) * 2);
+  a.kw = addr(stream, kw, size_t(D) * 2);
+  a.ld_kv = ld_kv;
+  a.T = T;
+  a.D = D;
+  a.h_bf16 = h_dtype == LX_BF16;
+  a.eps = eps;
+  return k.launch(stream, a, size1(NSUInteger(T)), size1(256));
+}
+
+}  // extern "C"

@@ -324,7 +324,8 @@ int lx_moe_experts_grouped(const void* latent, const int32_t* ids, const float* 
   if (int e = launch_gemm(af, down->type, 2, stream, b, size2(ceil_div(L, kTileN), NSUInteger(g.max_tiles))))
     return e;
 
-  CombineArgs c{addr(stream, ws + g.rows, size_t(P) * L * 4), addr_w(stream, out, size_t(T) * L * 4), T, L, top_k};
+  CombineArgs c{addr(stream, ws + g.rows, size_t(P) * L * 4), addr_w(stream, out, size_t(T) * L * 4),
+                addr(stream, ids, size_t(P) * 4), T, L, top_k};
   return combine_k.launch(stream, c, size2(ceil_div(L, 64), NSUInteger(T)), size2(64, 1));
 }
 
@@ -333,7 +334,7 @@ int lx_moe_experts_grouped(const void* latent, const int32_t* ids, const float* 
 int lx_moe_experts_bf16x(const void* latent, const int32_t* ids, const float* weights, const void* gate_up,
                          const void* down, float* out, void* workspace, int T, int L, int I, int top_k, void* stream) {
   if (T <= 0) return kOk;
-  if (L <= 0 || I <= 0 || top_k < 1 || top_k > 8 || !latent || !ids || !weights || !out || !workspace) return kInvalidValue;
+  if (L <= 0 || I <= 0 || top_k < 1 || top_k > 16 || !latent || !ids || !weights || !out || !workspace) return kInvalidValue;
   const lx_weight gu{LX_W_BF16X, gate_up, nullptr, 1.0f, nullptr};
   const lx_weight dn{LX_W_BF16X, down, nullptr, 1.0f, nullptr};
   if (!valid_stack(&gu, 2 * I, L) || !valid_stack(&dn, L, I)) return kInvalidValue;
@@ -345,7 +346,7 @@ int lx_moe_experts_decode_bf16(const void* latent, const int32_t* ids, const flo
                                const void* down, float* out, void* workspace, int T, int L, int I, int top_k,
                                void* stream) {
   if (T <= 0) return kOk;
-  if (L <= 0 || I <= 0 || top_k < 1 || top_k > 8 || !latent || !ids || !weights || !out || !workspace) return kInvalidValue;
+  if (L <= 0 || I <= 0 || top_k < 1 || top_k > 16 || !latent || !ids || !weights || !out || !workspace) return kInvalidValue;
   const lx_weight gu{LX_W_BF16, gate_up, nullptr, 1.0f, nullptr};
   const lx_weight dn{LX_W_BF16, down, nullptr, 1.0f, nullptr};
   if (!valid_stack(&gu, 2 * I, L) || !valid_stack(&dn, L, I)) return kInvalidValue;

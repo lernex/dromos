@@ -94,9 +94,15 @@ constant constexpr int kBatch = 8;       // pairs per stage-1 batch
 constant constexpr int kExpertRows = 2;  // intermediate columns (stage 1) or output rows (stage 2) per simdgroup
 constant constexpr int kExpertGroups = 4;
 
+// A null slot (id < 0) has no expert: no rank, no chain. expert_up leaves it alone.
 kernel void expert_links(constant LinkArgs& a [[buffer(0)]], uint p [[thread_position_in_grid]]) {
   if (int(p) >= a.P) return;
   const int e = a.ids[p];
+  if (e < 0) {
+    a.links[p] = -1;
+    a.links[a.P + p] = -1;
+    return;
+  }
   int rank = 0, next = -1;
   for (int q = 0; q < a.P; ++q) {
     if (a.ids[q] != e) continue;
@@ -123,7 +129,7 @@ kernel void expert_up(constant ExpertUpArgs& a [[buffer(0)]], uint2 tg [[threadg
                       uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
   constexpr int R = kExpertRows;
   const int p = tg.y, P = a.P, I = a.I, L = a.L;
-  if (a.links[p] % kBatch != 0) return;
+  if (a.ids[p] < 0 || a.links[p] % kBatch != 0) return;  // a null slot runs no expert
   const int i0 = (int(tg.x) * kExpertGroups + int(sg)) * R;
   if (i0 >= I) return;  // no barriers in this kernel
 
@@ -187,6 +193,7 @@ kernel void expert_down(constant ExpertDownArgs& a [[buffer(0)]], uint2 tg [[thr
   for (int r = 0; r < R; ++r) tot[r] = 0.0f;
   for (int k = 0; k < a.top_k; ++k) {
     const long p = long(t) * a.top_k + k;
+    if (a.ids[p] < 0) continue;  // a null slot adds nothing
     const device uchar* data;
     const device uchar* scale;
     float global;
@@ -238,7 +245,10 @@ kernel void moe_group(constant GroupArgs& a [[buffer(0)]], threadgroup int* sh [
   threadgroup int* chunk = sh + 2 * E;
   for (int e = tid; e < E; e += threads) atomic_store_explicit(&counts[e], 0, memory_order_relaxed);
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  for (int p = tid; p < P; p += threads) atomic_fetch_add_explicit(&counts[a.ids[p]], 1, memory_order_relaxed);
+  for (int p = tid; p < P; p += threads) {
+    const int e = a.ids[p];
+    if (e >= 0) atomic_fetch_add_explicit(&counts[e], 1, memory_order_relaxed);  // a null slot has no expert
+  }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (tid == 0) {
     int at = 0, tiles = 0;
@@ -276,11 +286,15 @@ kernel void moe_group(constant GroupArgs& a [[buffer(0)]], threadgroup int* sh [
   }
 }
 
-// out[t, l] = sum_k rows[t * top_k + k, l], k in order.
+// out[t, l] = sum_k rows[t * top_k + k, l], k in order. A null slot's row was never written: it is skipped.
 kernel void moe_combine(constant CombineArgs& a [[buffer(0)]], uint2 gid [[thread_position_in_grid]]) {
   const int l = gid.x, t = gid.y;
   if (l >= a.L || t >= a.T) return;
   float acc = 0.0f;
-  for (int k = 0; k < a.top_k; ++k) acc += a.rows[(long(t) * a.top_k + k) * a.L + l];
+  for (int k = 0; k < a.top_k; ++k) {
+    const long p = long(t) * a.top_k + k;
+    if (a.ids[p] < 0) continue;
+    acc += a.rows[p * a.L + l];
+  }
   a.out[long(t) * a.L + l] = acc;
 }

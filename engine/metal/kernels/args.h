@@ -283,6 +283,7 @@ struct GroupArgs {
 struct CombineArgs {
   LX_CPTR(float) rows;  // [P, L] per-pair down outputs, already weighted
   LX_PTR(float) out;    // [T, L]
+  LX_CPTR(int) ids;     // [T, top_k]: a null slot (id < 0) has no row and adds nothing
   int T, L, top_k;
 };
 
@@ -580,4 +581,128 @@ struct OxProbeArgs {
   LX_CPTR(uint4) src;
   LX_PTR(ulong) sink;
   lx_i64 n;  // 16-byte loads
+};
+
+// ---- Metis-1.7 (metis17.metal) -----------------------------------------------------------------
+// The step's token and sequence facts (lx_m17_step): tok_seq / tok_pos per token, cu / slots / start / has_state per
+// sequence. A null pointer is a field the kernel does not read.
+struct M17StepArgs {
+  LX_CPTR(int) tok_seq;
+  LX_CPTR(int) tok_pos;
+  LX_CPTR(int) cu;
+  LX_CPTR(int) slots;
+  LX_CPTR(int) start;
+  LX_CPTR(int) has_state;
+};
+// The attention cache of one layer and pass (lx_m17_cache). A null index is HCA's (no indexer keys).
+struct M17CacheArgs {
+  LX_PTR(ushort) window;
+  LX_PTR(float) raw;
+  LX_PTR(ushort) blocks;
+  LX_PTR(ushort) index;
+  LX_CPTR(ushort) pos_bias;
+  LX_CPTR(ushort) kv_norm;
+  LX_CPTR(ushort) idx_bias;
+  LX_CPTR(ushort) idx_norm;
+  int ring, raw_width, cap, ratio;
+};
+struct M17MhcReadArgs {
+  LX_PTR(float) streams;
+  LX_CPTR(float) proj;
+  LX_CPTR(float) base;
+  LX_CPTR(float) alpha;
+  LX_CPTR(ushort) norm_w;
+  LX_PTR(void) h;
+  LX_PTR(float) write_out;
+  float eps, scale;
+  int ld_proj, iters, D, h_bf16;
+};
+struct M17MhcWriteArgs {
+  LX_PTR(float) streams;
+  LX_CPTR(float) write;
+  LX_CPTR(float) update;
+  LX_PTR(float) save;
+  LX_CPTR(float) gate;
+  LX_CPTR(float) src;
+  int T, D;
+};
+struct M17FinalArgs {
+  LX_CPTR(float) streams;
+  LX_CPTR(float) gate;
+  LX_CPTR(float) exit;
+  LX_PTR(float) out;
+  int T, D;
+};
+struct M17MambaArgs {
+  LX_CPTR(float) zx;
+  LX_CPTR(float) ctrl;
+  LX_CPTR(float) dt_bias;
+  LX_CPTR(ushort) B_norm;
+  LX_CPTR(ushort) C_norm;
+  LX_CPTR(float) B_bias;
+  LX_CPTR(float) C_bias;
+  LX_CPTR(float) D;
+  LX_CPTR(ushort) gate_w;
+  LX_PTR(float) angle;
+  LX_PTR(float) ssm;
+  LX_PTR(float) kst;
+  LX_PTR(float) vst;
+  LX_CPTR(int) cu;
+  LX_CPTR(int) slots;
+  LX_CPTR(int) has_state;
+  LX_PTR(void) out;
+  int ld_zx, ld_ctrl, H, out_bf16;
+  float eps;
+};
+struct M17PrepArgs {
+  LX_CPTR(float) proj;
+  LX_CPTR(ushort) q_norm;
+  LX_CPTR(ushort) kv_norm;
+  LX_PTR(ushort) q_lat;
+  LX_PTR(ushort) key;
+  int ld;
+  float eps;
+};
+struct M17PoolArgs {
+  LX_CPTR(float) proj;
+  M17CacheArgs cache;
+  M17StepArgs step;
+  int ld;
+  float eps;
+};
+struct M17AttnArgs {
+  LX_CPTR(float) qfull;
+  LX_CPTR(ushort) q_head_norm;
+  LX_CPTR(ushort) key;
+  LX_CPTR(float) sink;
+  LX_CPTR(float) rope;
+  LX_CPTR(int) selected;
+  LX_PTR(float) out;
+  M17CacheArgs cache;
+  M17StepArgs step;
+  int horizon, top_k;
+  float eps;
+};
+struct M17StoreArgs {
+  LX_CPTR(float) proj;
+  LX_CPTR(ushort) key;
+  M17CacheArgs cache;
+  M17StepArgs step;
+  int ld;
+};
+struct M17RouteArgs {
+  LX_CPTR(float) logits;
+  LX_CPTR(float) bias;
+  LX_PTR(int) ids;
+  LX_PTR(float) weights;
+  int ld, T, E, slots, top_k;
+  float null_bias;
+};
+struct M17EngramArgs {
+  LX_PTR(void) h;
+  LX_CPTR(float) kv;
+  LX_CPTR(ushort) qw;
+  LX_CPTR(ushort) kw;
+  int ld_kv, T, D, h_bf16;
+  float eps;
 };
