@@ -392,19 +392,25 @@ def route_reference(logits, bias, slots, top_k, null_bias, E):
     return ids, c / mass[:, None]
 
 
-@pytest.mark.parametrize("T,slots,top_k,null_bias", [(1, 8, 8, 0.0), (37, 8, 8, 0.0), (5, 16, 8, 0.0), (300, 16, 8, 0.05)])
-def test_route(lx, T, slots, top_k, null_bias):
+@pytest.mark.parametrize(
+    "T,slots,top_k,width,null_bias",
+    [(1, 8, 8, 8, 0.0), (37, 8, 8, 8, 0.0), (5, 16, 8, 16, 0.0), (300, 16, 8, 16, 0.05), (3, 8, 8, 16, 0.0),
+     (70, 8, 8, 16, 0.0)],
+)
+def test_route(lx, T, slots, top_k, width, null_bias):
     E = 320
     g = torch.Generator(DEVICE).manual_seed(T + slots)
     logits = torch.randn(T, E + 1, device=DEVICE, generator=g) * 2
     logits[:, E] = torch.randn(T, device=DEVICE, generator=g) * 0.3 + 3.5  # a strong null: some slots are null
     bias = torch.randn(E, device=DEVICE, generator=g) * 0.05
-    ids = torch.empty(T, slots, dtype=torch.int32, device=DEVICE)
-    w = torch.empty(T, slots, device=DEVICE)
-    lx("m17_route", logits, E + 1, bias, ids, w, T, E, slots, top_k, null_bias)
+    # rows wider than the slots (the offload runtime's 16): the columns past the slots must come back null
+    ids = torch.full((T, width), 7, dtype=torch.int32, device=DEVICE)
+    w = torch.full((T, width), 9.0, device=DEVICE)
+    lx("m17_route", logits, E + 1, bias, ids, w, T, E, slots, top_k, width, null_bias)
     want_ids, want_w = route_reference(logits, bias, slots, top_k, null_bias, E)
-    assert torch.equal(ids.long(), want_ids), "the routed ids differ"
-    close(w, want_w, atol=1e-6, rtol=1e-5)
+    assert torch.equal(ids[:, :slots].long(), want_ids), "the routed ids differ"
+    close(w[:, :slots], want_w, atol=1e-6, rtol=1e-5)
+    assert (ids[:, slots:] == -1).all() and (w[:, slots:] == 0).all(), "the columns past the slots are not null"
     if slots > top_k:
         assert (ids < 0).any(), "the test means to cover null slots"
 

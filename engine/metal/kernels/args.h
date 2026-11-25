@@ -695,7 +695,7 @@ struct M17RouteArgs {
   LX_CPTR(float) bias;
   LX_PTR(int) ids;
   LX_PTR(float) weights;
-  int ld, T, E, slots, top_k;
+  int ld, T, E, slots, top_k, width;
   float null_bias;
 };
 struct M17EngramArgs {

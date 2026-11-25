@@ -141,7 +141,9 @@ std::unique_ptr<OffloadedModel> OffloadedModel::load(const std::filesystem::path
   m->notes_.push_back(std::string("dense weights: ") + format_name(dense.target));
 
   // Experts, in the plan's format: the offload kernels read BF16, INT8 and FP8 (an expert with its per-row scales).
-  const std::string first = "layers.0.moe.local_experts.gate_up.weight";
+  // Metis-1.7 names its expert stacks without the ".weight" suffix (docs/METIS17.md).
+  const std::string suffix = c.metis17 ? "" : ".weight";
+  const std::string first = "layers.0.moe.local_experts.gate_up" + suffix;
   const TensorInfo* g0 = m->set_.find(first);
   if (!g0) throw std::runtime_error("no routed experts in the checkpoint");
   const lx_wtype stored = stored_format(g0->dtype);
@@ -154,7 +156,8 @@ std::unique_ptr<OffloadedModel> OffloadedModel::load(const std::filesystem::path
   ExpertShape shape;
   shape.n_layers = c.num_hidden_layers;
   shape.n_experts = c.n_routed_experts;
-  shape.top_k = c.num_experts_per_tok;
+  // Metis-1.7 routes 16 slots in its second pass, some of them null, and the model hands both passes over 16 wide.
+  shape.top_k = c.metis17 ? c.m17.expert_slots : c.num_experts_per_tok;
   shape.L = c.latent_dim;
   shape.I = c.expert_intermediate_size;
   shape.type = target;
@@ -170,8 +173,8 @@ std::unique_ptr<OffloadedModel> OffloadedModel::load(const std::filesystem::path
   const int E = shape.n_experts, I = shape.I, L = shape.L;
   for (int l = 0; l < shape.n_layers; ++l) {
     const std::string p = "layers." + std::to_string(l) + ".moe.local_experts.";
-    const TensorInfo* gu = m->set_.find(p + "gate_up.weight");
-    const TensorInfo* dn = m->set_.find(p + "down.weight");
+    const TensorInfo* gu = m->set_.find(p + "gate_up" + suffix);
+    const TensorInfo* dn = m->set_.find(p + "down" + suffix);
     if (!gu || !dn) throw std::runtime_error("missing experts of layer " + std::to_string(l));
     if (gu->shape != std::vector<int64_t>{E, 2 * I, L} || dn->shape != std::vector<int64_t>{E, L, I})
       throw std::runtime_error("experts of layer " + std::to_string(l) + " have an unexpected shape");

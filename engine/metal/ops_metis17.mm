@@ -226,23 +226,24 @@ int lx_m17_attn_store(const float* proj, int ld, const void* key, const lx_m17_c
 }
 
 int lx_m17_route(const float* logits, int ld, const float* bias, int32_t* ids, float* weights, int T, int E, int slots,
-                 int top_k, float null_bias, void* stream) {
+                 int top_k, int width, float null_bias, void* stream) {
   static Kernel k("m17_route");
   if (T <= 0) return kOk;
-  if (!logits || !bias || !ids || !weights || E <= 0 || E > kMaxExperts || slots < top_k || slots > kMaxSlots ||
-      top_k < 1 || ld < E + (slots > top_k ? 1 : 0))
+  if (!logits || !bias || !ids || !weights || E <= 0 || E > kMaxExperts || slots < top_k || width < slots ||
+      width > kMaxSlots || top_k < 1 || ld < E + (slots > top_k ? 1 : 0))
     return kInvalidValue;
   const bool has_null = slots > top_k;
   M17RouteArgs a{};
   a.logits = addr(stream, logits, span(T, E + (has_null ? 1 : 0), ld, 4));
   a.bias = addr(stream, bias, size_t(E) * 4);
-  a.ids = addr_w(stream, ids, size_t(T) * slots * 4);
-  a.weights = addr_w(stream, weights, size_t(T) * slots * 4);
+  a.ids = addr_w(stream, ids, size_t(T) * width * 4);
+  a.weights = addr_w(stream, weights, size_t(T) * width * 4);
   a.ld = ld;
   a.T = T;
   a.E = E;
   a.slots = slots;
   a.top_k = top_k;
+  a.width = width;
   a.null_bias = null_bias;
   return k.launch(stream, a, size1(ceil_div(T, 8)), size1(256));
 }

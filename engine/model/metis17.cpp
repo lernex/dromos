@@ -874,9 +874,13 @@ void moe(Impl& m, const Impl::Layer& layer, int l, int pass, int T, void* s) {
   linear(m, layer.latent_down, m.h, LX_BF16, D, m.lat, LX_F32, Lat, T, s);
   LX_CHECK(lx_rmsnorm(m.lat, LX_F32, layer.latent_norm, m.latent, LX_BF16, T, Lat, m.eps, s));
   linear(m, layer.router[pass], m.h, LX_BF16, D, m.rlog, LX_F32, E + 1, T, s);
+  // The offload runtime reads every pass 16 wide (pass 0's last 8 slots null); the resident kernels take each pass's
+  // own width.
   const int slots = pass == 0 ? m.K0 : m.Slots;
-  LX_CHECK(lx_m17_route(m.rlog, E + 1, layer.sel_bias[pass], m.ids, m.rw, T, E, slots, m.K0, layer.null_bias, s));
-  routed_experts(m, layer, l, T, slots, s);
+  const int width = m.offload ? m.Slots : slots;
+  LX_CHECK(lx_m17_route(m.rlog, E + 1, layer.sel_bias[pass], m.ids, m.rw, T, E, slots, m.K0, width, layer.null_bias,
+                        s));
+  routed_experts(m, layer, l, T, width, s);
   linear(m, layer.latent_up, m.routed, LX_F32, Lat, m.update, LX_F32, D, T, s);
   linear(m, layer.shared_gu, m.h, LX_BF16, D, m.sgu, LX_F32, 2 * m.Ish, T, s);
   LX_CHECK(lx_silu_mul(m.sgu, 2 * m.Ish, m.sact, LX_BF16, T, m.Ish, s));

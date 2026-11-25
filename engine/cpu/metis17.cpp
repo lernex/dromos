@@ -448,12 +448,12 @@ int lx_m17_attn_store(const float* proj, int ld, const void* key, const lx_m17_c
 }
 
 int lx_m17_route(const float* logits, int ld, const float* bias, int32_t* ids, float* weights, int T, int E, int slots,
-                 int top_k, float null_bias, void* stream) {
+                 int top_k, int width, float null_bias, void* stream) {
   LX_PROFILE("m17_route");
   (void)stream;
   if (T <= 0) return kOk;
-  if (!logits || !bias || !ids || !weights || E <= 0 || E > 512 || slots < top_k || slots > kMaxSlots || top_k < 1 ||
-      ld < E + (slots > top_k ? 1 : 0))
+  if (!logits || !bias || !ids || !weights || E <= 0 || E > 512 || slots < top_k || width < slots ||
+      width > kMaxSlots || top_k < 1 || ld < E + (slots > top_k ? 1 : 0))
     return fail(kInvalid);
   parallel_for(T, grain(T), [&](int64_t t0, int64_t t1) {
     float sig[513], score[512];
@@ -473,8 +473,12 @@ int lx_m17_route(const float* logits, int ld, const float* bias, int32_t* ids, f
         }
         pick[k] = best;
       }
-      int32_t* id = ids + t * slots;
-      float* w = weights + t * slots;
+      int32_t* id = ids + t * width;
+      float* w = weights + t * width;
+      for (int k = slots; k < width; ++k) {
+        id[k] = -1;
+        w[k] = 0.0f;
+      }
       if (slots == top_k) {
         float sum = 0;
         for (int k = 0; k < slots; ++k) sum += sig[pick[k]];

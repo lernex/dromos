@@ -579,8 +579,12 @@ kernel void m17_route(constant M17RouteArgs& a [[buffer(0)]], uint tg [[threadgr
     if (has_null) sum += float(a.slots - n_real) * null_sig;
     sum = max(sum, 1e-9f);
     for (int k = 0; k < a.slots; ++k) {
-      a.ids[t * a.slots + k] = real[k] ? pick[k] : -1;
-      a.weights[t * a.slots + k] = real[k] ? pick_sig[k] / sum : 0.0f;
+      a.ids[t * a.width + k] = real[k] ? pick[k] : -1;
+      a.weights[t * a.width + k] = real[k] ? pick_sig[k] / sum : 0.0f;
+    }
+    for (int k = a.slots; k < a.width; ++k) {
+      a.ids[t * a.width + k] = -1;
+      a.weights[t * a.width + k] = 0.0f;
     }
   }
 }

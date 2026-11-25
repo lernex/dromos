@@ -832,6 +832,112 @@ size_t scratch17(const MetisConfig& c, int tokens, int slots, const lx::ModelFor
 
 // Metis-1.7's plan: resident in the format asked for (or stored), as many sequences as fit at the context asked for,
 // steps of kMinStepTokens (pass 0's saved streams cost 0.6 MB a token). The n-gram tables stay on the host.
+// Every format, for dromos doctor: its bytes, whether the useful sequences fit beside it, and its decode ceiling.
+std::vector<FormatOption> options17(const DeviceInfo& d, const MetisConfig& c, lx_wtype stored, int step, int useful,
+                                    size_t per_slot, const lx::ModelFormats& plain_formats, size_t budget) {
+  std::vector<FormatOption> out;
+  for (const lx_wtype f : {LX_W_BF16, LX_W_BF16X, LX_W_INT8, LX_W_FP8, LX_W_NVFP4}) {
+    FormatOption o;
+    o.format = f;
+    o.loadable = can_load(f, stored, c, &o.load);
+    if (f == LX_W_BF16X && !o.loadable && stored != LX_W_BF16) continue;
+    const Bytes17 fb = bytes17(c, f, false);
+    o.weight_bytes = fb.wb.total();
+    o.fits = o.weight_bytes + scratch17(c, step, useful, plain_formats) + useful * per_slot < budget;
+    if (d.bandwidth_gbs > 0)
+      o.decode_ceiling_tps = d.bandwidth_gbs * 1e9 * decode_efficiency(d, f, false) /
+                             (fb.decode_weights + 2.0 * static_cast<double>(state17(c)));
+    o.maths = maths_text(model_formats(f, d, false));
+    const std::string fast = maths_text(model_formats(f, d, false, true));
+    o.fast_maths = fast == o.maths ? std::string("-") : fast;
+    out.push_back(o);
+  }
+  return out;
+}
+
+// Metis-1.7 with its routed experts offloaded (runtime/offload.h): the dense weights, the sequences' state and blocks
+// and a step's scratch in VRAM, and what is left as the expert cache. Both passes hand the runtime 16 slots a token.
+Plan make_offload_plan_metis17(const DeviceInfo& d, const MetisConfig& c, const CheckpointInfo& ck,
+                               const PlanRequest& req, int context, const Bytes17& b, size_t per_slot) {
+  const lx_wtype format = req.weights >= 0 ? static_cast<lx_wtype>(req.weights) : ck.stored;
+  size_t budget = static_cast<size_t>(static_cast<double>(d.free_bytes) * req.memory_fraction);
+  if (req.vram_budget > 0)
+    budget = std::min(budget, req.vram_budget > kCudaContextBytes ? req.vram_budget - kCudaContextBytes : 0);
+  budget = budget > kOffloadMarginBytes ? budget - kOffloadMarginBytes : 0;
+  lx::ModelFormats formats = model_formats(format, d, false);
+  formats.expert_math = LX_MATH_BF16;
+  const int step = kMinStepTokens;
+  const int64_t n_experts = static_cast<int64_t>(c.num_hidden_layers) * c.n_routed_experts;
+  const size_t dense = b.wb.total() - b.wb.experts;
+  const size_t expert = b.wb.experts / static_cast<size_t>(n_experts);
+  auto fixed_for = [&](int n) { return dense + static_cast<size_t>(n) * per_slot + scratch17(c, step, n, formats); };
+  // At the least every layer holds one decode step's slots.
+  const size_t least = expert * static_cast<size_t>(c.num_hidden_layers) * static_cast<size_t>(c.m17.expert_slots);
+  int slots = std::max(1, req.sequences);
+  while (slots > 1 && budget < fixed_for(slots) + least) --slots;
+  if (budget < fixed_for(slots) + least)
+    throw std::runtime_error("Metis-1.7 does not run on " + std::string(this_device(d)) + " even with its experts offloaded: " +
+                             format_name(format) + " needs " + gb(fixed_for(1) + least) + " (dense weights, one sequence of " +
+                             std::to_string(context) + " tokens and one step of experts); " + gb(budget) +
+                             " is available");
+  const size_t cache = std::min(budget - fixed_for(slots), b.wb.experts) / expert * expert;
+  Plan p;
+  p.stored = ck.stored;
+  p.weights = format;
+  p.recipe = recipe_for(format);
+  p.convert_at_load = ck.stored != format;
+  p.prefill_math = p.batch_math = formats.prefill_math;
+  p.expert_math = formats.expert_math;
+  p.max_slots = slots;
+  p.kv_capacity = context;
+  p.max_step_tokens = step;
+  p.prefill_chunk = std::max(1, step - slots);
+  p.weight_bytes = dense + cache;
+  p.state_bytes = state17(c) * static_cast<size_t>(slots);
+  p.kv_bytes = position17(c) * static_cast<size_t>(context) * static_cast<size_t>(slots);
+  p.scratch_bytes = scratch17(c, step, slots, formats);
+  p.budget_bytes = budget;
+  p.prefix_device_bytes = 0;
+  p.prefix_host_bytes = 0;
+  p.reason = req.weights < 0 ? std::string("the format the file stores") : std::string("as asked");
+  Plan::Offload& o = p.offload;
+  o.enabled = true;
+  o.expert_cache_bytes = cache;
+  o.resident_fraction = static_cast<double>(cache) / static_cast<double>(b.wb.experts);
+  o.ram_expert_bytes = req.ram_budget > 0 ? std::min(req.ram_budget, b.wb.experts) : b.wb.experts;
+  o.disk_expert_bytes = b.wb.experts - o.ram_expert_bytes;
+  o.vram_budget = req.vram_budget;
+  o.ram_budget = req.ram_budget;
+  offload::ExpertShape shape;
+  shape.n_layers = c.num_hidden_layers;
+  shape.n_experts = c.n_routed_experts;
+  shape.top_k = c.m17.expert_slots;
+  shape.L = c.latent_dim;
+  shape.I = c.expert_intermediate_size;
+  shape.type = p.recipe.experts;
+  const offload::Placement placement = offload::plan_placement(
+      shape, static_cast<int64_t>(cache), req.ram_budget > 0 ? static_cast<int64_t>(req.ram_budget) : -1, nullptr);
+  o.cpu_fraction = placement.cpu_fraction;
+  o.max_cpu_pairs = placement.max_cpu_pairs;
+  o.prefetch = 0;
+  auto& n = p.notes;
+  n.push_back("Metis-1.7: holding the weights as " + format_name(format) + ", " + p.reason + ".");
+  char buf[256];
+  std::snprintf(buf, sizeof buf, "It does not fit this GPU usefully, so its routed experts are offloaded: %.0f%% of them "
+                "(%s) cached in VRAM, all of them in %s.", 100.0 * o.resident_fraction, gb(cache).c_str(),
+                o.disk_expert_bytes ? "pinned RAM and on NVMe" : "pinned RAM");
+  n.push_back(buf);
+  n.push_back("Dense weights " + gb(dense) + " in VRAM.");
+  if (o.resident_fraction < kMinResident)
+    n.push_back("Less than half of the experts fit in VRAM, so most decode steps read some across PCIe.");
+  for (const std::string& line : placement.notes) n.push_back(line);
+  n.push_back((slots == 1 ? std::string("One sequence, ") : "Up to " + std::to_string(slots) + " sequences, ") +
+              std::to_string(context) + (slots == 1 ? " tokens." : " tokens each."));
+  n.push_back("The n-gram memory stays on the host, memory-mapped: the CPU decodes each step's rows while the GPU runs "
+              "the first layers, and 2 KB a token crosses to the GPU.");
+  return p;
+}
+
 Plan make_plan_metis17(const DeviceInfo& d, const MetisConfig& c, const CheckpointInfo& ck, const PlanRequest& req) {
   const lx_wtype stored = ck.stored;
   const bool asked = req.weights >= 0;
@@ -862,6 +968,14 @@ Plan make_plan_metis17(const DeviceInfo& d, const MetisConfig& c, const Checkpoi
   bool copies = copies_ok && with.copies > 0 && fit(with) >= useful;
   const Bytes17& chosen = copies ? with : without;
   const int slots = fit(chosen);
+  // Not resident usefully: the routed experts go to the offload runtime in the same format (BF16 is 24.3 GB, more than
+  // a 16 GB card holds), before anything narrower is considered.
+  const bool offloadable = !d.cpu && (target == LX_W_BF16 || target == LX_W_INT8 || target == LX_W_FP8);
+  if (offloadable && fit(without) < useful) {
+    Plan p = make_offload_plan_metis17(d, c, ck, req, context, without, per_slot);
+    p.options = options17(d, c, stored, step, useful, per_slot, plain_formats, budget);
+    return p;
+  }
   if (slots < 1) {
     const size_t need = without.wb.total() + scratch17(c, step, 1, plain_formats) + per_slot;
     std::string why = format_name(target) + " needs " + gb(need) + " for one sequence of " + std::to_string(context) +
@@ -873,7 +987,7 @@ Plan make_plan_metis17(const DeviceInfo& d, const MetisConfig& c, const Checkpoi
         why += "\n  " + format_name(f) + " fits (" + gb(fb) + "): --weights " + weights_flag(f);
     }
     throw std::runtime_error("Metis-1.7 does not run on " + std::string(this_device(d)) + " as " + format_name(target) +
-                             " (offloading its experts is not built yet):\n  " + why);
+                             ":\n  " + why);
   }
   Plan p;
   p.stored = stored;
@@ -905,22 +1019,7 @@ Plan make_plan_metis17(const DeviceInfo& d, const MetisConfig& c, const Checkpoi
   if (d.bandwidth_gbs > 0) p.decode_ceiling_tps = d.bandwidth_gbs * 1e9 * decode_efficiency(d, target, copies) / active;
   p.reason = !asked ? std::string("the format the file stores")
                     : target == stored ? std::string("as asked, the format the file stores") : "as asked: " + how + " at load";
-  for (const lx_wtype f : {LX_W_BF16, LX_W_BF16X, LX_W_INT8, LX_W_FP8, LX_W_NVFP4}) {
-    FormatOption o;
-    o.format = f;
-    o.loadable = can_load(f, stored, c, &o.load);
-    if (f == LX_W_BF16X && !o.loadable && stored != LX_W_BF16) continue;
-    const Bytes17 fb = bytes17(c, f, false);
-    o.weight_bytes = fb.wb.total();
-    o.fits = o.weight_bytes + scratch17(c, step, useful, plain_formats) + useful * per_slot < budget;
-    if (d.bandwidth_gbs > 0)
-      o.decode_ceiling_tps = d.bandwidth_gbs * 1e9 * decode_efficiency(d, f, false) /
-                             (fb.decode_weights + 2.0 * static_cast<double>(state17(c)));
-    o.maths = maths_text(model_formats(f, d, false));
-    const std::string fast = maths_text(model_formats(f, d, false, true));
-    o.fast_maths = fast == o.maths ? std::string("-") : fast;
-    p.options.push_back(o);
-  }
+  p.options = options17(d, c, stored, step, useful, per_slot, plain_formats, budget);
   auto& n = p.notes;
   n.push_back("Metis-1.7: holding the weights as " + format_name(target) + ", " + p.reason + ".");
   n.push_back("Weights " + gb(p.weight_bytes) + (copies ? " with lossless BF16X decode copies (" + gb(p.bf16x_bytes) + ")" : "") + ".");
