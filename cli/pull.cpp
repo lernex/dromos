@@ -20,7 +20,8 @@ std::string short_path(const std::filesystem::path& p) { return lx::platform::di
 
 int cmd_pull(int argc, char** argv) {
   if (argc != 2) {
-    std::fprintf(stderr, "usage: dromos pull MODEL   (praxis, logos, praxis:fp8, logos:nvfp4, or owner/name)\n");
+    std::fprintf(stderr,
+                 "usage: dromos pull MODEL   (praxis, logos, metis-1.7-preview, praxis:fp8, logos:nvfp4, or owner/name)\n");
     return 2;
   }
   const std::string name = argv[1];

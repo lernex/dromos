@@ -52,8 +52,8 @@ scripts/remote.sh <slot> x 'build/dromos tune MODEL_DIR --out PATH'   # time the
 
 Commands: `dromos run MODEL` (chat), `dromos serve MODEL` (OpenAI API), `dromos pull MODEL`,
 `dromos list`, `dromos bench MODEL --streams 1,8,32,64`, `dromos update` (the latest release, for installs made from a
-release tarball), `dromos version`. MODEL is `praxis`, `logos`, an alias with
-a format (`praxis:fp8`), a folder, or `owner/name` on the hub.
+release tarball), `dromos version`. MODEL is `praxis`, `logos`, `metis-1.7-preview`, an alias with
+a format (`praxis:fp8`, `metis-1.7-preview:fp8`), a folder, or `owner/name` on the hub.
 
 Weights run in the format the file stores: no hidden quantization, so every speed is the speed of a named
 format. `--weights bf16|int8|fp8|nvfp4|bf16x` (run, serve, bench, eval, spec, doctor) names another: INT8 and FP8

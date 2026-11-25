@@ -171,13 +171,16 @@ ModelRef resolve(const std::string& name) {
     return ModelRef{alias_repo(a, format), a.name, format};
   }
   if (colon == std::string::npos && valid_repo(name)) return ModelRef{name, "", ""};
-  throw std::invalid_argument("unknown model '" + name + "': use praxis, logos, or owner/name on the hub");
+  std::string known;
+  for (const Alias& a : aliases()) known += a.name + ", ";
+  throw std::invalid_argument("unknown model '" + name + "': use " + known + "or owner/name on the hub");
 }
 
 const std::vector<Alias>& aliases() {
   static const std::vector<Alias> list = {
       {"praxis", "Praxis", "Lernex/Metis-1.6-Praxis"},
       {"logos", "Logos", "Lernex/Metis-1.6-Logos"},
+      {"metis-1.7-preview", "Metis-1.7 Preview", "Lernex/Metis-1.7-Preview"},
   };
   return list;
 }

@@ -20,6 +20,16 @@ TEST_CASE("the format suffix picks the repository") {
   CHECK(resolve("praxis:nvfp4").alias == "praxis");
 }
 
+TEST_CASE("metis-1.7-preview is an alias with the same formats as the others") {
+  CHECK(resolve("metis-1.7-preview").repo == "Lernex/Metis-1.7-Preview");
+  CHECK(resolve("metis-1.7-preview").alias == "metis-1.7-preview");
+  CHECK(resolve("metis-1.7-preview").format == "bf16");
+  CHECK(resolve("Metis-1.7-Preview:fp8").repo == "Lernex/Metis-1.7-Preview-FP8");
+  CHECK(resolve("metis-1.7-preview:nvfp4").repo == "Lernex/Metis-1.7-Preview-NVFP4");
+  CHECK(resolve("metis-1.7-preview:nvfp4").alias == "metis-1.7-preview");
+  CHECK_THROWS_AS(resolve("metis-1.7-preview:q4"), std::invalid_argument);
+}
+
 TEST_CASE("an owner/name repository is taken as it is") {
   auto ref = resolve("someone/their-model");
   CHECK(ref.repo == "someone/their-model");
