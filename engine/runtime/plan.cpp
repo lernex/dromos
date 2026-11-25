@@ -681,7 +681,279 @@ std::string maths_text(const lx::ModelFormats& f) {
   return std::string("dense ") + name(f.prefill_math) + ", experts " + name(f.expert_math);
 }
 
+namespace {
+
+// ---- Metis-1.7 (docs/METIS17.md) ---------------------------------------------------------------
+// Its projections by the loader's names, with the shapes the config gives: fn(key, kind, E, N, K, reads), where reads
+// is how many times one decode step reads the matrix (a pass's own mixer once, the MoE's dense parts once per pass,
+// a routed expert stack in experts_read below).
+template <typename Fn>
+void each_projection17(const MetisConfig& c, Fn&& fn) {
+  const Metis17Spec& x = c.m17;
+  const int64_t D = c.hidden_size, HP = static_cast<int64_t>(c.hidden_size) * x.mamba_expand;
+  const int64_t H = HP / x.mamba_head_dim, N = x.mamba_d_state;
+  const int64_t R = static_cast<int64_t>(x.mamba_d_state * x.mamba_rope_fraction) / 2, ctrl = 2 * N + 3 * H + R;
+  const int64_t E = c.n_routed_experts, Lat = c.latent_dim, I = c.expert_intermediate_size;
+  const int64_t Is = c.shared_expert_intermediate_size, P = c.num_passes;
+  for (int l = 0; l < c.num_hidden_layers; ++l) {
+    const std::string p = "layers." + std::to_string(l) + ".";
+    const int kind = x.layer_kinds[static_cast<size_t>(l)];
+    for (int pass = 0; pass < P; ++pass) {
+      const std::string a = p + (pass ? "pass_mixer." : "mixer.");
+      if (kind == Metis17Spec::kMamba3) {
+        fn(a + "zx_proj", Kind::Dense, 1, 2 * HP, D, 1.0);
+        fn(a + "dt_proj", Kind::Dense, 1, ctrl, D, 1.0);
+        fn(a + "out_proj", Kind::Dense, 1, D, HP, 1.0);
+      } else {
+        const bool csa = kind == Metis17Spec::kCsa;
+        fn(a + "q_down", Kind::Dense, 1, 512, D, 1.0);
+        fn(a + "window_kv", Kind::Dense, 1, 256, D, 1.0);
+        fn(a + "compress_proj", Kind::Dense, 1, csa ? 1024 : 512, D, 1.0);
+        fn(a + "q_up", Kind::Dense, 1, 4096, 512, 1.0);
+        fn(a + "out_group", Kind::Dense, 4, 512, 1024, 1.0);
+        fn(a + "out_proj", Kind::Dense, 1, D, 2048, 1.0);
+        if (csa) {
+          fn(a + "indexer_kv_proj", Kind::Dense, 1, 256, D, 1.0);
+          fn(a + "indexer_q_proj", Kind::Dense, 1, 1024, 512, 0.0);
+          fn(a + "indexer_head_weights", Kind::Dense, 1, 16, D, 0.0);
+        }
+      }
+    }
+    const double passes = static_cast<double>(P);
+    fn(p + "moe.latent_down", Kind::Dense, 1, Lat, D, passes);
+    fn(p + "moe.latent_up", Kind::LatentUp, 1, D, Lat, passes);
+    fn(p + "moe.shared_expert.gate_up", Kind::Dense, 1, 2 * Is, D, passes);
+    fn(p + "moe.shared_expert.down", Kind::Dense, 1, D, Is, passes);
+    fn(p + "moe.local_experts.gate_up", Kind::Experts, E, 2 * I, Lat, 0.0);
+    fn(p + "moe.local_experts.down", Kind::Experts, E, Lat, I, 0.0);
+  }
+  fn("ngram_memory.w_k", Kind::Dense, 1, D, x.ngram_width(), 1.0);
+  fn("ngram_memory.w_v", Kind::Dense, 1, D, x.ngram_width(), 1.0);
+  fn("lm_head", Kind::Dense, 1, c.vocab_size, D, 1.0);
+}
+
+// The routed experts one stream reads per layer in a decode step: pass 0's top-k, and pass 1's real slots, taken as
+// top-k too (its null slots cut a share of its 16; the census measures the real count).
+double experts_read17(const MetisConfig& c) {
+  return static_cast<double>(c.num_experts_per_tok) * c.num_passes;
+}
+
+struct Bytes17 {
+  WeightBytes wb;
+  double decode_weights = 0;  // bytes one decode step of one stream reads from the weights
+  size_t copies = 0;          // the BF16X decode copies of the BF16-held projections and stacks
+};
+Bytes17 bytes17(const MetisConfig& c, lx_wtype target, bool bf16x) {
+  Bytes17 b;
+  const double per_expert_reads = experts_read17(c) / c.n_routed_experts;  // per layer: the stack's share read
+  each_projection17(c, [&](const std::string& key, Kind kind, int64_t E, int64_t N, int64_t K, double reads) {
+    const lx_wtype f = projection_format17(target, key);
+    const size_t held = projection_bytes(f, E * N, K, kind == Kind::Experts ? E : 0);
+    size_t copy = 0;
+    if (bf16x && f == LX_W_BF16 && target != LX_W_BF16X && (kind == Kind::Experts || bf16x_smaller(K)))
+      copy = projection_bytes(LX_W_BF16X, E * N, K);
+    (kind == Kind::Experts ? b.wb.experts : b.wb.projections) += held;
+    b.copies += copy;
+    const double decode = static_cast<double>(copy ? copy : held);
+    b.decode_weights += kind == Kind::Experts ? decode * per_expert_reads : decode * reads;
+  });
+  const Metis17Spec& x = c.m17;
+  const int64_t V = c.vocab_size, D = c.hidden_size, E = c.n_routed_experts, L = c.num_hidden_layers, P = c.num_passes;
+  const int64_t HP = static_cast<int64_t>(D) * x.mamba_expand, H = HP / x.mamba_head_dim, N = x.mamba_d_state;
+  size_t& plain = b.wb.plain;
+  plain += bf16_bytes(V * D) + bf16_bytes(2 * D);                 // the gather table, the final norms
+  plain += bf16_bytes(L * 2 * D) + f32_bytes(L * 2 * D);           // the highway gates, and their tanh
+  plain += 2 * bf16_bytes(2 * D);                                  // the n-gram memory's norms
+  for (int64_t l = 0; l < L; ++l) {
+    plain += 2 * bf16_bytes(2 * D);                                // mixer and MoE norms
+    plain += 2 * static_cast<size_t>(P) * (bf16_bytes(24 * 4 * D) + 3 * bf16_bytes(24) + f32_bytes(24) + f32_bytes(3));
+    plain += static_cast<size_t>(P) * (f32_bytes((E + 1) * D) + bf16_bytes((E + 1) * D));  // routers and their bf16
+    plain += 4 * f32_bytes(E) + f32_bytes(2) + bf16_bytes(c.latent_dim);  // selection biases, null bias, latent norm
+    if (x.layer_kinds[static_cast<size_t>(l)] == Metis17Spec::kMamba3)
+      plain += static_cast<size_t>(P) * (2 * f32_bytes(H * N) + 2 * f32_bytes(H) + 2 * bf16_bytes(N) + bf16_bytes(HP));
+    else
+      plain += static_cast<size_t>(P) * (bf16_bytes(512) + 2 * bf16_bytes(256) + bf16_bytes(128 * 256) + f32_bytes(16) +
+                                         bf16_bytes(64) + bf16_bytes(2 * 4 * 64));
+    // decode reads the controllers and the bf16 routers every step
+    b.decode_weights += static_cast<double>(2 * P) * 24 * 4 * D * 2 + static_cast<double>(P) * (E + 1) * D * 2;
+  }
+  return b;
+}
+
+// A slot's fixed state (the Mamba-3 states, the attention windows and raw rings) and its bytes per position (the
+// compressed blocks and the CSA index).
+size_t state17(const MetisConfig& c) {
+  const Metis17Spec& x = c.m17;
+  const int64_t HP = static_cast<int64_t>(c.hidden_size) * x.mamba_expand, H = HP / x.mamba_head_dim;
+  const int64_t N = x.mamba_d_state, Pm = x.mamba_head_dim;
+  const int64_t R = static_cast<int64_t>(x.mamba_d_state * x.mamba_rope_fraction) / 2;
+  size_t b = 0;
+  for (const int kind : x.layer_kinds) {
+    if (kind == Metis17Spec::kMamba3)
+      b += static_cast<size_t>(H * (R + Pm * N + N + Pm)) * 4;
+    else
+      b += 128 * 256 * 2 + (kind == Metis17Spec::kCsa ? 8 * 1280 * 4 : 128 * 512 * 4);
+  }
+  return b * static_cast<size_t>(c.num_passes);
+}
+size_t position17(const MetisConfig& c) {
+  size_t b = 0;
+  for (const int kind : c.m17.layer_kinds)
+    if (kind == Metis17Spec::kHca) b += 256 * 2 / 128 + 1;
+    else if (kind == Metis17Spec::kCsa) b += 256 * 2 / 4 + 64 * 2 / 4;
+  return b * static_cast<size_t>(c.num_passes);
+}
+
+// The step's scratch for `tokens` (model/metis17.cpp allocates it): per token, pass 0's saved streams for every layer
+// (the highway) dominate; the products' workspaces; the engine's sampling rows per slot.
+size_t scratch17(const MetisConfig& c, int tokens, int slots, const lx::ModelFormats& f) {
+  const size_t T = static_cast<size_t>(tokens), D = static_cast<size_t>(c.hidden_size), L = c.num_hidden_layers;
+  const size_t D4 = 4 * D, V = static_cast<size_t>(c.vocab_size);
+  size_t per_token = (L + 1) * D4 * 4;                // the streams and pass 0's copies of them
+  per_token += 4 * D * 4 + 3 * D * 2 + 2 * D * 4;     // exit, update, final rows; h, hidden; the n-gram keys and values
+  per_token += 2 * D * 2 * 4 + 432 * 4 + D * 2 * 2;  // zx, Mamba control, y
+  per_token += 2048 * 4 + 512 * 2 + 256 * 2 + 2 * 4096 * 4 + 2048 * 2;  // attention
+  per_token += 3 * 512 * 4 + (c.n_routed_experts + 1) * 4 + 32 * 4 + 2 * 1280 * 4 + 1280 * 2;  // MoE
+  per_token += D4 * 2 + 1024 * 2 * 2 + 3 * 4;         // the cast copy, the n-gram rows, the metadata
+  size_t b = aligned(T * per_token);
+  const int kmax = static_cast<int>(std::max<size_t>(D4, 4096));
+  int64_t ws = 0, grouped = 0;
+  for (const lx_math m : {LX_MATH_BF16, f.prefill_math, LX_MATH_FP8})
+    ws = std::max(ws, lx_gemm_workspace_bytes(tokens, kmax, m));
+  for (const lx_math m : {LX_MATH_BF16, f.expert_math, LX_MATH_FP8})
+    grouped = std::max(grouped, lx_moe_grouped_workspace_bytes(tokens, c.latent_dim, c.expert_intermediate_size,
+                                                                 c.n_routed_experts, c.m17.expert_slots, m));
+  b += aligned(static_cast<size_t>(ws)) + aligned(static_cast<size_t>(grouped));
+  b += static_cast<size_t>(slots) * (D4 * 4 + D * 4 + 4 * V * 4);  // last rows; the engine's logits and counts
+  return b;
+}
+
+}  // namespace
+
+// Metis-1.7's plan: resident in the format asked for (or stored), as many sequences as fit at the context asked for,
+// steps of kMinStepTokens (pass 0's saved streams cost 0.6 MB a token). The n-gram tables stay on the host.
+Plan make_plan_metis17(const DeviceInfo& d, const MetisConfig& c, const CheckpointInfo& ck, const PlanRequest& req) {
+  const lx_wtype stored = ck.stored;
+  const bool asked = req.weights >= 0;
+  const lx_wtype target = asked ? static_cast<lx_wtype>(req.weights) : stored;
+  std::string how;
+  if (!can_load(target, stored, c, &how)) throw std::runtime_error(format_name(target) + " cannot be planned: " + how);
+  const size_t budget = resident_budget(d, req);
+  const int step = kMinStepTokens;
+  // Past the base context the CSA layers pick their blocks with the indexer, which this build does not run yet.
+  const int context_cap = c.m17.rope_base_context;
+  const int context = std::clamp(req.context > 0 ? req.context : context_cap, 16, context_cap);
+  const size_t per_slot = state17(c) + position17(c) * static_cast<size_t>(context);
+  const lx::ModelFormats plain_formats = model_formats(target, d, false, req.fast_math);
+  const bool copies_ok = req.bf16x && bf16x_available() && bf16x_copies_pay(d) && target != LX_W_BF16X;
+  const Bytes17 without = bytes17(c, target, false), with = bytes17(c, target, copies_ok);
+  const int cap = req.sequences > 0 ? req.sequences : kMaxSlots;
+  auto fit = [&](const Bytes17& b) {
+    const size_t fixed = b.wb.total() + b.copies + scratch17(c, step, 0, plain_formats);
+    if (budget <= fixed) return 0;
+    int slots = static_cast<int>(std::min<size_t>((budget - fixed) / per_slot, static_cast<size_t>(cap)));
+    while (slots > 0 && fixed + scratch17(c, step, slots, plain_formats) - scratch17(c, step, 0, plain_formats) +
+                                static_cast<size_t>(slots) * per_slot > budget)
+      --slots;
+    return slots;
+  };
+  // The copies are kept when the useful sequences still fit beside them.
+  const int useful = req.sequences > 0 ? std::min(req.sequences, kUsefulSlots) : kUsefulSlots;
+  bool copies = copies_ok && with.copies > 0 && fit(with) >= useful;
+  const Bytes17& chosen = copies ? with : without;
+  const int slots = fit(chosen);
+  if (slots < 1) {
+    const size_t need = without.wb.total() + scratch17(c, step, 1, plain_formats) + per_slot;
+    std::string why = format_name(target) + " needs " + gb(need) + " for one sequence of " + std::to_string(context) +
+                      " tokens; " + gb(budget) + " is free for the model";
+    for (const lx_wtype f : {LX_W_INT8, LX_W_FP8, LX_W_NVFP4}) {
+      if (f == target || !can_load(f, stored, c)) continue;
+      const size_t fb = bytes17(c, f, false).wb.total();
+      if (fb + scratch17(c, step, 1, plain_formats) + per_slot < budget)
+        why += "\n  " + format_name(f) + " fits (" + gb(fb) + "): --weights " + weights_flag(f);
+    }
+    throw std::runtime_error("Metis-1.7 does not run on " + std::string(this_device(d)) + " as " + format_name(target) +
+                             " (offloading its experts is not built yet):\n  " + why);
+  }
+  Plan p;
+  p.stored = stored;
+  p.weights = target;
+  p.recipe = recipe_for(target);
+  p.convert_at_load = stored != target;
+  p.bf16x_decode = copies;
+  p.prefill_math = plain_formats.prefill_math;
+  p.batch_math = p.prefill_math;
+  p.expert_math = plain_formats.expert_math;
+  p.max_slots = slots;
+  p.kv_capacity = context;
+  p.max_step_tokens = step;
+  p.prefill_chunk = std::max(1, step - slots);
+  p.weight_bytes = chosen.wb.total() + (copies ? chosen.copies : 0);
+  p.bf16x_bytes = copies ? chosen.copies : 0;
+  p.state_bytes = state17(c) * static_cast<size_t>(slots);
+  p.kv_bytes = position17(c) * static_cast<size_t>(context) * static_cast<size_t>(slots);
+  p.scratch_bytes = scratch17(c, step, slots, plain_formats);
+  p.budget_bytes = budget;
+  p.offload.vram_budget = req.vram_budget;
+  p.offload.ram_budget = req.ram_budget;
+  // Prefix snapshots of a Metis-1.7 slot are not built yet: no room is set aside for them.
+  p.prefix_device_bytes = 0;
+  p.prefix_host_bytes = 0;
+  // One stream's decode: the weights it reads, and its state read and written.
+  const double active = chosen.decode_weights + 2.0 * static_cast<double>(state17(c)) +
+                        static_cast<double>(position17(c)) * kUsefulContext;
+  if (d.bandwidth_gbs > 0) p.decode_ceiling_tps = d.bandwidth_gbs * 1e9 * decode_efficiency(d, target, copies) / active;
+  p.reason = !asked ? std::string("the format the file stores")
+                    : target == stored ? std::string("as asked, the format the file stores") : "as asked: " + how + " at load";
+  for (const lx_wtype f : {LX_W_BF16, LX_W_BF16X, LX_W_INT8, LX_W_FP8, LX_W_NVFP4}) {
+    FormatOption o;
+    o.format = f;
+    o.loadable = can_load(f, stored, c, &o.load);
+    if (f == LX_W_BF16X && !o.loadable && stored != LX_W_BF16) continue;
+    const Bytes17 fb = bytes17(c, f, false);
+    o.weight_bytes = fb.wb.total();
+    o.fits = o.weight_bytes + scratch17(c, step, useful, plain_formats) + useful * per_slot < budget;
+    if (d.bandwidth_gbs > 0)
+      o.decode_ceiling_tps = d.bandwidth_gbs * 1e9 * decode_efficiency(d, f, false) /
+                             (fb.decode_weights + 2.0 * static_cast<double>(state17(c)));
+    o.maths = maths_text(model_formats(f, d, false));
+    const std::string fast = maths_text(model_formats(f, d, false, true));
+    o.fast_maths = fast == o.maths ? std::string("-") : fast;
+    p.options.push_back(o);
+  }
+  auto& n = p.notes;
+  n.push_back("Metis-1.7: holding the weights as " + format_name(target) + ", " + p.reason + ".");
+  n.push_back("Weights " + gb(p.weight_bytes) + (copies ? " with lossless BF16X decode copies (" + gb(p.bf16x_bytes) + ")" : "") + ".");
+  n.push_back("Dense products multiply in " + math_name(p.prefill_math, d) + "; routed experts in " +
+              math_name(p.expert_math, d) + ".");
+  n.push_back((slots == 1 ? std::string("One sequence, ") : "Up to " + std::to_string(slots) + " sequences, ") +
+              std::to_string(context) + (slots == 1 ? " tokens (" : " tokens each (") + gb(p.state_bytes + p.kv_bytes) +
+              " of state and cache).");
+  if (req.context > context_cap)
+    n.push_back("Contexts past " + std::to_string(context_cap) +
+                " tokens need the CSA layers' indexer selection, which this build does not run yet.");
+  n.push_back("A step takes up to " + std::to_string(step) + " tokens; prompts are prefilled " +
+              std::to_string(p.prefill_chunk) + " tokens at a time.");
+  n.push_back("The n-gram memory stays on the host, memory-mapped: the CPU decodes each step's rows while the GPU runs "
+              "the first layers, and 2 KB a token crosses to the GPU.");
+  if (p.decode_ceiling_tps > 0) {
+    char buf[200];
+    std::snprintf(buf, sizeof buf, "One stream reads about %s per token, so it decodes at about %.0f tokens per second.",
+                  mb(static_cast<size_t>(active)).c_str(), p.decode_ceiling_tps);
+    n.push_back(buf);
+  }
+  n.push_back("Memory: " + gb(p.weight_bytes + p.state_bytes + p.kv_bytes + p.scratch_bytes) + " planned of " +
+              gb(budget) + " available.");
+  return p;
+}
+
 Plan make_plan(const DeviceInfo& d, const MetisConfig& c, const CheckpointInfo& ck, const PlanRequest& req) {
+  if (c.metis17) {
+    if (!d.built)
+      throw std::runtime_error("this build has no kernels for sm_" + std::to_string(d.real_cc()) +
+                               "; rebuild with -DLX_ARCHS=all to include every architecture the engine runs on");
+    return make_plan_metis17(d, c, ck, req);
+  }
   if (!d.built)
     throw std::runtime_error("this build has no kernels for sm_" + std::to_string(d.real_cc()) +
                              "; rebuild with -DLX_ARCHS=all to include every architecture the engine runs on");

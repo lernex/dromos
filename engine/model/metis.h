@@ -9,28 +9,16 @@
 
 #include "core/config.h"
 #include "cuda/kernels.h"
+#include "model/model.h"
 #include "model/traffic.h"
 
 namespace lx {
-
-namespace offload {
-class ExpertOffload;
-}
-class ModelWeights;  // core/checkpoint.h
 
 // A plain tensor as the model needs it: a device pointer, its dtype and shape. The model checks both.
 struct WeightView {
   const void* data = nullptr;
   int dtype = 0;  // lx_dtype: LX_F32 or LX_BF16
   std::vector<int64_t> shape;
-};
-
-// One step: the new tokens of n_seq sequences, concatenated. Each sequence lives in a state
-// slot; a slot's first step starts it from empty state, later steps continue it.
-struct StepBatch {
-  std::vector<int32_t> tokens;      // [T]
-  std::vector<int32_t> cu_seqlens;  // [n_seq + 1], token offsets, starting at 0
-  std::vector<int32_t> slots;       // [n_seq]
 };
 
 // A point in the forward pass whose hidden state a drafter reads: the mean over the residual
@@ -70,7 +58,7 @@ inline bool bf16x_copy_made(const ModelFormats& f, const std::string& unit) {
   return f.bf16x_decode && !f.bf16x_dropped.count(unit);
 }
 
-class MetisModel {
+class MetisModel : public Model {
  public:
   // The model reads `weights` (which must outlive it) in the formats `formats` names. With `experts`, the
   // routed experts are not read from `weights`: every MoE layer runs them through the offload runtime
@@ -81,27 +69,27 @@ class MetisModel {
   // measurement; it never changes a stored weight (a weight the math cannot read stays at BF16 math).
   MetisModel(const MetisConfig& config, const ModelWeights& weights, const ModelFormats& formats, int max_slots,
              int kv_capacity, int max_tokens, offload::ExpertOffload* experts = nullptr, bool speculative = false);
-  ~MetisModel();
+  ~MetisModel() override;
   MetisModel(const MetisModel&) = delete;
   MetisModel& operator=(const MetisModel&) = delete;
 
   // Forgets a slot's state; its next step starts the sequence over.
-  void reset_slot(int slot);
-  int slot_length(int slot) const { return slot_len_[slot]; }
+  void reset_slot(int slot) override;
+  int slot_length(int slot) const override { return slot_len_[slot]; }
 
   // A slot's complete state after its first `length` tokens, so a prefix can be restored without
   // re-running it. The Mamba state is a recurrence and cannot be cut back, so a snapshot is only
   // valid at the length it was taken. Layout, per (pass, layer): a Mamba layer's conv state then its
   // SSM state; an attention layer's K then V for the first `length` positions. `dst` and `src` are
   // device or pinned host memory; the copies run on `stream` in order with the model's steps.
-  size_t slot_state_bytes(int length) const;
-  void save_slot(int slot, void* dst, int length, void* stream);
-  void restore_slot(int slot, const void* src, int length, void* stream);  // the slot now holds `length`
+  size_t slot_state_bytes(int length) const override;
+  void save_slot(int slot, void* dst, int length, void* stream) override;
+  void restore_slot(int slot, const void* src, int length, void* stream) override;  // the slot now holds `length`
 
   // Runs one step. Writes f32 logits to `logits` (device): every token's row [T, V] when
   // all_rows, otherwise each sequence's last row [n_seq, V]. A slot with pending positions folds
   // them into its state first (it can no longer be truncated before this step).
-  void forward(const StepBatch& batch, float* logits, bool all_rows, void* stream);
+  void forward(const StepBatch& batch, float* logits, bool all_rows, void* stream) override;
 
   // ---- Speculative decoding ----------------------------------------------------------------
   // A verify step: like forward with all_rows, but each sequence's new tokens (at most
@@ -117,7 +105,7 @@ class MetisModel {
   // The largest verify step that is still batch invariant. Attention splits a token's cache over a
   // cluster only while T * KVH < 64 (attention.cu kSplitBelow), and the split changes the order of
   // its sums: Praxis (8 kv heads) 7 tokens, Logos (10) 6.
-  int max_verify_tokens() const;
+  int max_verify_tokens() const override;
 
   // Measurement (the early-exit drafter, cli/spec.cpp's pass1): while `logits` is set (a device f32 [V] or [T, V]
   // the caller owns), every step also reads the first pass's output, the residual streams after pass 0 through the
@@ -143,14 +131,14 @@ class MetisModel {
   };
   HeadWeights head_weights() const;
 
-  int vocab_size() const { return cfg_.vocab_size; }
+  int vocab_size() const override { return cfg_.vocab_size; }
 
   // What one decode step moves through memory with `context` cache positions per stream (traffic.h): the matrices this
   // model loaded, in the formats and with the BF16X decode copies it reads, counted over the same events as decode.
-  DecodeTraffic decode_traffic(int context) const;
+  DecodeTraffic decode_traffic(int context) const override;
   // The routing census behind decode_traffic's measured experts. While on, decode steps (one token per stream) run
   // eagerly and their routing is read back and counted; turning it on starts a fresh census.
-  void set_expert_census(bool on);
+  void set_expert_census(bool on) override;
   const MetisConfig& config() const { return cfg_; }
 
   // The weights, state and scratch; defined in metis.cpp.

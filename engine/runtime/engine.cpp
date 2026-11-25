@@ -20,6 +20,7 @@
 #include "core/safetensors.h"
 #include "cuda/kernels.h"
 #include "model/metis.h"
+#include "model/model.h"
 #include "runtime/offload_model.h"
 #include "runtime/prefix_cache.h"
 #include "runtime/scheduler.h"
@@ -142,17 +143,19 @@ struct Engine::Impl {
     const lx::ModelFormats formats = plan.formats();
     if (plan.offload.enabled) {
       offloaded = lx::offload::OffloadedModel::load(dir, config, offload_options(plan));
-      model = std::make_unique<lx::MetisModel>(config, offloaded->weights(), formats, max_slots, kv_capacity,
-                                               max_step_tokens, &offloaded->experts());
+      model = lx::make_model(dir, config, offloaded->weights(), formats, max_slots, kv_capacity, max_step_tokens,
+                             &offloaded->experts(), false);
     } else {
       lx::LoadOptions load;
       load.target = plan.weights;
       weights = std::make_unique<lx::ModelWeights>(lx::ModelWeights::load(dir, config, load));
-      model = std::make_unique<lx::MetisModel>(config, *weights, formats, max_slots, kv_capacity, max_step_tokens,
-                                               nullptr, options.speculate);
+      model = lx::make_model(dir, config, *weights, formats, max_slots, kv_capacity, max_step_tokens, nullptr,
+                             options.speculate && !config.metis17);
     }
-    if (options.speculate && !plan.offload.enabled && model->max_verify_tokens() > 1)
-      spec = std::make_unique<SpecDecoder>(*model);
+    // Prompt-lookup speculation verifies on Metis-1.6's verify steps; a model without them decodes plainly.
+    auto* metis = dynamic_cast<lx::MetisModel*>(model.get());
+    if (options.speculate && !plan.offload.enabled && metis && metis->max_verify_tokens() > 1)
+      spec = std::make_unique<SpecDecoder>(*metis);
     if (!options.speculate) speculation_note = "speculation off: --no-spec";
     else if (plan.offload.enabled) speculation_note = "speculation off: experts are offloaded";
     else if (!spec) speculation_note = "speculation off: this model has no verify step";
@@ -207,6 +210,11 @@ struct Engine::Impl {
       offloaded->finalize();
       placement = offloaded->describe();
     }
+    // What the model keeps off the device (Metis-1.7's n-gram tables), after the experts' lines.
+    for (const std::string& note : model->placement_notes()) {
+      if (!placement.empty() && placement.back() != '\n') placement += '\n';
+      placement += note + "\n";
+    }
     epoch = Clock::now();
   }
 
@@ -237,7 +245,7 @@ struct Engine::Impl {
   lx::MetisConfig config;
   std::unique_ptr<lx::ModelWeights> weights;               // resident plans
   std::unique_ptr<lx::offload::OffloadedModel> offloaded;  // offloaded plans: the dense weights and the experts
-  std::unique_ptr<lx::MetisModel> model;                   // declared after both, so it is destroyed first
+  std::unique_ptr<lx::Model> model;                        // declared after both, so it is destroyed first
   std::unique_ptr<SpecDecoder> spec;                       // verify steps of a lone stream; null when speculation is off
   std::string placement;                                   // where the offloaded experts live, or ""
   std::string speculation_note;                            // why speculation is off, or what it does (speculation_note())

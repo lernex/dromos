@@ -27,6 +27,7 @@
 #include "core/config.h"
 #include "cuda/kernels.h"
 #include "model/metis.h"
+#include "model/model.h"
 #include "platform/platform.h"
 
 namespace {
@@ -43,7 +44,7 @@ struct Stream {
 };
 
 // The concurrent run of LX_EVAL_STREAMS: prefill each stream on its own slot, then decode in lockstep.
-void run_streams(lx::MetisModel& model, int V, const std::vector<std::pair<std::string, std::vector<int32_t>>>& prompts,
+void run_streams(lx::Model& model, int V, const std::vector<std::pair<std::string, std::vector<int32_t>>>& prompts,
                  int split, int K, const std::filesystem::path& out_dir, void* stream, float* d_logits) {
   std::vector<Stream> streams;
   for (int s = 0; s < K; ++s) {
@@ -131,8 +132,10 @@ int cmd_eval(int argc, char** argv) {
     // Concurrent streams need a slot each and a step of up to one token per stream; their caches need only the prompts.
     const int slots = std::max(1, streams);
     const int step_tokens = std::max(static_cast<int>(longest), streams);
-    const int kv_capacity = streams > 0 ? static_cast<int>(longest) + 64 : 4096;
-    lx::MetisModel model(config, *loaded.weights, loaded.formats, slots, kv_capacity, step_tokens);
+    const int kv_capacity = streams > 0 ? static_cast<int>(longest) + 64 : std::max(4096, static_cast<int>(longest) + 64);
+    const std::unique_ptr<lx::Model> owned =
+        lx::make_model(dir, config, *loaded.weights, loaded.formats, slots, kv_capacity, step_tokens, nullptr, false);
+    lx::Model& model = *owned;
 
     const int V = config.vocab_size;
     float* d_logits = nullptr;

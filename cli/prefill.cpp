@@ -15,6 +15,7 @@
 #include "core/config.h"
 #include "cuda/kernels.h"
 #include "model/metis.h"
+#include "model/model.h"
 
 int cmd_prefill(int argc, char** argv) {
   try {
@@ -41,7 +42,9 @@ int cmd_prefill(int argc, char** argv) {
     const lx::MetisConfig config = lx::load_config(dir);
     const lx::cli::LoadedWeights loaded = lx::cli::load_weights(dir, config, format);
     std::fprintf(stderr, "%s\n", loaded.description.c_str());
-    lx::MetisModel model(config, *loaded.weights, loaded.formats, 1, std::max(4096, T), T);
+    const std::unique_ptr<lx::Model> owned =
+        lx::make_model(dir, config, *loaded.weights, loaded.formats, 1, std::max(4096, T), T, nullptr, false);
+    lx::Model& model = *owned;
     float* d_logits = nullptr;
     const int64_t logit_bytes = static_cast<int64_t>(sizeof(float) * config.vocab_size);
     if (lx_rt_alloc(reinterpret_cast<void**>(&d_logits), logit_bytes) != 0)

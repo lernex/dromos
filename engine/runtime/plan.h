@@ -181,6 +181,9 @@ struct Plan {
 // in it runs with its routed experts offloaded before anything smaller is considered, and never in a narrower
 // format than asked for. Throws std::runtime_error, saying what is missing and which narrower format would fit,
 // when the model does not run on this device in that format at all.
+// Metis-1.7's plan (make_plan calls it for a metis17 config).
+Plan make_plan_metis17(const DeviceInfo& device, const MetisConfig& config, const CheckpointInfo& checkpoint,
+                       const PlanRequest& request);
 Plan make_plan(const DeviceInfo& device, const MetisConfig& config, const CheckpointInfo& checkpoint,
                const PlanRequest& request);
 
