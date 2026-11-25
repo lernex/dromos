@@ -172,14 +172,17 @@ int run(const Job& j) {
     E = 0;
     for (int64_t p = 0; p < P; ++p) E = std::max(E, j.ids[p] + 1);
   }
+  // A negative id is a null slot (kernels.h, lx_moe_experts): no expert, and nothing in the token's sum.
   for (int64_t p = 0; p < P; ++p)
-    if (j.ids[p] < 0 || j.ids[p] >= E) return fail(kInvalid);
-  std::vector<int32_t> start(E + 1, 0), order(P), pos(P);
-  for (int64_t p = 0; p < P; ++p) ++start[j.ids[p] + 1];
+    if (j.ids[p] >= E) return fail(kInvalid);
+  std::vector<int32_t> start(E + 1, 0), order(P), pos(P, -1);
+  for (int64_t p = 0; p < P; ++p)
+    if (j.ids[p] >= 0) ++start[j.ids[p] + 1];
   for (int e = 0; e < E; ++e) start[e + 1] += start[e];
   {
     std::vector<int32_t> fill(start.begin(), start.end() - 1);
     for (int64_t p = 0; p < P; ++p) {
+      if (j.ids[p] < 0) continue;
       const int32_t g = fill[j.ids[p]]++;
       order[g] = static_cast<int32_t>(p);
       pos[p] = g;
@@ -315,10 +318,17 @@ int run(const Job& j) {
   parallel_for(T, grain_for(T, std::max<int64_t>(1, 16384 / L)), [&](int64_t t0, int64_t t1) {
     for (int64_t t = t0; t < t1; ++t) {
       float* o = j.out + t * L;
-      const float* c0 = contrib + static_cast<int64_t>(pos[t * top_k]) * L;
-      const float w0 = j.weights[t * top_k];
+      int64_t k0 = 0;
+      while (k0 < top_k && pos[t * top_k + k0] < 0) ++k0;  // the first real slot starts the sum
+      if (k0 == top_k) {
+        for (int64_t l = 0; l < L; ++l) o[l] = 0.0f;
+        continue;
+      }
+      const float* c0 = contrib + static_cast<int64_t>(pos[t * top_k + k0]) * L;
+      const float w0 = j.weights[t * top_k + k0];
       for (int64_t l = 0; l < L; ++l) o[l] = w0 * c0[l];
-      for (int64_t kk = 1; kk < top_k; ++kk) {
+      for (int64_t kk = k0 + 1; kk < top_k; ++kk) {
+        if (pos[t * top_k + kk] < 0) continue;
         const float* c = contrib + static_cast<int64_t>(pos[t * top_k + kk]) * L;
         const float w = j.weights[t * top_k + kk];
         for (int64_t l = 0; l < L; ++l) o[l] += w * c[l];
@@ -483,7 +493,7 @@ int lx_moe_experts_bf16x(const void* latent, const int32_t* ids, const float* we
   (void)stream;
   if (T <= 0) return kOk;
   if (int e = check_common(latent, ids, weights, out, L, I, top_k)) return e;
-  if (top_k > 8 || !gate_up || !down || !workspace || L >= bf16x::kMaxK || I >= bf16x::kMaxK) return fail(kInvalid);
+  if (top_k > 16 || !gate_up || !down || !workspace || L >= bf16x::kMaxK || I >= bf16x::kMaxK) return fail(kInvalid);
   const Job j{static_cast<const uint16_t*>(latent),
               ids,
               weights,
@@ -498,7 +508,7 @@ int lx_moe_experts_decode_bf16(const void* latent, const int32_t* ids, const flo
                                void* stream) {
   // Profiled as moe_experts, which it is.
   if (T <= 0) return kOk;
-  if (top_k > 8 || !workspace) return fail(kInvalid);
+  if (top_k > 16 || !workspace) return fail(kInvalid);
   return lx_moe_experts(latent, ids, weights, gate_up, down, out, T, L, I, top_k, stream);
 }
 

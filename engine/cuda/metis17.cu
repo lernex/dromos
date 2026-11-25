@@ -1,0 +1,856 @@
+// Metis-1.7's own kernels (kernels.h, "Metis-1.7"): the dynamic hyper-connections, the Mamba-3 SISO scan, the
+// compressed attention and its caches, the null-slot routing and the n-gram gate. The rest of a 1.7 step (every
+// product, the experts, the norms of the stream ends, sampling) runs on the kernels 1.6 already has.
+//
+// Every kernel here works on one token, one (sequence, head) or one (sequence, block) at a time, with its sums in a
+// fixed order, so a row's bits never depend on the other rows of the step: the batch invariance dromos spec-check
+// asks of every decode kernel.
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+
+#include <cmath>
+#include <cstdint>
+
+#include "cuda/common.cuh"
+#include "cuda/kernels.h"
+
+namespace {
+
+using bf16 = __nv_bfloat16;
+
+constexpr int kS = 4;  // residual streams
+
+// Mamba-3 geometry (the only one Metis-1.7 has).
+constexpr int kP = 64;   // head dim
+constexpr int kN = 128;  // state dims
+constexpr int kR = 32;   // rotary angles (pairs over the first 64 state dims)
+
+// Attention geometry.
+constexpr int kHeads = 16;
+constexpr int kDh = 256;
+constexpr int kRope = 64;    // the rotary tail [192, 256)
+static_assert(kDh - kRope == 192, "the rotary tail starts at 192");
+constexpr int kWindow = 128;
+constexpr int kBase = 4096;  // YaRN's base context
+constexpr float kPi = 3.14159265358979323846f;
+
+__device__ __forceinline__ float ld_bf16(const void* p, int64_t i) {
+  return __bfloat162float(static_cast<const bf16*>(p)[i]);
+}
+
+template <typename T>
+__device__ __forceinline__ void st(void* p, int64_t i, float v) {
+  static_cast<T*>(p)[i] = lx::from_f32<T>(v);
+}
+
+__device__ __forceinline__ float sigmoidf_(float x) { return 1.0f / (1.0f + expf(-x)); }
+__device__ __forceinline__ float silu_(float x) { return x / (1.0f + expf(-x)); }
+__device__ __forceinline__ float softplus_(float x) { return x > 20.0f ? x : log1pf(expf(x)); }
+__device__ __forceinline__ float round_bf16(float x) { return __bfloat162float(__float2bfloat16_rn(x)); }
+
+// ---- hyper-connections -------------------------------------------------------------------------------------------
+
+constexpr int kMhcThreads = 256;
+constexpr int kMhcCols = 8;  // columns per thread: D <= 2048
+
+// One block per token. Every thread holds its columns of the four streams in registers; warp 0 computes the token's
+// coefficients (16 lanes run the Sinkhorn sweeps on the 4 x 4 matrix, one entry each).
+template <typename HT>
+__global__ void __launch_bounds__(kMhcThreads) mhc_read_kernel(float* __restrict__ streams, const float* __restrict__ proj,
+                                                               int ld_proj, const float* __restrict__ base,
+                                                               const float* __restrict__ alpha, int iters,
+                                                               const bf16* __restrict__ norm_w, float eps, void* h,
+                                                               float* __restrict__ write_out, float scale, int D) {
+  lx::pdl_trigger();
+  lx::pdl_wait();
+  __shared__ float red[32];
+  __shared__ float coef[24];
+  const int t = blockIdx.x, tid = threadIdx.x;
+  float* row = streams + static_cast<int64_t>(t) * kS * D;
+  float v[kS][kMhcCols];
+  float ss = 0.0f;
+#pragma unroll
+  for (int k = 0; k < kMhcCols; ++k) {
+    const int c = tid + k * kMhcThreads;
+#pragma unroll
+    for (int s = 0; s < kS; ++s) {
+      v[s][k] = c < D ? row[s * D + c] : 0.0f;
+      ss = fmaf(v[s][k], v[s][k], ss);
+    }
+  }
+  ss = lx::block_sum(ss, red);
+  if (tid < 32) {
+    const int lane = tid;
+    const float r = rsqrtf(ss / static_cast<float>(kS * D) + 1e-6f);
+    float raw = 0.0f;
+    if (lane < 24) {
+      const float a = alpha[lane < 16 ? 0 : (lane < 20 ? 1 : 2)];
+      raw = base[lane] + a * (r * proj[static_cast<int64_t>(t) * ld_proj + lane]);
+    }
+    // Sinkhorn in the log domain on lanes 0..15 (lane = 4 * row + col): rows are groups of 4 adjacent lanes (xor 1,
+    // 2), columns the lanes 4 apart (xor 4, 8). Lanes 16..31 carry zeros through the same shuffles.
+    float lm = lane < 16 ? raw + ((lane >> 2) == (lane & 3) ? 2.0f : 0.0f) : 0.0f;
+    for (int it = 0; it < iters; ++it) {
+      float mx = fmaxf(lm, __shfl_xor_sync(0xffffffffu, lm, 1));
+      mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
+      float e = expf(lm - mx);
+      e += __shfl_xor_sync(0xffffffffu, e, 1);
+      e += __shfl_xor_sync(0xffffffffu, e, 2);
+      lm -= mx + logf(e);
+      mx = fmaxf(lm, __shfl_xor_sync(0xffffffffu, lm, 4));
+      mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 8));
+      e = expf(lm - mx);
+      e += __shfl_xor_sync(0xffffffffu, e, 4);
+      e += __shfl_xor_sync(0xffffffffu, e, 8);
+      lm -= mx + logf(e);
+    }
+    // read (lanes 16..19) and write (20..23) softmaxes: groups of 4 adjacent lanes again
+    const float g = (lane >= 16 && lane < 24) ? raw : 0.0f;
+    float gm = fmaxf(g, __shfl_xor_sync(0xffffffffu, g, 1));
+    gm = fmaxf(gm, __shfl_xor_sync(0xffffffffu, gm, 2));
+    float ge = expf(g - gm);
+    float gs = ge + __shfl_xor_sync(0xffffffffu, ge, 1);
+    gs += __shfl_xor_sync(0xffffffffu, gs, 2);
+    if (lane < 16) coef[lane] = expf(lm);
+    else if (lane < 24) coef[lane] = ge / gs;
+    if (lane >= 20 && lane < 24) write_out[static_cast<int64_t>(t) * kS + (lane - 20)] = scale * (ge / gs);
+  }
+  __syncthreads();
+  float src[kMhcCols];
+  float ss2 = 0.0f;
+#pragma unroll
+  for (int k = 0; k < kMhcCols; ++k) {
+    const int c = tid + k * kMhcThreads;
+    float a = 0.0f;
+#pragma unroll
+    for (int i = 0; i < kS; ++i) a = fmaf(coef[16 + i], v[i][k], a);
+    src[k] = a;
+    ss2 = fmaf(a, a, ss2);
+    if (c < D) {
+#pragma unroll
+      for (int o = 0; o < kS; ++o) {
+        float m = 0.0f;
+#pragma unroll
+        for (int i = 0; i < kS; ++i) m = fmaf(coef[o * kS + i], v[i][k], m);
+        row[o * D + c] = m;
+      }
+    }
+  }
+  ss2 = lx::block_sum(ss2, red);
+  const float rinv = rsqrtf(ss2 / static_cast<float>(D) + eps);
+#pragma unroll
+  for (int k = 0; k < kMhcCols; ++k) {
+    const int c = tid + k * kMhcThreads;
+    if (c < D) st<HT>(h, static_cast<int64_t>(t) * D + c, src[k] * rinv * __bfloat162float(norm_w[c]));
+  }
+}
+
+__global__ void mhc_write_kernel(float* __restrict__ streams, const float* __restrict__ write,
+                                 const float* __restrict__ update, float* __restrict__ save,
+                                 const float* __restrict__ gate, const float* __restrict__ src, int D) {
+  lx::pdl_trigger();
+  lx::pdl_wait();
+  const int t = blockIdx.y;
+  const int c = blockIdx.x * blockDim.x + threadIdx.x;
+  if (c >= D) return;
+  const float u = update[static_cast<int64_t>(t) * D + c];
+  const float g = gate ? gate[c] : 0.0f;
+#pragma unroll
+  for (int s = 0; s < kS; ++s) {
+    const int64_t i = (static_cast<int64_t>(t) * kS + s) * D + c;
+    float x = fmaf(write[static_cast<int64_t>(t) * kS + s], u, streams[i]);
+    if (save) save[i] = x;
+    if (gate) x = fmaf(g, src[i], x);
+    streams[i] = x;
+  }
+}
+
+__global__ void final_kernel(const float* __restrict__ streams, const float* __restrict__ gate,
+                             const float* __restrict__ exit, float* __restrict__ out, int D) {
+  lx::pdl_trigger();
+  lx::pdl_wait();
+  const int t = blockIdx.y;
+  const int c = blockIdx.x * blockDim.x + threadIdx.x;
+  if (c >= D) return;
+  const float* row = streams + static_cast<int64_t>(t) * kS * D + c;
+  float acc = 0.0f;
+#pragma unroll
+  for (int s = 0; s < kS; ++s) acc += row[s * D];
+  acc = acc / kS;
+  if (gate) acc = fmaf(gate[c], exit[static_cast<int64_t>(t) * D + c], acc);
+  out[static_cast<int64_t>(t) * D + c] = acc;
+}
+
+// ---- Mamba-3 -------------------------------------------------------------------------------------------------------
+
+constexpr int kMambaThreads = 256;  // thread (p, q): state row p = tid / 4, columns [32 q, 32 q + 32)
+
+// One block per (head, sequence), walking the sequence's tokens in order with the head's state in registers.
+template <typename OT>
+__global__ void __launch_bounds__(kMambaThreads) mamba3_kernel(const float* __restrict__ zx, int ld_zx,
+                                                               const float* __restrict__ ctrl, int ld_ctrl,
+                                                               lx_m17_mamba prm, float* __restrict__ angle_st,
+                                                               float* __restrict__ ssm_st, float* __restrict__ k_st,
+                                                               float* __restrict__ v_st, lx_m17_step step,
+                                                               void* out, int H, float eps) {
+  lx::pdl_trigger();
+  lx::pdl_wait();
+  const int h = blockIdx.x, seq = blockIdx.y, tid = threadIdx.x;
+  const int t0 = step.cu[seq], t1 = step.cu[seq + 1];
+  if (t0 == t1) return;
+  const int64_t slot = step.slots[seq];
+  const bool fresh = step.has_state[seq] == 0;
+  const int pp = tid >> 2, q = tid & 3;
+  const int HP = H * kP;
+  float* ssm = ssm_st + (slot * H + h) * kP * kN + pp * kN + q * 32;
+  float* ang_g = angle_st + (slot * H + h) * kR;
+  float* k_g = k_st + (slot * H + h) * kN;
+  float* v_g = v_st + (slot * H + h) * kP;
+
+  __shared__ float sh_k[kN], sh_q[kN], sh_kprev[kN], sh_v[kP], sh_vprev[kP], sh_y[kP];
+  __shared__ float sh_ang[kR], sh_cos[kR], sh_sin[kR];
+  __shared__ float sh_red[9], sh_sc[4];
+
+  float s[32];
+  if (fresh) {
+#pragma unroll
+    for (int i = 0; i < 32; ++i) s[i] = 0.0f;
+  } else {
+#pragma unroll
+    for (int i = 0; i < 32; i += 4) {
+      const float4 w = *reinterpret_cast<const float4*>(ssm + i);
+      s[i] = w.x, s[i + 1] = w.y, s[i + 2] = w.z, s[i + 3] = w.w;
+    }
+  }
+  if (tid < kR) sh_ang[tid] = fresh ? 0.0f : ang_g[tid];
+  if (tid < kN) sh_kprev[tid] = fresh ? 0.0f : k_g[tid];
+  if (tid < kP) sh_vprev[tid] = fresh ? 0.0f : v_g[tid];
+  const float dt_bias = prm.dt_bias[h], Dh = prm.D[h];
+  __syncthreads();
+
+  for (int t = t0; t < t1; ++t) {
+    const float* c = ctrl + static_cast<int64_t>(t) * ld_ctrl;
+    // B (threads 0..127) and C (128..255), their sums of squares per warp
+    const float bc = c[tid];
+    const float sq = lx::warp_sum(bc * bc);
+    if ((tid & 31) == 0) sh_red[tid >> 5] = sq;
+    if (tid == 0) {
+      const float dd_dt = c[2 * kN + h], dd_a = c[2 * kN + H + h], tr = c[2 * kN + 2 * H + h];
+      const float dt = softplus_(dd_dt + dt_bias);
+      const float neg = fminf(dd_a, 0.0f), pos = fmaxf(dd_a, 0.0f);
+      const float a = -fmaxf(pos + 1.0f / (1.0f - neg), 1e-4f);
+      const float decay = expf(a * dt);
+      const float sg = sigmoidf_(tr);
+      sh_sc[0] = dt;
+      sh_sc[1] = decay;
+      sh_sc[2] = decay * (dt * (1.0f - sg));
+      sh_sc[3] = dt * sg;
+    }
+    if (tid < kP) sh_v[tid] = zx[static_cast<int64_t>(t) * ld_zx + HP + h * kP + tid];
+    __syncthreads();
+    if (tid < kR) {
+      float th = sh_ang[tid] + tanhf(c[2 * kN + 3 * H + tid]) * kPi * sh_sc[0];
+      th = th - 2.0f * kPi * floorf(th / (2.0f * kPi));
+      sh_ang[tid] = th;
+      float sn, cs;
+      sincosf(th, &sn, &cs);
+      sh_cos[tid] = cs;
+      sh_sin[tid] = sn;
+    }
+    if (tid < kN) {
+      const float r = rsqrtf((sh_red[0] + sh_red[1] + sh_red[2] + sh_red[3]) / kN + eps);
+      sh_k[tid] = bc * r * ld_bf16(prm.B_norm, tid) + prm.B_bias[h * kN + tid];
+    } else {
+      const int n = tid - kN;
+      const float r = rsqrtf((sh_red[4] + sh_red[5] + sh_red[6] + sh_red[7]) / kN + eps);
+      sh_q[n] = bc * r * ld_bf16(prm.C_norm, n) + prm.C_bias[h * kN + n];
+    }
+    __syncthreads();
+    if (tid < 2 * kR) {
+      float* x = tid < kR ? sh_k : sh_q;
+      const int j = tid & (kR - 1);
+      const float x0 = x[2 * j], x1 = x[2 * j + 1];
+      x[2 * j] = x0 * sh_cos[j] - x1 * sh_sin[j];
+      x[2 * j + 1] = x0 * sh_sin[j] + x1 * sh_cos[j];
+    }
+    __syncthreads();
+    {
+      const float decay = sh_sc[1], beta = sh_sc[2], gamma = sh_sc[3];
+      const float vp = sh_vprev[pp] * beta, vc = sh_v[pp] * gamma;
+      float acc = 0.0f;
+#pragma unroll
+      for (int i = 0; i < 32; ++i) {
+        const int n = q * 32 + i;
+        s[i] = fmaf(decay, s[i], fmaf(vp, sh_kprev[n], vc * sh_k[n]));
+        acc = fmaf(s[i], sh_q[n], acc);
+      }
+      acc += __shfl_xor_sync(0xffffffffu, acc, 1);
+      acc += __shfl_xor_sync(0xffffffffu, acc, 2);
+      if (q == 0) sh_y[pp] = fmaf(Dh, sh_v[pp], acc);
+    }
+    __syncthreads();
+    if (tid < 32) {
+      const float y0 = sh_y[tid], y1 = sh_y[tid + 32];
+      const float s2 = lx::warp_sum(y0 * y0 + y1 * y1);
+      if (tid == 0) sh_red[8] = rsqrtf(s2 / kP + eps);
+    }
+    if (tid < kN) sh_kprev[tid] = sh_k[tid];
+    if (tid < kP) sh_vprev[tid] = sh_v[tid];
+    __syncthreads();
+    if (tid < kP) {
+      const int col = h * kP + tid;
+      const float z = zx[static_cast<int64_t>(t) * ld_zx + col];
+      const float o = sh_y[tid] * sh_red[8] * ld_bf16(prm.gate_w, col) * silu_(z);
+      st<OT>(out, static_cast<int64_t>(t) * HP + col, o);
+    }
+  }
+#pragma unroll
+  for (int i = 0; i < 32; i += 4) *reinterpret_cast<float4*>(ssm + i) = make_float4(s[i], s[i + 1], s[i + 2], s[i + 3]);
+  if (tid < kR) ang_g[tid] = sh_ang[tid];
+  if (tid < kN) k_g[tid] = sh_kprev[tid];
+  if (tid < kP) v_g[tid] = sh_vprev[tid];
+}
+
+// ---- attention -----------------------------------------------------------------------------------------------------
+
+// q_lat and the window key of one token: two RMSNorms over slices of its projection row.
+__global__ void attn_prep_kernel(const float* __restrict__ proj, int ld, const bf16* __restrict__ q_norm,
+                                 const bf16* __restrict__ kv_norm, float eps, bf16* __restrict__ q_lat,
+                                 bf16* __restrict__ key) {
+  lx::pdl_trigger();
+  lx::pdl_wait();
+  __shared__ float red[32];
+  const int t = blockIdx.x, tid = threadIdx.x;  // 256 threads
+  const float* row = proj + static_cast<int64_t>(t) * ld;
+  const float a = row[tid], b = row[tid + 256], k = row[512 + tid];
+  const float sq = lx::block_sum(a * a + b * b, red);
+  const float rq = rsqrtf(sq / 512.0f + eps);
+  q_lat[static_cast<int64_t>(t) * 512 + tid] = __float2bfloat16_rn(a * rq * __bfloat162float(q_norm[tid]));
+  q_lat[static_cast<int64_t>(t) * 512 + tid + 256] = __float2bfloat16_rn(b * rq * __bfloat162float(q_norm[tid + 256]));
+  const float sk = lx::block_sum(k * k, red);
+  const float rk = rsqrtf(sk / 256.0f + eps);
+  key[static_cast<int64_t>(t) * kDh + tid] = __float2bfloat16_rn(k * rk * __bfloat162float(kv_norm[tid]));
+}
+
+// A compress row of position `pos` of sequence `seq`: from the step (positions from its start) or the raw ring.
+__device__ __forceinline__ const float* raw_row(const float* proj, int ld, const lx_m17_cache& c, int64_t slot, int t0,
+                                                int start, int pos) {
+  if (pos >= start) return proj + static_cast<int64_t>(t0 + pos - start) * ld + 768;
+  return c.raw + (slot * c.ring + pos % c.ring) * c.raw_width;
+}
+
+// One block per (sequence, block it may complete); thread d pools dimension d.
+__global__ void attn_pool_kernel(const float* __restrict__ proj, int ld, lx_m17_cache c, lx_m17_step step, float eps) {
+  lx::pdl_trigger();
+  lx::pdl_wait();
+  __shared__ float red[32];
+  const int seq = blockIdx.x, tid = threadIdx.x;  // 256 threads
+  const int t0 = step.cu[seq], n = step.cu[seq + 1] - t0;
+  const int start = step.start[seq];
+  const int b = start / c.ratio + static_cast<int>(blockIdx.y);
+  if (n == 0 || (b + 1) * c.ratio > start + n || b >= c.cap) return;
+  const int64_t slot = step.slots[seq];
+  float pooled;
+  if (c.ratio == 128) {
+    // HCA: one series over the block's 128 rows, score [0, 256) + pos_bias[r], value [256, 512)
+    float m = -INFINITY, l = 0.0f, acc = 0.0f;
+    for (int r = 0; r < 128; ++r) {
+      const float* row = raw_row(proj, ld, c, slot, t0, start, b * 128 + r);
+      const float sc = row[tid] + ld_bf16(c.pos_bias, r * kDh + tid);
+      const float kv = row[256 + tid];
+      const float mn = fmaxf(m, sc);
+      const float f = expf(m - mn), e = expf(sc - mn);
+      l = l * f + e;
+      acc = acc * f + e * kv;
+      m = mn;
+    }
+    pooled = acc / l;
+  } else {
+    // CSA: series 0 over positions 4b .. 4b + 3 (score [0, 256), value [256, 512)); series 1 over 4b - 2 .. 4b + 1
+    // (score [512, 768), value [768, 1024)), where a position before 0 is a zero row that still takes its weight.
+    float series[2];
+    for (int s = 0; s < 2; ++s) {
+      const int first = 4 * b - 2 * s;
+      float sc[4], kv[4], mx = -INFINITY;
+      for (int r = 0; r < 4; ++r) {
+        const int pos = first + r;
+        float a = 0.0f, v = 0.0f;
+        if (pos >= 0) {
+          const float* row = raw_row(proj, ld, c, slot, t0, start, pos);
+          a = row[512 * s + tid];
+          v = row[512 * s + 256 + tid];
+        }
+        sc[r] = a + ld_bf16(c.pos_bias, (s * 4 + r) * kDh + tid);
+        kv[r] = v;
+        mx = fmaxf(mx, sc[r]);
+      }
+      float l = 0.0f, acc = 0.0f;
+      for (int r = 0; r < 4; ++r) {
+        const float e = expf(sc[r] - mx);
+        l += e;
+        acc += e * kv[r];
+      }
+      series[s] = acc / l;
+    }
+    pooled = 0.5f * (series[0] + series[1]);
+  }
+  const float sq = lx::block_sum(pooled * pooled, red);
+  const float r = rsqrtf(sq / kDh + eps);
+  static_cast<bf16*>(c.blocks)[(slot * c.cap + b) * kDh + tid] =
+      __float2bfloat16_rn(pooled * r * ld_bf16(c.kv_norm, tid));
+  if (c.index) {
+    // The indexer's key: the same two series over its 256 columns (from 768 + 1024 of the row), 64 dims each, on
+    // threads 0..63; the others add zeros to the norm's sum.
+    float p = 0.0f;
+    if (tid < 64) {
+      float series[2];
+      for (int s = 0; s < 2; ++s) {
+        const int first = 4 * b - 2 * s;
+        float sc[4], kv[4], mx = -INFINITY;
+        for (int rr = 0; rr < 4; ++rr) {
+          const int pos = first + rr;
+          float a = 0.0f, v = 0.0f;
+          if (pos >= 0) {
+            const float* row = raw_row(proj, ld, c, slot, t0, start, pos) + 1024;
+            a = row[128 * s + tid];
+            v = row[128 * s + 64 + tid];
+          }
+          sc[rr] = a + ld_bf16(c.idx_bias, (s * 4 + rr) * 64 + tid);
+          kv[rr] = v;
+          mx = fmaxf(mx, sc[rr]);
+        }
+        float l = 0.0f, acc = 0.0f;
+        for (int rr = 0; rr < 4; ++rr) {
+          const float e = expf(sc[rr] - mx);
+          l += e;
+          acc += e * kv[rr];
+        }
+        series[s] = acc / l;
+      }
+      p = 0.5f * (series[0] + series[1]);
+    }
+    const float s2 = lx::block_sum(p * p, red);
+    if (tid < 64) {
+      const float ri = rsqrtf(s2 / 64.0f + eps);
+      static_cast<bf16*>(c.index)[(slot * c.cap + b) * 64 + tid] = __float2bfloat16_rn(p * ri * ld_bf16(c.idx_norm, tid));
+    }
+  }
+}
+
+// YaRN frequencies and the magnitude scale of a rotary series of `len` positions (len <= 4096: plain RoPE).
+__device__ __forceinline__ void yarn(const float* rope, int len, int i, float& freq, float& mscale) {
+  const float inv = rope[i];
+  if (len <= kBase) {
+    freq = inv;
+    mscale = 1.0f;
+    return;
+  }
+  const float scale = static_cast<float>(len) / static_cast<float>(kBase);
+  const float ramp = rope[32 + i];
+  freq = (1.0f - ramp) * (inv / scale) + ramp * inv;
+  mscale = 0.1f * logf(scale) + 1.0f;
+}
+
+constexpr int kAttnThreads = 512;  // a warp per head
+constexpr int kTile = 32;          // keys per shared-memory tile
+
+// One block per token: the 16 heads share every key, so the block loads each tile of keys once, ropes it, and every warp
+// scores its head against it with an online softmax.
+__global__ void __launch_bounds__(kAttnThreads) attention_kernel(const float* __restrict__ qfull,
+                                                                 const bf16* __restrict__ q_head_norm, float eps,
+                                                                 const bf16* __restrict__ key_new, lx_m17_cache c,
+                                                                 const float* __restrict__ sink,
+                                                                 const float* __restrict__ rope, int horizon,
+                                                                 const int32_t* __restrict__ selected, int top_k,
+                                                                 lx_m17_step step, float* __restrict__ out) {
+  lx::pdl_trigger();
+  lx::pdl_wait();
+  __shared__ float tile[kTile][kDh];
+  __shared__ int tile_pos[kTile];
+  __shared__ float fw[32], fb[32], msw, msb;
+  const int t = blockIdx.x, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const int seq = step.tok_seq[t], p = step.tok_pos[t];
+  const int t0 = step.cu[seq], start = step.start[seq];
+  const int end = start + (step.cu[seq + 1] - t0);  // the sequence's length after this step
+  const int64_t slot = step.slots[seq];
+  const int blk_len = (end + c.ratio - 1) / c.ratio;
+  if (tid < 32) {
+    float f, ms;
+    yarn(rope, end, tid, f, ms);
+    fw[tid] = f;
+    if (tid == 0) msw = ms;
+    yarn(rope, blk_len, tid, f, ms);
+    fb[tid] = f;
+    if (tid == 0) msb = ms;
+  }
+  __syncthreads();
+
+  // the query of head `warp`: lane holds dims [8 lane, 8 lane + 8)
+  float qv[8];
+  {
+    const float* qr = qfull + (static_cast<int64_t>(t) * kHeads + warp) * kDh + lane * 8;
+    float ss = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      qv[i] = qr[i];
+      ss = fmaf(qv[i], qv[i], ss);
+    }
+    ss = lx::warp_sum(ss);
+    const float r = rsqrtf(ss / kDh + eps);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) qv[i] = qv[i] * r * __bfloat162float(q_head_norm[lane * 8 + i]);
+    // rotate halves over [192, 256): lanes 24..27 hold the first half, 28..31 the second, lane l pairs with l ^ 4
+    float other[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) other[i] = __shfl_xor_sync(0xffffffffu, qv[i], 4);
+    if (lane >= 24) {
+      const bool first = lane < 28;
+      const int f0 = (lane & 3) * 8;
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        float sn, cs;
+        sincosf(static_cast<float>(p) * fw[f0 + i], &sn, &cs);
+        cs *= msw;
+        sn *= msw;
+        qv[i] = first ? qv[i] * cs - other[i] * sn : qv[i] * cs + other[i] * sn;
+      }
+    }
+  }
+
+  // the keys: the window, then the blocks
+  const int w_lo = max(0, p - kWindow + 1);
+  const int n_win = p - w_lo + 1;
+  int b_lo = 0, b_hi = p / c.ratio;
+  const bool use_sel = selected != nullptr && c.ratio == 4 && end > kBase;
+  if (c.ratio == 4 && end <= kBase) b_lo = max(0, (p / kWindow + 1) * (kWindow / 4) - horizon);
+  b_hi = min(b_hi, c.cap);
+  const int n_blk = use_sel ? top_k : max(0, b_hi - b_lo);
+  const int total = n_win + n_blk;
+
+  float m = -INFINITY, l = 0.0f, acc[8];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) acc[i] = 0.0f;
+  const float scale = rsqrtf(static_cast<float>(kDh));
+
+  for (int k0 = 0; k0 < total; k0 += kTile) {
+    const int nk = min(kTile, total - k0);
+    __syncthreads();  // the previous tile is consumed
+    // load: thread -> key tid / 16, dims [16 (tid % 16), + 16)
+    {
+      const int kk = tid >> 4, d0 = (tid & 15) * 16;
+      int pos = -1;  // the rotary position, -1 for an absent key
+      const bf16* src = nullptr;
+      if (kk < nk) {
+        const int j = k0 + kk;
+        if (j < n_win) {
+          const int wp = w_lo + j;
+          src = wp >= start ? key_new + static_cast<int64_t>(t0 + wp - start) * kDh
+                            : static_cast<const bf16*>(c.window) + (slot * kWindow + wp % kWindow) * kDh;
+          pos = wp;
+        } else {
+          const int bi = use_sel ? selected[static_cast<int64_t>(t) * top_k + (j - n_win)] : b_lo + (j - n_win);
+          if (bi >= 0 && bi < b_hi) {
+            src = static_cast<const bf16*>(c.blocks) + (slot * c.cap + bi) * kDh;
+            pos = bi;
+          }
+        }
+      }
+#pragma unroll
+      for (int i = 0; i < 16; ++i) tile[kk][d0 + i] = src ? __bfloat162float(src[d0 + i]) : 0.0f;
+      if ((tid & 15) == 0) tile_pos[kk] = pos;
+    }
+    __syncthreads();
+    // rope the tile's tails: 32 keys x 32 pairs over 512 threads
+    for (int idx = tid; idx < kTile * 32; idx += kAttnThreads) {
+      const int kk = idx >> 5, i = idx & 31;
+      const int pos = tile_pos[kk];
+      if (kk < nk && pos >= 0) {
+        const bool win = (k0 + kk) < n_win;
+        float sn, cs;
+        sincosf(static_cast<float>(pos) * (win ? fw[i] : fb[i]), &sn, &cs);
+        const float ms = win ? msw : msb;
+        cs *= ms;
+        sn *= ms;
+        const float x1 = tile[kk][192 + i], x2 = tile[kk][224 + i];
+        tile[kk][192 + i] = x1 * cs - x2 * sn;
+        tile[kk][224 + i] = x2 * cs + x1 * sn;
+      }
+    }
+    __syncthreads();
+    for (int kk = 0; kk < nk; ++kk) {
+      if (tile_pos[kk] < 0) continue;  // a selected slot with no block
+      const float4 a = *reinterpret_cast<const float4*>(&tile[kk][lane * 8]);
+      const float4 b = *reinterpret_cast<const float4*>(&tile[kk][lane * 8 + 4]);
+      const float kv[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+      float d = 0.0f;
+#pragma unroll
+      for (int i = 0; i < 8; ++i) d = fmaf(qv[i], kv[i], d);
+      d = lx::warp_sum(d) * scale;
+      const float mn = fmaxf(m, d);
+      const float f = expf(m - mn), e = expf(d - mn);
+      l = l * f + e;
+#pragma unroll
+      for (int i = 0; i < 8; ++i) acc[i] = fmaf(e, kv[i], acc[i] * f);
+      m = mn;
+    }
+  }
+  // the sink joins the softmax with no value
+  const float sk = sink[warp];
+  const float mn = fmaxf(m, sk);
+  const float f = expf(m - mn);
+  l = l * f + expf(sk - mn);
+  float* o = out + (static_cast<int64_t>(t) * kHeads + warp) * kDh + lane * 8;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) o[i] = acc[i] * f / l;
+}
+
+// The rings after the step: a token among its sequence's last 128 writes its key to the window ring, and one among the
+// last `ring` writes its compress row to the raw ring.
+__global__ void attn_store_kernel(const float* __restrict__ proj, int ld, const bf16* __restrict__ key, lx_m17_cache c,
+                                  lx_m17_step step) {
+  lx::pdl_trigger();
+  lx::pdl_wait();
+  const int t = blockIdx.x, tid = threadIdx.x;
+  const int seq = step.tok_seq[t], p = step.tok_pos[t];
+  const int end = step.start[seq] + (step.cu[seq + 1] - step.cu[seq]);
+  const int64_t slot = step.slots[seq];
+  if (p >= end - kWindow && tid < kDh)
+    static_cast<bf16*>(c.window)[(slot * kWindow + p % kWindow) * kDh + tid] = key[static_cast<int64_t>(t) * kDh + tid];
+  if (p >= end - c.ring) {
+    float* dst = c.raw + (slot * c.ring + p % c.ring) * c.raw_width;
+    const float* src = proj + static_cast<int64_t>(t) * ld + 768;
+    for (int i = tid; i < c.raw_width; i += blockDim.x) dst[i] = src[i];
+  }
+}
+
+// ---- routing -------------------------------------------------------------------------------------------------------
+
+constexpr int kRouteWarps = 8;
+constexpr int kMaxSlots = 16;
+constexpr int kPerLane = 16;  // E <= 512
+
+// One warp per token.
+__global__ void route_kernel(const float* __restrict__ logits, int ld, const float* __restrict__ bias,
+                             int32_t* __restrict__ ids, float* __restrict__ weights, int T, int E, int slots,
+                             int top_k, float null_bias) {
+  lx::pdl_trigger();
+  lx::pdl_wait();
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const int t = blockIdx.x * kRouteWarps + warp;
+  if (t >= T) return;
+  const float* row = logits + static_cast<int64_t>(t) * ld;
+  float score[kPerLane], sig[kPerLane];
+#pragma unroll
+  for (int i = 0; i < kPerLane; ++i) {
+    const int e = lane + 32 * i;
+    if (e < E) {
+      sig[i] = sigmoidf_(round_bf16(row[e]));
+      score[i] = sig[i] + bias[e];
+    } else {
+      sig[i] = 0.0f;
+      score[i] = -INFINITY;
+    }
+  }
+  const bool has_null = slots > top_k;
+  const float null_sig = has_null ? sigmoidf_(round_bf16(row[E])) : 0.0f;
+  int pick[kMaxSlots];
+  float pick_score[kMaxSlots], pick_sig[kMaxSlots];
+  for (int k = 0; k < slots; ++k) {
+    // this lane's best: the highest score, the lowest index among equals (scanned in ascending index)
+    float best = -INFINITY;
+    int bi = 0x7fffffff;
+#pragma unroll
+    for (int i = 0; i < kPerLane; ++i) {
+      if (score[i] > best) {
+        best = score[i];
+        bi = lane + 32 * i;
+      }
+    }
+    for (int o = 16; o > 0; o >>= 1) {
+      const float ob = __shfl_xor_sync(0xffffffffu, best, o);
+      const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+      if (ob > best || (ob == best && oi < bi)) {
+        best = ob;
+        bi = oi;
+      }
+    }
+    pick[k] = bi;
+    pick_score[k] = best;
+    float s = 0.0f;
+#pragma unroll
+    for (int i = 0; i < kPerLane; ++i)
+      if (lane + 32 * i == bi) {
+        s = sig[i];
+        score[i] = -INFINITY;
+      }
+    pick_sig[k] = lx::warp_sum(s);  // exactly one lane holds it
+  }
+  if (lane == 0) {
+    float sum = 0.0f;
+    int n_real = 0;
+    bool real[kMaxSlots];
+    for (int k = 0; k < slots; ++k) {
+      real[k] = !has_null || (pick_score[k] - null_sig) > null_bias;
+      if (real[k]) {
+        sum += pick_sig[k];
+        ++n_real;
+      }
+    }
+    if (has_null) sum += static_cast<float>(slots - n_real) * null_sig;
+    sum = fmaxf(sum, 1e-9f);
+    for (int k = 0; k < slots; ++k) {
+      ids[static_cast<int64_t>(t) * slots + k] = real[k] ? pick[k] : -1;
+      weights[static_cast<int64_t>(t) * slots + k] = real[k] ? pick_sig[k] / sum : 0.0f;
+    }
+  }
+}
+
+// ---- the n-gram gate -----------------------------------------------------------------------------------------------
+
+template <typename HT>
+__global__ void engram_kernel(void* h, const float* __restrict__ kv, int ld_kv, const bf16* __restrict__ qw,
+                              const bf16* __restrict__ kw, float eps, int D) {
+  lx::pdl_trigger();
+  lx::pdl_wait();
+  __shared__ float red[32];
+  const int t = blockIdx.x, tid = threadIdx.x;
+  HT* hr = static_cast<HT*>(h) + static_cast<int64_t>(t) * D;
+  const float* kr = kv + static_cast<int64_t>(t) * ld_kv;
+  float sh = 0.0f, sk = 0.0f;
+  for (int c = tid; c < D; c += blockDim.x) {
+    const float a = lx::to_f32(hr[c]), b = kr[c];
+    sh = fmaf(a, a, sh);
+    sk = fmaf(b, b, sk);
+  }
+  sh = lx::block_sum(sh, red);
+  sk = lx::block_sum(sk, red);
+  const float rh = rsqrtf(sh / D + eps), rk = rsqrtf(sk / D + eps);
+  float dot = 0.0f;
+  for (int c = tid; c < D; c += blockDim.x)
+    dot = fmaf(lx::to_f32(hr[c]) * rh * __bfloat162float(qw[c]), kr[c] * rk * __bfloat162float(kw[c]), dot);
+  dot = lx::block_sum(dot, red);
+  const float alpha = sigmoidf_(dot * rsqrtf(static_cast<float>(D)));
+  for (int c = tid; c < D; c += blockDim.x) hr[c] = lx::from_f32<HT>(fmaf(alpha, kr[D + c], lx::to_f32(hr[c])));
+}
+
+int status() { return static_cast<int>(cudaGetLastError()); }
+
+}  // namespace
+
+extern "C" int lx_m17_mhc_read(float* streams, const float* proj, int ld_proj, const float* base, const float* alpha,
+                               int iters, const void* norm_w, float eps, void* h, lx_dtype h_dtype, float* write_out,
+                               float scale, int T, int D, void* stream) {
+  if (T <= 0) return 0;
+  if (D > kMhcThreads * kMhcCols || !streams || !proj || !base || !alpha || !norm_w || !h || !write_out)
+    return static_cast<int>(cudaErrorInvalidValue);
+  auto s = static_cast<cudaStream_t>(stream);
+  const auto* nw = static_cast<const bf16*>(norm_w);
+  if (h_dtype == LX_BF16)
+    lx::launch_pdl(mhc_read_kernel<bf16>, dim3(T), dim3(kMhcThreads), 0, s, streams, proj, ld_proj, base, alpha, iters,
+                   nw, eps, h, write_out, scale, D);
+  else
+    lx::launch_pdl(mhc_read_kernel<float>, dim3(T), dim3(kMhcThreads), 0, s, streams, proj, ld_proj, base, alpha, iters,
+                   nw, eps, h, write_out, scale, D);
+  return status();
+}
+
+extern "C" int lx_m17_mhc_write(float* streams, const float* write, const float* update, float* save, const float* gate,
+                                const float* src, int T, int D, void* stream) {
+  if (T <= 0) return 0;
+  if (!streams || !write || !update || (gate && !src)) return static_cast<int>(cudaErrorInvalidValue);
+  lx::launch_pdl(mhc_write_kernel, dim3((D + 255) / 256, T), dim3(256), 0, static_cast<cudaStream_t>(stream), streams,
+                 write, update, save, gate, src, D);
+  return status();
+}
+
+extern "C" int lx_m17_final(const float* streams, const float* gate, const float* exit, float* out, int T, int D,
+                            void* stream) {
+  if (T <= 0) return 0;
+  if (!streams || !out || (gate && !exit)) return static_cast<int>(cudaErrorInvalidValue);
+  lx::launch_pdl(final_kernel, dim3((D + 255) / 256, T), dim3(256), 0, static_cast<cudaStream_t>(stream), streams, gate,
+                 exit, out, D);
+  return status();
+}
+
+extern "C" int lx_m17_mamba3(const float* zx, int ld_zx, const float* ctrl, int ld_ctrl, const lx_m17_mamba* params,
+                             float* angle, float* ssm, float* k, float* v, const lx_m17_step* step, int n_seq,
+                             void* out, lx_dtype out_dtype, int H, float eps, void* stream) {
+  if (n_seq <= 0) return 0;
+  if (!zx || !ctrl || !params || !angle || !ssm || !k || !v || !step || !out || H <= 0 ||
+      ld_ctrl < 2 * kN + 3 * H + kR || ld_zx < 2 * H * kP)
+    return static_cast<int>(cudaErrorInvalidValue);
+  auto s = static_cast<cudaStream_t>(stream);
+  if (out_dtype == LX_BF16)
+    lx::launch_pdl(mamba3_kernel<bf16>, dim3(H, n_seq), dim3(kMambaThreads), 0, s, zx, ld_zx, ctrl, ld_ctrl, *params,
+                   angle, ssm, k, v, *step, out, H, eps);
+  else
+    lx::launch_pdl(mamba3_kernel<float>, dim3(H, n_seq), dim3(kMambaThreads), 0, s, zx, ld_zx, ctrl, ld_ctrl, *params,
+                   angle, ssm, k, v, *step, out, H, eps);
+  return status();
+}
+
+extern "C" int lx_m17_attn_prep(const float* proj, int ld, const void* q_norm, const void* kv_norm, float eps,
+                                void* q_lat, void* key, int T, void* stream) {
+  if (T <= 0) return 0;
+  if (!proj || ld < 768 || !q_norm || !kv_norm || !q_lat || !key) return static_cast<int>(cudaErrorInvalidValue);
+  lx::launch_pdl(attn_prep_kernel, dim3(T), dim3(256), 0, static_cast<cudaStream_t>(stream), proj, ld,
+                 static_cast<const bf16*>(q_norm), static_cast<const bf16*>(kv_norm), eps, static_cast<bf16*>(q_lat),
+                 static_cast<bf16*>(key));
+  return status();
+}
+
+extern "C" int lx_m17_attn_pool(const float* proj, int ld, const lx_m17_cache* cache, const lx_m17_step* step, int n_seq,
+                                int max_blocks, float eps, void* stream) {
+  if (n_seq <= 0 || max_blocks <= 0) return 0;
+  if (!proj || !cache || !step || (cache->ratio != 128 && cache->ratio != 4)) return static_cast<int>(cudaErrorInvalidValue);
+  lx::launch_pdl(attn_pool_kernel, dim3(n_seq, max_blocks), dim3(256), 0, static_cast<cudaStream_t>(stream), proj, ld,
+                 *cache, *step, eps);
+  return status();
+}
+
+extern "C" int lx_m17_attention(const float* qfull, const void* q_head_norm, float eps, const void* key,
+                                const lx_m17_cache* cache, const float* sink, const float* rope, int horizon,
+                                const int32_t* selected, int top_k, const lx_m17_step* step, float* out, int T,
+                                void* stream) {
+  if (T <= 0) return 0;
+  if (!qfull || !q_head_norm || !key || !cache || !sink || !rope || !step || !out)
+    return static_cast<int>(cudaErrorInvalidValue);
+  lx::launch_pdl(attention_kernel, dim3(T), dim3(kAttnThreads), 0, static_cast<cudaStream_t>(stream), qfull,
+                 static_cast<const bf16*>(q_head_norm), eps, static_cast<const bf16*>(key), *cache, sink, rope, horizon,
+                 selected, top_k, *step, out);
+  return status();
+}
+
+extern "C" int lx_m17_attn_store(const float* proj, int ld, const void* key, const lx_m17_cache* cache,
+                                 const lx_m17_step* step, int T, void* stream) {
+  if (T <= 0) return 0;
+  if (!proj || !key || !cache || !step) return static_cast<int>(cudaErrorInvalidValue);
+  lx::launch_pdl(attn_store_kernel, dim3(T), dim3(256), 0, static_cast<cudaStream_t>(stream), proj, ld,
+                 static_cast<const bf16*>(key), *cache, *step);
+  return status();
+}
+
+extern "C" int lx_m17_route(const float* logits, int ld, const float* bias, int32_t* ids, float* weights, int T, int E,
+                            int slots, int top_k, float null_bias, void* stream) {
+  if (T <= 0) return 0;
+  if (!logits || !bias || !ids || !weights || E <= 0 || E > 32 * kPerLane || slots < top_k || slots > kMaxSlots ||
+      top_k < 1 || ld < E + (slots > top_k ? 1 : 0))
+    return static_cast<int>(cudaErrorInvalidValue);
+  lx::launch_pdl(route_kernel, dim3((T + kRouteWarps - 1) / kRouteWarps), dim3(kRouteWarps * 32), 0,
+                 static_cast<cudaStream_t>(stream), logits, ld, bias, ids, weights, T, E, slots, top_k, null_bias);
+  return status();
+}
+
+extern "C" int lx_m17_engram(void* h, lx_dtype h_dtype, const float* kv, int ld_kv, const void* qw, const void* kw,
+                             float eps, int T, int D, void* stream) {
+  if (T <= 0) return 0;
+  if (!h || !kv || !qw || !kw || ld_kv < 2 * D) return static_cast<int>(cudaErrorInvalidValue);
+  auto s = static_cast<cudaStream_t>(stream);
+  if (h_dtype == LX_BF16)
+    lx::launch_pdl(engram_kernel<bf16>, dim3(T), dim3(256), 0, s, h, kv, ld_kv, static_cast<const bf16*>(qw),
+                   static_cast<const bf16*>(kw), eps, D);
+  else
+    lx::launch_pdl(engram_kernel<float>, dim3(T), dim3(256), 0, s, h, kv, ld_kv, static_cast<const bf16*>(qw),
+                   static_cast<const bf16*>(kw), eps, D);
+  return status();
+}

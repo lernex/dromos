@@ -371,6 +371,7 @@ LX_API int lx_moe_experts_decode(const void* latent, const int32_t* ids, const f
   pool.parallel_for(static_cast<int64_t>(P) * blocks1, [&](int64_t task) {
     const int p = static_cast<int>(task / blocks1), b = static_cast<int>(task % blocks1);
     const int64_t e = ids[p];
+    if (e < 0) return;  // a null slot
     const float* xt = x.data() + static_cast<int64_t>(p / top_k) * L;
     const int end = std::min(I, (b + 1) * kRowBlock);
     for (int i = b * kRowBlock; i < end; ++i) {
@@ -391,6 +392,7 @@ LX_API int lx_moe_experts_decode(const void* latent, const int32_t* ids, const f
       float acc = 0.0f;
       for (int k = 0; k < top_k; ++k) {
         const int p = t * top_k + k;
+        if (ids[p] < 0) continue;  // a null slot
         const Row d = row_of(*down, static_cast<int64_t>(ids[p]) * L + l, I, pre);
         acc += weights[p] * (d.factor * dot(*down, d, inter + static_cast<int64_t>(p) * I, I, avx2));
       }

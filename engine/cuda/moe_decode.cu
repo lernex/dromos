@@ -38,7 +38,7 @@ using bf16 = __nv_bfloat16;
 constexpr int kThreads = 256;  // 8 warps per block, one row per warp
 constexpr int kWarps = kThreads / 32;
 constexpr int kMaxT = 8;       // the decode contract: a few tokens
-constexpr int kMaxTopK = 8;
+constexpr int kMaxTopK = 16;  // Metis-1.7's second pass routes 16 slots
 
 template <int F>
 constexpr int kVal = lx::WordFormat<F>::kValues;  // values per lane word
@@ -142,6 +142,7 @@ __global__ void __launch_bounds__(kThreads) moe_gate_up_kernel(const bf16* __res
   if (i >= I) return;  // whole warps: the row index is per warp
   const int lane = threadIdx.x & 31;
   const int e = ids[p];
+  if (e < 0) return;  // a null slot: no expert, and the down stage reads no intermediate for it
   // gate_up[e] is [2I, L]: row i the gate and row I + i the up projection.
   const lx_weight w = lx::expert_slice(gate_up, e, 2 * I, L);
   // The row factors go out with the weights: loaded after the reduction, they add a memory round trip at the end.
@@ -202,18 +203,23 @@ __device__ __forceinline__ void issue_down_weight(const lx_weight& down, const i
   const int k = j / steps, s = j - k * steps;
   const int64_t p = p_base + k;
   const int e = ids[p];
+  if (e < 0) {  // a null slot adds nothing: no load, a zero factor
+    out.ck = 0.0f;
+    out.w = Lane{make_uint2(0, 0), 1.0f};
+    return;
+  }
   const lx_weight w = lx::expert_slice(down, e, L, I);
   out.ck = weights[p] * lx::WordFormat<F>::row_factor(w, l);
   out.w = load_word<F>(w, l, lane_k + static_cast<int64_t>(s) * 32 * kV, I);
 }
 
 template <int F>
-__device__ __forceinline__ void issue_down_act(const bf16* inter, int64_t p_base, int I, int64_t lane_k, int steps,
-                                               int j, uint2 (&x)[kVal<F> / 4]) {
+__device__ __forceinline__ void issue_down_act(const bf16* inter, const int32_t* ids, int64_t p_base, int I,
+                                               int64_t lane_k, int steps, int j, uint2 (&x)[kVal<F> / 4]) {
   constexpr int kV = kVal<F>;
   const int k = j / steps, s = j - k * steps;
   const int64_t k0 = lane_k + static_cast<int64_t>(s) * 32 * kV;
-  if (k0 < I) {
+  if (k0 < I && ids[p_base + k] >= 0) {  // a null slot's intermediate was never written
     load_x<kV>(inter + (p_base + k) * I + k0, x);
   } else {
     for (int i = 0; i < kV / 4; ++i) x[i] = make_uint2(0, 0);
@@ -248,7 +254,7 @@ __global__ void __launch_bounds__(kThreads) moe_down_kernel(const bf16* __restri
   // The gate/up stage's intermediates are read from here on.
   lx::pdl_wait();
   static_for<D>([&](auto d) {
-    if (d < n) issue_down_act<F>(inter, p_base, I, lane_k, steps, d, xring[d]);
+    if (d < n) issue_down_act<F>(inter, ids, p_base, I, lane_k, steps, d, xring[d]);
   });
 
   float acc = 0.0f;
@@ -269,7 +275,7 @@ __global__ void __launch_bounds__(kThreads) moe_down_kernel(const bf16* __restri
         }
         if (j0 + d + D < n) {
           issue_down_weight<F>(down, ids, weights, p_base, l, L, I, lane_k, steps, j0 + d + D, wring[d]);
-          issue_down_act<F>(inter, p_base, I, lane_k, steps, j0 + d + D, xring[d]);
+          issue_down_act<F>(inter, ids, p_base, I, lane_k, steps, j0 + d + D, xring[d]);
         }
       }
     });
@@ -313,7 +319,7 @@ __global__ void LX_DOWN_CAPPED_BOUNDS moe_down_capped_kernel(const bf16* __restr
   // The gate/up stage's intermediates are read from here on.
   lx::pdl_wait();
   static_for<D>([&](auto d) {
-    if (d < n) issue_down_act<F>(inter, p_base, I, lane_k, steps, d, xring[d]);
+    if (d < n) issue_down_act<F>(inter, ids, p_base, I, lane_k, steps, d, xring[d]);
   });
 
   float acc = 0.0f;
@@ -334,7 +340,7 @@ __global__ void LX_DOWN_CAPPED_BOUNDS moe_down_capped_kernel(const bf16* __restr
         }
         if (j0 + d + D < n) {
           issue_down_weight<F>(down, ids, weights, p_base, l, L, I, lane_k, steps, j0 + d + D, wring[d]);
-          issue_down_act<F>(inter, p_base, I, lane_k, steps, j0 + d + D, xring[d]);
+          issue_down_act<F>(inter, ids, p_base, I, lane_k, steps, j0 + d + D, xring[d]);
         }
       }
     });

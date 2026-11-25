@@ -1082,6 +1082,7 @@ __global__ void __launch_bounds__(kThreads) experts_gate_up(const bf16* __restri
   if (i >= I) return;
   const int lane = threadIdx.x & 31;
   const int64_t e = ids[p];
+  if (e < 0) return;  // a null slot: no expert
   const int64_t rb = expert_row_bytes<kX>(L);
   const bf16* x = latent + (p / top_k) * L;
   const uint8_t* gate_row = gate_up + (e * 2 * I + i) * rb;
@@ -1122,7 +1123,7 @@ __global__ void __launch_bounds__(kThreads) experts_down(const bf16* __restrict_
     rows[k] = nullptr;
     wk[k] = 0.0f;
     pc[k].next = fx::kNoPatch;
-    if (k < top_k && live) {
+    if (k < top_k && live && ids[t * top_k + k] >= 0) {  // a null slot (id < 0) adds nothing
       const int64_t p = t * top_k + k;
       rows[k] = down + (static_cast<int64_t>(ids[p]) * L + l) * rb;
       wk[k] = weights[p];
@@ -1137,7 +1138,7 @@ __global__ void __launch_bounds__(kThreads) experts_down(const bf16* __restrict_
   if constexpr (kX) {
 #pragma unroll
     for (int k = 0; k < KMAX; ++k)
-      if (k < top_k && live) pc[k].resolve(fx::patch_slots(I));
+      if (rows[k]) pc[k].resolve(fx::patch_slots(I));
   }
   lx::pdl_wait();  // stage 1 has written the intermediates
   if (!live) return;
@@ -1145,7 +1146,7 @@ __global__ void __launch_bounds__(kThreads) experts_down(const bf16* __restrict_
   float acc = 0.0f;
 #pragma unroll
   for (int k = 0; k < KMAX; ++k) {
-    if (k < top_k) {
+    if (rows[k]) {
       const bf16* h = inter + (t * top_k + k) * I;
       float part = 0.0f;
 #pragma unroll
@@ -1188,6 +1189,7 @@ __global__ void __launch_bounds__(kThreads) experts_down_scalar(const bf16* __re
   float acc = 0.0f;
   for (int k = 0; k < top_k; ++k) {
     const int64_t p = t * top_k + k;
+    if (ids[p] < 0) continue;  // a null slot
     const uint8_t* row = down + (static_cast<int64_t>(ids[p]) * L + l) * rb;
     acc += weights[p] * row_dot_scalar<kX>(row, inter + p * I, I, lane);
   }
@@ -1225,6 +1227,7 @@ cudaError_t experts(const void* latent, const int32_t* ids, const float* weights
     return launch_pdl(experts_down<kX, 4, 2>, grid_b, s, in, ids, weights, dn, out, L, I, top_k, rows_b);
   if (top_k <= 4 && nv <= 4)
     return launch_pdl(experts_down<kX, 4, 4>, grid_b, s, in, ids, weights, dn, out, L, I, top_k, rows_b);
+  if (top_k > 8) return launch_pdl(experts_down<kX, 16, 1>, grid_b, s, in, ids, weights, dn, out, L, I, top_k, rows_b);
   if (nv <= 2) return launch_pdl(experts_down<kX, 8, 2>, grid_b, s, in, ids, weights, dn, out, L, I, top_k, rows_b);
   return launch_pdl(experts_down<kX, 8, 1>, grid_b, s, in, ids, weights, dn, out, L, I, top_k, rows_b);
 }
@@ -1335,7 +1338,7 @@ extern "C" int lx_gemv_decode_bf16(const void* x, lx_dtype x_dtype, int ld_x, co
 namespace {
 int check_experts(const void* latent, const int32_t* ids, const float* weights, const void* gate_up, const void* down,
                   float* out, void* workspace, int T, int L, int I, int top_k) {
-  if (L <= 0 || I <= 0 || top_k < 1 || top_k > 8 || !latent || !ids || !weights || !gate_up || !down || !out ||
+  if (L <= 0 || I <= 0 || top_k < 1 || top_k > 16 || !latent || !ids || !weights || !gate_up || !down || !out ||
       !workspace || (reinterpret_cast<uintptr_t>(workspace) & 15) != 0 || (reinterpret_cast<uintptr_t>(latent) & 15) != 0 ||
       (reinterpret_cast<uintptr_t>(gate_up) & 15) != 0 || (reinterpret_cast<uintptr_t>(down) & 15) != 0 ||
       L >= fx::kMaxK || I >= fx::kMaxK)

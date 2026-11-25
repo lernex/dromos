@@ -221,6 +221,8 @@ LX_API int lx_router_route(const float* x, int ld_x, const float* w, const float
 //   expert(e, x) = down[e] @ (silu(gate_up[e][:I] @ x) * (gate_up[e][I:] @ x))
 // latent bf16 [T, L]; gate_up bf16 [E, 2I, L]; down bf16 [E, L, I]; out f32 [T, L]
 // (written, not accumulated). The expert's intermediate is rounded to bf16 before down.
+// Null slots: a slot whose id is negative (Metis-1.7's second pass, lx_m17_route) has no expert and adds nothing,
+// whatever its weight; the decode, BF16X, grouped and offload kernels skip it, and take top_k up to 16.
 LX_API int lx_moe_experts(const void* latent, const int32_t* ids, const float* weights, const void* gate_up,
                           const void* down, float* out, int T, int L, int I, int top_k, void* stream);
 
@@ -231,6 +233,136 @@ LX_API int lx_moe_summary(const int32_t* ids, const float* weights, const void* 
 // update, glue::axpby, with the summary it reads). history f32 [T, R], updated in place.
 LX_API int lx_moe_summary_history(const int32_t* ids, const float* weights, const void* expert_emb, float* summary,
                                   float* history, float a, float b, int T, int R, int top_k, void* stream);
+
+// ---- Metis-1.7 (metis17.cu) -----------------------------------------------------------------
+// The parts of a Metis-1.7 step the 1.6 kernels do not cover (docs/METIS17.md has the model). Shapes are fixed by the
+// architecture: 4 residual streams; Mamba-3 heads of P = 64 with N = 128 state dims, R = 32 rotary angles and one
+// group; attention heads of 256 with a 64-dim rotary tail, one shared key that is also the value. Every kernel works
+// per token or per (sequence, head), so a row's bits never depend on the other rows of its step.
+
+// The step's per-token and per-sequence facts, on the device (int32): tok_seq[t] is token t's sequence, tok_pos[t] its
+// position in that sequence; cu [n_seq + 1], slots, start (the positions the slot held before the step) and has_state
+// per sequence, as the 1.6 kernels take them.
+typedef struct {
+  const int32_t* tok_seq;
+  const int32_t* tok_pos;
+  const int32_t* cu;
+  const int32_t* slots;
+  const int32_t* start;
+  const int32_t* has_state;
+} lx_m17_step;
+
+// Dynamic hyper-connection read, per token t, with x = streams[t] flattened [4 * D]:
+//   r = rsqrt(mean(x^2) + 1e-6);  raw[j] = base[j] + alpha[g(j)] * r * proj[t, j]   (j < 24; g = 0 for the 16 mix
+//   logits, 1 for the 4 read logits, 2 for the 4 write logits; proj = x @ controller^T, computed by the caller)
+//   M = exp(log-domain Sinkhorn, `iters` sweeps of rows then columns, of raw[0:16] as [4, 4] + 2 I)
+//   read = softmax(raw[16:20]), write = softmax(raw[20:24])
+//   h[t] = rmsnorm(sum_i read[i] streams[t, i], norm_w, eps)    (h_dtype)
+//   streams[t, o] = sum_i M[o, i] streams[t, i]                  (in place: the mix a later write adds to)
+//   write_out[t, s] = scale * write[s]
+// streams f32 [T, 4, D]; proj f32 [T, ld_proj]; base f32 [24] (base_logits + controller.bias); alpha f32 [3].
+LX_API int lx_m17_mhc_read(float* streams, const float* proj, int ld_proj, const float* base, const float* alpha,
+                           int iters, const void* norm_w, float eps, void* h, lx_dtype h_dtype, float* write_out,
+                           float scale, int T, int D, void* stream);
+
+// Hyper-connection write and the cross-pass highway:
+//   streams[t, s] += write[t, s] * update[t];  save[t, s] = streams[t, s] (when save is set);
+//   streams[t, s] += gate * src[t, s] (when gate is set; gate f32 [D], src f32 [T, 4, D])
+LX_API int lx_m17_mhc_write(float* streams, const float* write, const float* update, float* save, const float* gate,
+                            const float* src, int T, int D, void* stream);
+
+// out[t] = mean_s streams[t, s] + gate * exit[t] (gate f32 [D] and exit f32 [T, D], or both null).
+LX_API int lx_m17_final(const float* streams, const float* gate, const float* exit, float* out, int T, int D,
+                        void* stream);
+
+// Mamba-3 SISO over the step's sequences, continuing each slot's state (zeroed for a sequence whose has_state is 0).
+// zx f32 [T, ld_zx]: z = columns [0, H P), x = [H P, 2 H P). ctrl f32 [T, ld_ctrl]: B [N] | C [N] | dd_dt [H] |
+// dd_A [H] | trap [H] | angles [R]. Per token and head h:
+//   dt = softplus(dd_dt + dt_bias); a = -max(relu(dd_A) + 1 / (1 + relu(-dd_A)), 1e-4); s = sigmoid(trap)
+//   theta = (theta + tanh(angles) * pi * dt) mod 2 pi                          (the angle state, [H, R])
+//   k = rot(rmsnorm(B) * B_norm + B_bias[h]), q = rot(rmsnorm(C) * C_norm + C_bias[h])   (pairs 2j, 2j + 1 < 2R)
+//   S = e^(a dt) (S + dt (1 - s) v' k'^T) + dt s v k^T                       (v', k': the previous token's)
+//   y = S q + D[h] v;  out[t, h] = rmsnorm(y over the head's P) * gate_w * silu(z)        (out_dtype)
+// State per slot: angle f32 [H, R], ssm f32 [H, P, N], k f32 [H, N], v f32 [H, P]. eps serves every norm here.
+typedef struct {
+  const float* dt_bias;  // f32 [H]
+  const void* B_norm;    // bf16 [N]
+  const void* C_norm;    // bf16 [N]
+  const float* B_bias;   // f32 [H, N]
+  const float* C_bias;   // f32 [H, N]
+  const float* D;        // f32 [H]
+  const void* gate_w;    // bf16 [H P]
+} lx_m17_mamba;
+LX_API int lx_m17_mamba3(const float* zx, int ld_zx, const float* ctrl, int ld_ctrl, const lx_m17_mamba* params,
+                         float* angle, float* ssm, float* k, float* v, const lx_m17_step* step, int n_seq,
+                         void* out, lx_dtype out_dtype, int H, float eps, void* stream);
+
+// Compressed attention (HCA: one key per 128 tokens; CSA: one per 4, two series, and the indexer's keys).
+// The projections of a token sit in one f32 row of `proj` [T, ld]: q_down [0, 512) | window_kv [512, 768) |
+// compress [768, 768 + C) | (CSA) indexer_kv [768 + C, 768 + C + 256), with C = 512 (HCA) or 1024 (CSA).
+//
+// lx_m17_attn_prep: q_lat[t] = rmsnorm(q_down) * q_norm (bf16 [T, 512]); key[t] = rmsnorm(window_kv) * kv_norm
+// (bf16 [T, 256], unroped).
+LX_API int lx_m17_attn_prep(const float* proj, int ld, const void* q_norm, const void* kv_norm, float eps,
+                            void* q_lat, void* key, int T, void* stream);
+
+// The cache of one attention layer and pass, per slot (all bf16 but the raw rows):
+//   window [slots, 128, 256]  the last 128 positions' normalized unroped keys, at position % 128
+//   raw    [slots, ring, RW]  the last `ring` positions' compress (and indexer) rows, f32, at position % ring
+//   blocks [slots, cap, 256]  every completed block's normalized unroped key
+//   index  [slots, cap, 64]   CSA: every completed block's normalized unroped indexer key (or null)
+typedef struct {
+  void* window;
+  float* raw;
+  void* blocks;
+  void* index;
+  int ring, raw_width, cap;
+  int ratio;               // 128 (HCA) or 4 (CSA)
+  const void* pos_bias;    // bf16: HCA [128, 256]; CSA [2, 4, 256]
+  const void* kv_norm;     // bf16 [256]
+  const void* idx_bias;    // CSA: bf16 [2, 4, 64]
+  const void* idx_norm;    // CSA: bf16 [64]
+} lx_m17_cache;
+
+// Pools every block a sequence completes in this step into cache->blocks (and ->index), from the step's compress rows
+// (proj, columns from 768) and the ring of earlier ones. max_blocks bounds the blocks one sequence completes
+// (T / ratio + 1 always does).
+LX_API int lx_m17_attn_pool(const float* proj, int ld, const lx_m17_cache* cache, const lx_m17_step* step, int n_seq,
+                            int max_blocks, float eps, void* stream);
+
+// Attention of every token over its window (positions p - 127 .. p, the step's own keys and the window ring), the
+// compressed blocks it may see, and a learned sink logit per head, in one softmax per head (keys are the values):
+//   q[t, h] = rope(rmsnorm(qfull[t, h]) * q_head_norm) at position p; keys roped at their position (window) or block
+//   index (blocks); rotate-halves on dims [192, 256) with rope_theta, YaRN past 4096 positions (blocks: past 4096
+//   blocks) as the reference ropes a sequence whose length is its end in this step.
+//   blocks seen: b < p / ratio; for CSA within 4096 positions also b >= ((p / 128) + 1) * 32 - horizon;
+//   past that, when `selected` is set, the selected[t] blocks (int32 [T, top_k], -1 for none) instead.
+// qfull f32 [T, 16 * 256]; out f32 [T, 16 * 256]; sink f32 [16]; rope f32 [64]: inverse frequencies [32] then
+// YaRN ramps [32].
+LX_API int lx_m17_attention(const float* qfull, const void* q_head_norm, float eps, const void* key,
+                            const lx_m17_cache* cache, const float* sink, const float* rope, int horizon,
+                            const int32_t* selected, int top_k, const lx_m17_step* step, float* out, int T,
+                            void* stream);
+
+// After the attention: each sequence's last 128 keys into the window ring and its last `ring` compress rows into the
+// raw ring.
+LX_API int lx_m17_attn_store(const float* proj, int ld, const void* key, const lx_m17_cache* cache,
+                             const lx_m17_step* step, int T, void* stream);
+
+// MoE routing of Metis-1.7, per token, from router logits f32 [T, ld] (E experts, then the null logit), each rounded
+// to bf16 first as the reference's router output is: sig = sigmoid(logit), score = sig[:E] + bias.
+//   slots == top_k: ids = the top_k by score (ties: lower index), weights = sig[ids] / sum.
+//   slots > top_k (null slots): ids = the top `slots` by score; a slot is real when score - sigmoid(null logit) >
+//   null_bias; weights = sig * real / (sum(sig * real) + (slots - n_real) * sigmoid(null logit)); a null slot's id
+//   is -1 (its expert is skipped) and its weight 0.
+// ids int32 [T, slots]; weights f32 [T, slots]. slots <= 16.
+LX_API int lx_m17_route(const float* logits, int ld, const float* bias, int32_t* ids, float* weights, int T, int E,
+                        int slots, int top_k, float null_bias, void* stream);
+
+// The n-gram memory's gate, in place on the mixer input h (h_dtype [T, D]); kv f32 [T, ld_kv], k = [0, D), v = [D, 2D):
+//   h += sigmoid(dot(rmsnorm(h) * qw, rmsnorm(k) * kw) / sqrt(D)) * v
+LX_API int lx_m17_engram(void* h, lx_dtype h_dtype, const float* kv, int ld_kv, const void* qw, const void* kw,
+                         float eps, int T, int D, void* stream);
 
 // ---- Decode GEMV (gemv.cu) ------------------------------------------------------------------
 // Matrix-vector products for decode steps (M <= 8 rows), memory-bound by design: one pass over
@@ -597,7 +729,7 @@ LX_API int lx_gemv_decode_bf16(const void* x, lx_dtype x_dtype, int ld_x, const 
 
 // Routed experts on LX_W_BF16X stacks, for decode (few tokens): the contract of lx_moe_experts with
 // gate_up the encoding of [E, 2I, L] and down of [E, L, I] (16-byte aligned), a caller-owned
-// workspace (16-byte aligned, at least lx_moe_bf16x_workspace_bytes(T, I, top_k)), and top_k <= 8.
+// workspace (16-byte aligned, at least lx_moe_bf16x_workspace_bytes(T, I, top_k)), and top_k <= 16.
 // out equals lx_moe_experts on the bf16 stacks bit for bit. Nothing is allocated, so the call can be
 // captured in a CUDA graph.
 LX_API int lx_moe_experts_bf16x(const void* latent, const int32_t* ids, const float* weights, const void* gate_up,
