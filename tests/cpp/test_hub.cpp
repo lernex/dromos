@@ -41,6 +41,9 @@ TEST_CASE("a needed file is a weight shard or a config at the top level") {
   CHECK(lx::hub::needed_file("chat_template.jinja"));
   CHECK_FALSE(lx::hub::needed_file("modeling_metis16.py"));
   CHECK_FALSE(lx::hub::needed_file("NGRAM_CANONICAL_IDS.uint16"));
+  CHECK(lx::hub::needed_file("ngram_memory.safetensors"));
+  CHECK(lx::hub::needed_file("NGRAM_CANONICAL_IDS.uint32"));
+  CHECK_FALSE(lx::hub::needed_file("NGRAM_CANONICAL_IDS.json"));
   CHECK_FALSE(lx::hub::needed_file("conversion_receipt.json"));
   CHECK_FALSE(lx::hub::needed_file("sub/model.safetensors"));
 }

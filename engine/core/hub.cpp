@@ -227,7 +227,9 @@ bool needed_file(const std::string& path) {
   if (path.find('/') != std::string::npos) return false;
   static const char* exact[] = {"config.json",         "generation_config.json", "tokenizer.json",
                                 "tokenizer_config.json", "special_tokens_map.json", "chat_template.jinja",
-                                "added_tokens.json",     "model.safetensors.index.json", "LICENSE", "README.md"};
+                                "added_tokens.json",     "model.safetensors.index.json", "LICENSE", "README.md",
+                                // Metis-1.7's n-gram memory and the canonical ids its hash reads (docs/METIS17.md)
+                                "ngram_memory.safetensors", "NGRAM_CANONICAL_IDS.uint32"};
   for (const char* name : exact)
     if (path == name) return true;
   const bool shard = path.rfind("model", 0) == 0 && path.size() > 12 &&

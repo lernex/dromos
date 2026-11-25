@@ -33,6 +33,8 @@ struct LoadOptions {
 // without ".weight" ("layers.4.mixer.qkv"; "embedding" for the tied head). A folder loaded in its own format
 // keeps each projection as the file stores it, which for the published folders is this same rule.
 lx_wtype projection_format(lx_wtype target, std::string_view projection);
+// The same for Metis-1.7's projections (docs/METIS17.md): "layers.3.pass_mixer.q_up", "lm_head".
+lx_wtype projection_format17(lx_wtype target, std::string_view projection);
 // Why NVFP4 cannot load from a folder stored as `stored`: the text ModelWeights::load throws, naming the
 // model's GPTQ NVFP4 checkpoint when there is one.
 std::string nvfp4_unavailable(lx_wtype stored, const MetisConfig& config);

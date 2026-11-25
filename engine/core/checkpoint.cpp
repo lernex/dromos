@@ -109,6 +109,63 @@ constexpr std::string_view kProjectionParts[] = {
     "depth_memory.metadata_write",
 };
 
+// Metis-1.7's projections (docs/METIS17.md). Each layer's second-pass mixer is "pass_mixer", which no "mixer." suffix
+// matches, so both spellings are listed. q_up ([heads, head_dim, rank]) is held as one [heads * head_dim, rank] matrix;
+// out_group ([groups, rank, group_width]) and the expert stacks are stacks. The untied head is "lm_head".
+constexpr std::string_view kMixer17Parts[] = {
+    "zx_proj", "dt_proj", "out_proj", "q_down", "window_kv", "compress_proj", "indexer_kv_proj", "indexer_q_proj",
+    "indexer_head_weights", "q_up", "out_group",
+};
+constexpr std::string_view kOther17Parts[] = {
+    "moe.latent_down", "moe.latent_up", "moe.shared_expert.gate_up", "moe.shared_expert.down",
+    "moe.local_experts.gate_up", "moe.local_experts.down", "ngram_memory.w_k", "ngram_memory.w_v",
+};
+
+bool is_projection_key17(std::string_view key) {
+  if (key == "lm_head") return true;
+  for (const std::string_view part : kMixer17Parts) {
+    const std::string a = "mixer." + std::string(part), b = "pass_mixer." + std::string(part);
+    if (ends_with_part(key, a) || ends_with_part(key, b)) return true;
+  }
+  for (const std::string_view part : kOther17Parts)
+    if (ends_with_part(key, part)) return true;
+  return false;
+}
+
+// Tensors of a Metis-1.7 file the engine never reads: a drafter and a vision tower.
+bool skipped17(std::string_view name) {
+  return name.rfind("drafter.", 0) == 0 || name.rfind("vision_", 0) == 0;
+}
+
+// A 1.7 mixer projection by its part name ("zx_proj"), in either pass.
+bool mixer17(std::string_view key, std::string_view part) {
+  return ends_with_part(key, "mixer." + std::string(part)) || ends_with_part(key, "pass_mixer." + std::string(part));
+}
+
+// The 1.7 recipes. The routed experts take the target in every one; the small control projections (the Mamba-3
+// dt_proj with its B, C, dt, A, trapezoid and angle rows, and the indexer's head weights) and the n-gram memory's
+// projections stay BF16; FP8 quantizes the large dense projections too and keeps the head BF16, as 1.6's FP8 folder
+// does; NVFP4 holds the dense projections and the head in FP8 and latent_up in BF16, as 1.6's NVFP4 folder does.
+bool is_expert(std::string_view key);
+
+lx_wtype recipe17(lx_wtype target, std::string_view key) {
+  const bool expert = is_expert(key);
+  if (mixer17(key, "dt_proj") || mixer17(key, "indexer_head_weights") || ends_with_part(key, "ngram_memory.w_k") ||
+      ends_with_part(key, "ngram_memory.w_v"))
+    return target == LX_W_BF16X ? LX_W_BF16X : LX_W_BF16;
+  switch (target) {
+    case LX_W_BF16: return LX_W_BF16;
+    case LX_W_INT8: return LX_W_INT8;
+    case LX_W_BF16X: return LX_W_BF16X;
+    case LX_W_FP8: return key == "lm_head" ? LX_W_BF16 : LX_W_FP8;
+    case LX_W_NVFP4:
+      if (expert) return LX_W_NVFP4;
+      if (ends_with_part(key, "moe.latent_up")) return LX_W_BF16;
+      return LX_W_FP8;
+    default: return LX_W_BF16;
+  }
+}
+
 bool is_projection_key(std::string_view key) {
   if (key == "embedding") return true;
   for (const std::string_view part : kProjectionParts)
@@ -209,6 +266,7 @@ lx_wtype stored_format_of(const SafetensorsSet& set) {
 }  // namespace
 
 lx_wtype projection_format(lx_wtype target, std::string_view projection) { return recipe(target, projection); }
+lx_wtype projection_format17(lx_wtype target, std::string_view projection) { return recipe17(target, projection); }
 
 std::string nvfp4_unavailable(lx_wtype stored, const MetisConfig& config) { return nvfp4_refusal(stored, config); }
 
@@ -282,21 +340,28 @@ struct CheckpointBuilder {
     std::vector<Projection> list;
     for (const auto& [name, t] : set.tensors()) {
       std::string key;
-      if (name == "embedding.weight") {
+      if (config.metis17) {
+        if (skipped17(name) || is_scale_name(name)) continue;
+        // the stacks and q_up have no ".weight"
+        key = ends_with_part(name, "weight") && name.size() > 7 ? name.substr(0, name.size() - 7) : name;
+        if (!is_projection_key17(key)) continue;
+      } else if (name == "embedding.weight") {
         key = "embedding";
       } else if (ends_with_part(name, "weight") && name.size() > 7) {
         key = name.substr(0, name.size() - 7);
       } else {
         continue;
       }
-      if (contains(name, "ngram") || name == "lm_head.weight" || !is_projection_key(key)) continue;
+      if (!config.metis17 && (contains(name, "ngram") || name == "lm_head.weight" || !is_projection_key(key))) continue;
       Projection p;
       p.key = key;
       p.data = &t;
       p.scale = set.find(key + ".weight_scale");
       p.global = set.find(key + ".weight_scale_2");
       p.src = format_of(t.dtype);
-      if (t.shape.size() == 3) {
+      if (t.shape.size() == 3 && config.metis17 && mixer17(key, "q_up")) {
+        p.N = t.shape[0] * t.shape[1];  // [heads, head_dim, rank]: one matrix of heads * head_dim rows
+      } else if (t.shape.size() == 3) {
         p.stack = true;
         p.E = t.shape[0];
         p.N = t.shape[1];
@@ -309,7 +374,7 @@ struct CheckpointBuilder {
       if (p.src != LX_W_BF16 && !p.scale)
         throw std::runtime_error("projection " + name + " is quantized but has no weight_scale");
       check_layout(name, p);
-      p.dst = target == stored ? p.src : recipe(target, key);
+      p.dst = target == stored ? p.src : (config.metis17 ? recipe17(target, key) : recipe(target, key));
       list.push_back(std::move(p));
     }
     return list;
@@ -491,6 +556,14 @@ struct CheckpointBuilder {
   void load_plain() {
     std::vector<const TensorInfo*> plain;
     for (const auto& [name, t] : set.tensors()) {
+      if (config.metis17) {
+        if (skipped17(name) || is_scale_name(name)) continue;
+        if (t.dtype != DType::BF16 && t.dtype != DType::F32) continue;
+        const std::string key = ends_with_part(name, "weight") && name.size() > 7 ? name.substr(0, name.size() - 7) : name;
+        if (is_projection_key17(key)) continue;
+        plain.push_back(&t);
+        continue;
+      }
       if (is_scale_name(name) || contains(name, "ngram") || name == "lm_head.weight") continue;
       if (t.dtype != DType::BF16 && t.dtype != DType::F32) continue;
       // Projections are held by their own buffers, except the BF16 gather table.
@@ -516,7 +589,35 @@ struct CheckpointBuilder {
     out.buffers_.push_back(std::move(buffer));
   }
 
+  // Metis-1.7: every projection, the untied head among them, goes through the recipe; the gather table
+  // (embed_tokens.weight) is a plain BF16 tensor.
+  void run17() {
+    std::vector<Projection> list = projections();
+    check_shapes(list);
+    std::sort(list.begin(), list.end(), [](const Projection& a, const Projection& b) { return a.key < b.key; });
+    std::vector<Projection> held;
+    for (const Projection& p : list)
+      if (!(skip_experts && is_expert(p.key))) held.push_back(p);
+    load_plain();
+    const auto table = out.plain_.find("embed_tokens.weight");
+    if (table == out.plain_.end() || table->second.dtype != LX_BF16)
+      throw std::runtime_error("the folder has no BF16 embed_tokens.weight");
+    size_scratch(held);
+    for (const Projection& p : list) {
+      out.shapes_.emplace(p.key, ModelWeights::Shape{p.E, p.N, p.K, p.stack});
+      out.formats_.emplace(p.key, p.dst);
+      if (skip_experts && is_expert(p.key)) continue;
+      out.projections_.emplace(p.key, p.dst == p.src ? as_is(p) : convert(p, nullptr));
+    }
+    if (!out.projections_.count("lm_head")) throw std::runtime_error("the folder has no lm_head.weight");
+    out.peak_bytes_ = peak;
+  }
+
   void run() {
+    if (config.metis17) {
+      run17();
+      return;
+    }
     std::vector<Projection> list = projections();
     check_shapes(list);
     // Name order, so the device layout does not depend on hash order. Taken before any pointer into it.
