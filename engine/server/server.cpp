@@ -10,7 +10,6 @@
 #include <optional>
 #include <random>
 #include <stdexcept>
-#include <thread>
 #include <vector>
 
 #include "httplib.h"
@@ -87,15 +86,6 @@ Defaults read_defaults(const std::string& dir) {
   return d;
 }
 
-// A chat request's conversation, and its reply as it comes (on the engine's thread, which alone touches it until the
-// reply ends).
-struct NextTurn {
-  std::vector<lx::text::Message> messages;
-  lx::text::ChatOptions options;
-  bool thinking = true;
-  lx::text::Message reply;
-};
-
 // What a request asks for, once it has been checked.
 struct Job {
   GenerateRequest request;
@@ -104,8 +94,6 @@ struct Job {
   bool include_usage = false;
   bool progress = false;  // return_progress: prompt_progress chunks while the prompt is read (streams only)
   bool prefill_only = false;  // read the conversation before its final message and keep it; answer nothing
-  // A chat request's conversation, kept to read its next request ahead once the reply ends (prepare_next).
-  std::shared_ptr<NextTurn> next;
   bool logprobs = false;
   int top_logprobs = 0;
   std::string model;
@@ -516,95 +504,10 @@ class Wire {
 
 }  // namespace
 
-// What follows a reply is mostly known: the same messages, the reply as the client sends it back (the template's own
-// rendering of it, which is not always the tokens the model wrote: Metis-1.6 trims them, and drops a reply's reasoning
-// once the learner writes again), then a tool result or the learner's next message. This renders that conversation
-// with an empty final message and has the engine read it to the reply's end as a prefill-only request, on a thread of
-// its own so the reply's last chunk is never held up. The engine ends one at once when its prefix is read already, and
-// gives its slot to any request that answers.
-class NextTurns {
- public:
-  NextTurns(runtime::Engine& engine, const lx::text::Tokenizer* tokenizer)
-      : engine_(engine), tokenizer_(tokenizer), thread_([this] { run(); }) {}
-  ~NextTurns() {
-    {
-      std::lock_guard<std::mutex> lock(mu_);
-      stopping_ = true;
-    }
-    cv_.notify_all();
-    thread_.join();
-  }
-  NextTurns(const NextTurns&) = delete;
-  NextTurns& operator=(const NextTurns&) = delete;
-
-  void hand(std::shared_ptr<NextTurn> turn) {
-    {
-      std::lock_guard<std::mutex> lock(mu_);
-      if (stopping_) return;
-      queue_.push_back(std::move(turn));
-      while (queue_.size() > 8) queue_.pop_front();  // the newest conversations first: an old one's next request is here
-    }
-    cv_.notify_one();
-  }
-
- private:
-  void run() {
-    while (true) {
-      std::shared_ptr<NextTurn> turn;
-      {
-        std::unique_lock<std::mutex> lock(mu_);
-        cv_.wait(lock, [this] { return stopping_ || !queue_.empty(); });
-        if (stopping_) return;
-        turn = std::move(queue_.back());
-        queue_.pop_back();
-      }
-      try {
-        submit(*turn);
-      } catch (const std::exception&) {
-        // A conversation too long for the context, a full queue, a stopping engine: the next request reads it itself.
-      }
-    }
-  }
-
-  void submit(NextTurn& turn) {
-    std::vector<lx::text::Message> messages = std::move(turn.messages);
-    lx::text::Message& reply = turn.reply;
-    reply.role = "assistant";
-    lx::text::Message after;
-    if (reply.tool_calls.empty()) {
-      after.role = "user";
-    } else {
-      after.role = "tool";
-      after.tool_call_id = reply.tool_calls.front().id.empty() ? "call" : reply.tool_calls.front().id;
-    }
-    messages.push_back(std::move(reply));
-    messages.push_back(std::move(after));
-    lx::text::ChatOptions options = turn.options;
-    options.add_generation_prompt = false;
-    GenerateRequest request;
-    request.prompt = tokenizer_->encode(lx::text::render_chat(messages, options), true);
-    request.prefill_only = true;
-    request.thinking = turn.thinking;
-    request.max_tokens = 1;
-    runtime::RequestCallbacks callbacks;
-    callbacks.on_finish = [](const RequestResult&) {};
-    engine_.submit(std::move(request), std::move(callbacks));
-  }
-
-  runtime::Engine& engine_;
-  const lx::text::Tokenizer* tokenizer_;
-  std::mutex mu_;
-  std::condition_variable cv_;
-  std::deque<std::shared_ptr<NextTurn>> queue_;
-  bool stopping_ = false;
-  std::thread thread_;
-};
-
 // ---- the server ------------------------------------------------------------------------------
 
 Server::Server(runtime::Engine& engine, ServerOptions options)
     : engine_(engine), options_(std::move(options)), http_(std::make_unique<httplib::Server>()) {
-  if (options_.prepare_next && engine_.tokenizer()) next_ = std::make_unique<NextTurns>(engine_, engine_.tokenizer());
   http_->new_task_queue = [n = options_.threads] { return new httplib::ThreadPool(n); };
   http_->set_payload_max_length(64u << 20);
   http_->set_read_timeout(std::chrono::seconds(60));
@@ -633,13 +536,7 @@ bool Server::run() {
   auto serve = [this, tokenizer, error_to](Job job, httplib::Response& res) {
     auto state = std::make_shared<Pending>();
     runtime::RequestCallbacks cb;
-    std::shared_ptr<NextTurn> next = job.prefill_only ? nullptr : job.next;
-    cb.on_token = [state, next](const TokenDelta& d) {
-      if (next) {
-        next->reply.content += d.content;
-        next->reply.reasoning += d.reasoning;
-        next->reply.tool_calls.insert(next->reply.tool_calls.end(), d.tool_calls.begin(), d.tool_calls.end());
-      }
+    cb.on_token = [state](const TokenDelta& d) {
       std::lock_guard<std::mutex> lock(state->mu);
       state->deltas.push_back(d);
       state->cv.notify_one();
@@ -651,10 +548,7 @@ bool Server::run() {
         state->cv.notify_one();
       };
     }
-    cb.on_finish = [this, state, next](const RequestResult& r) {
-      // A reply that ended on its own or at its length: the conversation goes on from it as it stands.
-      const bool ended = r.reason == runtime::FinishReason::Stop || r.reason == runtime::FinishReason::Length;
-      if (ended && next && next_) next_->hand(next);
+    cb.on_finish = [state](const RequestResult& r) {
       std::lock_guard<std::mutex> lock(state->mu);
       state->result = r;
       state->finished = true;
@@ -832,14 +726,7 @@ bool Server::run() {
       options.tools_json = tools_text;
       if (job.prefill_only) options.add_generation_prompt = false;
       if (!body.contains("messages")) invalid("messages is required", "messages");
-      std::vector<lx::text::Message> messages = read_messages(body["messages"]);
-      const std::string prompt = lx::text::render_chat(messages, options);
-      if (!job.prefill_only && next_) {
-        job.next = std::make_shared<NextTurn>();
-        job.next->messages = std::move(messages);
-        job.next->options = options;
-        job.next->thinking = thinking;
-      }
+      const std::string prompt = lx::text::render_chat(read_messages(body["messages"]), options);
       job.request.tool_grammar = tool_grammar_for(body);
       if (job.request.json && job.request.tool_grammar)
         invalid("response_format cannot be combined with a required or named tool call", "response_format");

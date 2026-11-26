@@ -11,12 +11,12 @@
 //
 // The prompts are a Studio-shaped conversation rendered by the model's own chat template: a system turn of
 // instructions and tool definitions, then turns. Engine A (cache on, a store on disk in a fresh folder) runs
-//   1. the first message, then a prefill-only request for the conversation with its reply and an empty next message,
-//      as the server sends once a reply ends (server.cpp, NextTurns);
-//   2. the next turn (the reply, then a new message), which restores at the reply's end;
+//   1. the first message;
+//   2. the next turn (the reply, then a new message), which restores at the last cut before the reply;
 //   3. a new conversation with the same system turn, which restores at its end;
 //   4. a prefill-only request for a third turn, then that turn, which restores where the prefill stopped;
-//   5. the tool loop's next round (the first reply and a tool result), which restores at the reply's end too.
+//   5. the tool loop's next round (the first reply and a tool result), which restores at the next turn's reply end
+//      (a cut of both prompts).
 // Engine B (cache off) reads each of them cold. Engine C (cache on, the same folder, nothing in memory) runs turn 2
 // again from the disk. Exit status 1 when a path differs.
 #include <cmath>
@@ -169,8 +169,8 @@ int main(int argc, char** argv) {
   cache_on.prefix_cache = true;
   cache_on.prefix_dir = store.string();
 
-  std::vector<int32_t> p1, p2, p3, p4, p5, ahead, warm4;
-  Run r1, a2, a3, a4, a5, read_ahead, prefilled;
+  std::vector<int32_t> p1, p2, p3, p4, p5, warm4;
+  Run r1, a2, a3, a4, a5, prefilled;
   {
     Engine a(dir, plan, cache_on);
     const text::Tokenizer* tok = a.tokenizer();
@@ -180,9 +180,6 @@ int main(int argc, char** argv) {
     p1 = tok->encode(text::render_chat({system, user1}, chat), true);
     r1 = run(a, p1, std::max(n, 96));  // long enough that its end is a cut of the next prompt
     text::Message reply = msg("assistant", tok->decode(r1.tokens, true));
-    // The reply read ahead, as the server reads it once a reply ends.
-    ahead = tok->encode(text::render_chat({system, user1, reply, msg("user", "")}, before), true);
-    read_ahead = run(a, ahead, 1, true);
     p2 = tok->encode(text::render_chat({system, user1, reply, user2}, chat), true);
     a2 = run(a, p2, n);
     p3 = tok->encode(text::render_chat({system, other}, chat), true);
@@ -193,7 +190,7 @@ int main(int argc, char** argv) {
     prefilled = run(a, warm4, 1, true);
     p4 = tok->encode(text::render_chat({system, user1, reply, user2, reply2, user3}, chat), true);
     a4 = run(a, p4, n);
-    // The next round of a tool loop: the conversation with the reply and a tool result. It shares the read-ahead's
+    // The next round of a tool loop: the conversation with the reply and a tool result. It shares the next turn's
     // prefix up to the reply's end.
     p5 = tok->encode(text::render_chat({system, user1, reply, msg("tool", "{\"ok\": true}")}, chat), true);
     a5 = run(a, p5, n);
@@ -203,8 +200,7 @@ int main(int argc, char** argv) {
                 static_cast<unsigned long long>(st.prefix_tokens_reused),
                 static_cast<unsigned long long>(st.prefix_snapshots), static_cast<unsigned long long>(st.prefix_disk_writes));
   }
-  std::printf("first reply: %zu tokens; read ahead: %d tokens held of %zu (%d restored)\n", r1.tokens.size(),
-              read_ahead.result.prefilled_tokens, ahead.size(), read_ahead.result.cached_tokens);
+  std::printf("first reply: %zu tokens\n", r1.tokens.size());
   std::printf("prefill-only: %d tokens held of %zu (%d restored)\n", prefilled.result.prefilled_tokens, warm4.size(),
               prefilled.result.cached_tokens);
 
@@ -230,7 +226,7 @@ int main(int argc, char** argv) {
 
   std::printf("prompts: first %zu, next turn %zu, new conversation %zu, third turn %zu tokens\n", p1.size(), p2.size(),
               p3.size(), p4.size());
-  report("next turn: restored at the reply's end, read ahead", a2, b2);
+  report("next turn: restored before the reply", a2, b2);
   report("new conversation: restored at the system turn's end", a3, b3);
   report("third turn: restored where the prefill stopped", a4, b4);
   report("next turn after a restart: restored from disk", c2, b2);

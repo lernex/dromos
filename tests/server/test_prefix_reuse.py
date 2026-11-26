@@ -1,6 +1,7 @@
-"""Prompts already read, end to end through the server: usage says what the prefix cache restored; once a reply ends
-the server reads the conversation's next request up to the reply's end on its own; a prefill-only request reads what
-it is sent and says what it holds; and a server started again on the same folder picks a conversation up from disk.
+"""Prompts already read, end to end through the server: usage says what the prefix cache restored; the next turn
+reads only what is new since the last cut it shares; a server started again on the same folder picks a conversation up
+from disk; and a prefill-only request reads what it is sent and says what it holds. The server never reads ahead on
+its own.
 
   LX_BIN=build/dromos LX_MODEL=/path/to/model pytest -q tests/server/test_prefix_reuse.py
 """
@@ -51,14 +52,6 @@ class Server:
         assert r.status_code == 200, r.text
         return r.json()
 
-    def wait(self, what, until, seconds=60):
-        deadline = time.time() + seconds
-        while time.time() < deadline:
-            if until(self.prefix()):
-                return
-            time.sleep(0.1)
-        raise AssertionError(f"waited {seconds} s for {what}: {self.prefix()}")
-
     def stop(self):
         self.proc.terminate()
         self.proc.wait(timeout=120)
@@ -78,21 +71,20 @@ def reply_of(answer):
     return {"role": "assistant", "content": message.get("content") or ""}
 
 
-def test_the_next_turn_is_read_ahead_and_a_restart_picks_it_up_from_disk(tmp_path):
+def test_the_next_turn_reads_only_what_is_new_and_a_restart_picks_it_up_from_disk(tmp_path):
     server = Server(tmp_path)
     try:
         messages = first_turn()
         first = server.chat(messages)
         assert first["usage"]["prompt_tokens"] > 1000
         assert cached(first) == 0
-        # Once the reply ends, the server reads the conversation through it.
-        server.wait("the read-ahead", lambda p: p["prefills"] >= 1)
         messages += [reply_of(first), {"role": "user", "content": "And at sunset? Two paragraphs."}]
         second = server.chat(messages)
-        # Everything before the new message is held: the system turn, the first message and the reply.
-        assert cached(second) >= first["usage"]["prompt_tokens"] + first["usage"]["completion_tokens"] // 2
-        assert second["usage"]["prompt_tokens"] - cached(second) < 64
-        server.wait("the read-ahead", lambda p: p["prefills"] >= 2)
+        # Held: the system turn and the first message (a cut within 64 tokens of the one before is not cut). Read: the
+        # reply and the new message.
+        assert cached(second) >= first["usage"]["prompt_tokens"] - 64
+        assert second["usage"]["prompt_tokens"] - cached(second) < first["usage"]["completion_tokens"] + 64
+        assert server.prefix()["prefills"] == 0  # nothing was read ahead
     finally:
         server.stop()  # what was not written yet goes to disk as it stops
 
@@ -102,13 +94,13 @@ def test_the_next_turn_is_read_ahead_and_a_restart_picks_it_up_from_disk(tmp_pat
         messages += [reply_of(second), {"role": "user", "content": "Thanks."}]
         third = again.chat(messages)
         assert again.prefix()["disk_hits"] == 1
-        assert third["usage"]["prompt_tokens"] - cached(third) < 64
+        assert cached(third) >= second["usage"]["prompt_tokens"] - 64
     finally:
         again.stop()
 
 
 def test_a_prefill_only_request_reads_the_conversation_before_its_empty_message(tmp_path):
-    server = Server(tmp_path, "--no-prepare-next")
+    server = Server(tmp_path)
     try:
         messages = first_turn()
         held = requests.post(server.url + "/v1/chat/completions", timeout=600,
@@ -125,7 +117,7 @@ def test_a_prefill_only_request_reads_the_conversation_before_its_empty_message(
                                     "messages": messages[:1] + [{"role": "user", "content": ""}]}).json()
         assert twice["read_tokens"] == 0
         assert twice["cached_tokens"] == held["held_tokens"]
-        # Without the read-ahead, the reply is not read until the next request comes.
+        # The two it was asked for, and none of its own.
         assert server.prefix()["prefills"] == 2
     finally:
         server.stop()

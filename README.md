@@ -85,13 +85,10 @@ idle (`--prefix-dir DIR`, by default the cache's `prefix/` folder, `--prefix-dis
 was and a new conversation with the same instructions and tools reads none of them again. A file is read only by an
 engine of the same model, format, device and build.
 
-When a chat reply ends, the server reads the conversation its next request will carry, up to the reply's end (the
-reply as the client sends it back, then a tool result or the learner's next message), while the client runs its tools
-or the learner reads (`--no-prepare-next` turns that off). Usage says what was restored:
-`usage.prompt_tokens_details.cached_tokens`.
+Usage says what was restored: `usage.prompt_tokens_details.cached_tokens`. The engine never reads ahead on its own.
 
-A client can ask for the same read itself: `/v1/chat/completions` with `"prefill_only": true` and the next request's
-messages, its final message empty. The answer is `{"object": "prefill", "prompt_tokens", "cached_tokens",
+A client can ask for a conversation to be read before its next request: `/v1/chat/completions` with
+`"prefill_only": true` and the next request's messages, its final message empty. The answer is `{"object": "prefill", "prompt_tokens", "cached_tokens",
 "read_tokens", "held_tokens", "time_ms"}` once the conversation before that message is held. A request that arrives
 while the read is still going, and shares it, takes it over mid-read; one that shares nothing and finds no slot free
 takes its slot, so a read ahead never makes a request that answers wait.

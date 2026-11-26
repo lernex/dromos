@@ -1,13 +1,10 @@
 // dromos serve MODEL [--host H] [--port P] [--weights bf16|int8|fp8|nvfp4|bf16x] [--no-bf16x] [--context N]
 //                    [--sequences N] [--no-prefix-cache] [--prefix-dir DIR] [--prefix-disk GB] [--no-prefix-disk]
-//                    [--no-prepare-next]
 //
 // Serves MODEL over the OpenAI API on this machine until Ctrl-C. The weights run in the format the file stores
 // unless --weights names another (runtime/plan.h); a model larger than the GPU runs with its routed experts
 // offloaded. Prompts already read are kept in memory, and the ones a conversation picks up from on disk as well
-// (DIR, by default the cache's prefix/ folder, up to GB gigabytes, 4 by default), so they outlive the server. When a
-// chat reply ends, the conversation its next request carries is read up to the reply's end while the client runs its
-// tools or the learner reads (--no-prepare-next turns that off).
+// (DIR, by default the cache's prefix/ folder, up to GB gigabytes, 4 by default), so they outlive the server.
 #include <algorithm>
 #include <csignal>
 #include <cstdio>
@@ -41,7 +38,6 @@ int cmd_serve(int argc, char** argv) {
   bool prefix_disk = true;
   std::string prefix_dir;
   double prefix_disk_gb = 4.0;
-  bool prepare_next = true;
   bool speculate = true;
   double memory_fraction = 0.92;
   for (int i = 1; i < argc; ++i) {
@@ -60,7 +56,6 @@ int cmd_serve(int argc, char** argv) {
     else if (a == "--no-prefix-disk") prefix_disk = false;
     else if (a == "--prefix-dir") prefix_dir = value();
     else if (a == "--prefix-disk") prefix_disk_gb = std::stod(value());
-    else if (a == "--no-prepare-next") prepare_next = false;
     else if (a == "--no-spec") speculate = false;
     else if (a == "--memory-fraction") memory_fraction = std::stod(value());
     else if (name.empty() && a[0] != '-') name = a;
@@ -71,7 +66,7 @@ int cmd_serve(int argc, char** argv) {
                  "usage: dromos serve MODEL [--host 127.0.0.1] [--port 8080] [--name NAME]\n"
                  "                     %s\n"
                  "                     [--context N] [--sequences N] [--no-prefix-cache] [--no-spec]\n"
-                 "                     [--prefix-dir DIR] [--prefix-disk GB] [--no-prefix-disk] [--no-prepare-next]\n",
+                 "                     [--prefix-dir DIR] [--prefix-disk GB] [--no-prefix-disk]\n",
                  cli::kFormatUsage);
     return 2;
   }
@@ -102,7 +97,6 @@ int cmd_serve(int argc, char** argv) {
   options.model_name = !served.empty() ? served : cli::looks_like_path(name) ? std::filesystem::path(name).filename().string() : name;
   options.model_dir = model.dir.string();
   options.threads = std::max(64, plan.max_slots * 2);
-  options.prepare_next = prepare_next && prefix_cache && plan.prefix_device_bytes + plan.prefix_host_bytes > 0;
   server::Server server(engine, options);
   g_server = &server;
   std::signal(SIGINT, on_interrupt);
