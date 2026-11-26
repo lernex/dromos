@@ -35,6 +35,7 @@ class Cache(ctypes.Structure):
         ("kv_norm", ctypes.c_void_p),
         ("idx_bias", ctypes.c_void_p),
         ("idx_norm", ctypes.c_void_p),
+        ("entry", ctypes.c_void_p),
     ]
 
 
@@ -279,7 +280,7 @@ class AttnLayer:
         ramp = ((4096 / (2 * math.pi / inv)) - 1.0).div(31.0).clamp(0, 1)
         self.rope = torch.cat((inv, ramp)).float().to(DEVICE)
 
-    def cache(self, slots, capacity):
+    def cache(self, slots, capacity, entry=False):
         ring = 8 if self.csa else 128
         rw = self.C + (256 if self.csa else 0)
         cap = capacity // self.ratio + 1
@@ -288,11 +289,12 @@ class AttnLayer:
             raw=torch.zeros(slots, ring, rw, device=DEVICE),
             blocks=torch.zeros(slots, cap, 256, dtype=torch.bfloat16, device=DEVICE),
             index=torch.zeros(slots, cap, 64, dtype=torch.bfloat16, device=DEVICE) if self.csa else None,
+            entry=torch.zeros(slots, 1040, device=DEVICE) if self.csa and entry else None,
         )
         return Cache(
             window=ptr(self.t["window"]), raw=ptr(self.t["raw"]), blocks=ptr(self.t["blocks"]), index=ptr(self.t["index"]),
             ring=ring, raw_width=rw, cap=cap, ratio=self.ratio, pos_bias=ptr(self.pos_bias), kv_norm=ptr(self.kv_norm),
-            idx_bias=ptr(self.idx_bias), idx_norm=ptr(self.idx_norm),
+            idx_bias=ptr(self.idx_bias), idx_norm=ptr(self.idx_norm), entry=ptr(self.t["entry"]),
         )
 
     def reference(self, proj, qfull, upto):
@@ -370,6 +372,232 @@ def test_attention(lx, kind, chunks):
         out[at : at + n] = o
         at += n
     close(out, want, atol=2e-3, rtol=2e-3)
+
+
+# ---- past the base context: YaRN and CSA's indexer -----------------------------------------------
+
+
+def yarn64(rope, length):
+    """The kernels' YaRN frequencies [32] (f32) and magnitude for a rotary series of `length` (plain within 4096)."""
+    inv, ramp = rope[:32].cpu().float(), rope[32:].cpu().float()
+    if length <= 4096:
+        return inv, 1.0
+    s = torch.tensor(length / 4096.0, dtype=torch.float32)
+    return (1.0 - ramp) * (inv / s) + ramp * inv, float(torch.tensor(0.1) * torch.log(s) + 1.0)
+
+
+def rope_tail_at(x, pos, freq, ms):
+    """Rotate-halves RoPE on the last 64 dims of x [T, H, 256] at positions pos [T] with frequencies freq [32]."""
+    f = freq.double().to(x.device)
+    ang = pos.double()[:, None] * f[None, :]
+    cos, sin = (ang.cos() * ms)[:, None, :], (ang.sin() * ms)[:, None, :]
+    body, tail = x[..., :192], x[..., 192:]
+    x1, x2 = tail[..., :32], tail[..., 32:]
+    return torch.cat((body, x1 * cos - x2 * sin, x2 * cos + x1 * sin), dim=-1)
+
+
+def bfr(x):
+    return x.to(torch.bfloat16).float()
+
+
+def index_scores_reference(qrow, keys, entry, end, rope):
+    """Indexer scores [n] of one selection group (kernels.h, lx_m17_index_select): qrow [1040] is its first token's
+    query row, keys bf16 [n, 64]; float32 with the kernels' bf16 roundings, the dot products in float64."""
+    fq, mq = yarn64(rope, end)
+    fk, mk = yarn64(rope, (end + 3) // 4)
+    a = torch.tensor(float(entry), dtype=torch.float32) * fq
+    cq, sq = bfr(torch.cos(a) * mq), bfr(torch.sin(a) * mq)
+    qrow = qrow.cpu().float()
+    iq = bfr(qrow[:1024]).view(16, 64)
+    x1, x2 = iq[:, :32], iq[:, 32:]
+    q = torch.cat((bfr(x1 * cq - x2 * sq), bfr(x2 * cq + x1 * sq)), -1)
+    w = F.softplus(bfr(qrow[1024:1040])) * 0.125
+    k = keys.cpu().float()
+    ang = torch.arange(k.shape[0], dtype=torch.float32)[:, None] * fk[None, :]
+    ck, sk = bfr(torch.cos(ang) * mk), bfr(torch.sin(ang) * mk)
+    k1, k2 = k[:, :32], k[:, 32:]
+    kr = torch.cat((bfr(bfr(k1 * ck) - bfr(k2 * sk)), bfr(bfr(k2 * ck) + bfr(k1 * sk))), -1)
+    dots = q.double() @ kr.double().t()  # [16, n]
+    return (dots * w.double()[:, None]).clamp_min(0).sum(0)
+
+
+def selection_groups(seqs):
+    """(sequence, first position) of every selection group of a step, in the order of the kernel's score rows."""
+    out = []
+    for i, (_, start, n) in enumerate(seqs):
+        if n > 0:
+            out += [(i, g * 16) for g in range(start // 16, (start + n - 1) // 16 + 1)]
+    return out
+
+
+def check_selection(selected, scores, seqs, cap, top_k, score_ref):
+    """Every row of `selected` against lx_m17_index_select's contract: a group's row on each of its tokens; all the
+    blocks before its first token when there are at most top_k, else the top_k of the kernel's own scores (a tie to
+    the later block) in ascending order, with those scores checked against score_ref(i, entry, end, n); the rows of a
+    sequence that ends within the base context left as they were (-7)."""
+    sel, sc = selected.cpu(), scores.cpu()
+    cu = [0]
+    for _, _, n in seqs:
+        cu.append(cu[-1] + n)
+    for r, (i, entry) in enumerate(selection_groups(seqs)):
+        _, start, n = seqs[i]
+        end = start + n
+        toks = range(cu[i] + max(entry, start) - start, cu[i] + min(entry + 16, end) - start)
+        if end <= 4096:
+            for t in toks:
+                assert bool((sel[t] == -7).all()), f"row {t} of a sequence within the base context was written"
+            continue
+        nb = min(entry // 4, cap)
+        want = torch.full((top_k,), -1, dtype=torch.int32)
+        if nb <= top_k:
+            want[:nb] = torch.arange(nb, dtype=torch.int32)
+        else:
+            got = sc[r * cap : r * cap + nb].contiguous()
+            close(got, score_ref(i, entry, end, nb), atol=1e-4, rtol=1e-2)
+            key = (got.view(torch.int32).long() << 32) | torch.arange(nb)
+            want = key.topk(top_k).indices.sort().values.int()
+        for t in toks:
+            assert torch.equal(sel[t], want), f"group at {entry} (sequence {i}), token row {t}"
+
+
+@pytest.mark.parametrize("top_k", [512, 64])
+def test_index_select(lx, top_k):
+    g = torch.Generator(DEVICE).manual_seed(7 + top_k)
+    layer = AttnLayer("csa", g)
+    W = 3088
+    # a chunk whose first group began in an earlier step, a decode step, a sequence within the base context, and a
+    # whole prefill past it (its early groups take every block)
+    seqs = [(0, 5000, 40), (1, 7000, 1), (2, 3000, 20), (3, 0, 4112)]
+    cache = layer.cache(4, 8192, entry=True)
+    cap = cache.cap
+    # most index keys zero: their scores tie at 0, and the later block takes the tie
+    keys = torch.randn(4, cap, 64, device=DEVICE, generator=g)
+    live = torch.rand(4, cap, 1, device=DEVICE, generator=g) < 0.3
+    layer.t["index"].copy_((keys * live).to(torch.bfloat16))
+    layer.t["entry"].copy_(torch.randn(4, 1040, device=DEVICE, generator=g))
+    step = StepMeta(seqs)
+    proj = torch.randn(step.T, W, device=DEVICE, generator=g)
+    selected = torch.full((step.T, top_k), -7, dtype=torch.int32, device=DEVICE)
+    scores = torch.zeros((step.T // 16 + 2 * step.n) * cap, device=DEVICE)
+    lx("m17_index_select", proj, W, ctypes.byref(cache), layer.rope, top_k, ctypes.byref(step.s), step.n, selected,
+       scores, step.T)
+    cu = step.t["cu"].tolist()
+
+    def score_ref(i, entry, end, nb):
+        slot, start, _ = seqs[i]
+        row = proj[cu[i] + entry - start, 2048:] if entry >= start else layer.t["entry"][slot]
+        return index_scores_reference(row, layer.t["index"][slot, :nb], entry, end, layer.rope)
+
+    check_selection(selected, scores, seqs, cap, top_k, score_ref)
+    # batch invariance: the first sequence alone gets the bits it got beside the others
+    alone = StepMeta(seqs[:1])
+    sel1 = torch.full((alone.T, top_k), -7, dtype=torch.int32, device=DEVICE)
+    lx("m17_index_select", proj[: alone.T].contiguous(), W, ctypes.byref(cache), layer.rope, top_k,
+       ctypes.byref(alone.s), 1, sel1, scores, alone.T)
+    assert torch.equal(sel1, selected[: alone.T])
+
+
+def blocks_reference(layer, proj):
+    """The normalized unroped keys [T, 256] of every position and blocks [n, 256] (and CSA's index keys [n, 64]) of every
+    completed block, rounded to bf16 as the cache holds them."""
+    T = proj.shape[0]
+    p = proj.double()
+    key = rms(p[:, 512:768], layer.kv_norm.double()).to(torch.bfloat16).double()
+    comp = p[:, 768 : 768 + layer.C]
+    pb = layer.pos_bias.double()
+    nb = T // layer.ratio
+    if not layer.csa:
+        rows = comp[: nb * 128].reshape(nb, 128, 2, 256)
+        w = torch.softmax(rows[:, :, 0] + pb, dim=1)
+        pooled = (w * rows[:, :, 1]).sum(1)
+        return key, rms(pooled, layer.kv_norm.double()).to(torch.bfloat16).double(), None
+
+    def two_series(raw, bias, d):
+        pad = torch.cat((torch.zeros(2, raw.shape[1], device=raw.device, dtype=raw.dtype), raw), 0)
+        s0 = raw[: nb * 4].reshape(nb, 4, 4 * d)[:, :, : 2 * d].reshape(nb, 4, 2, d)
+        s1 = pad[: nb * 4].reshape(nb, 4, 4 * d)[:, :, 2 * d :].reshape(nb, 4, 2, d)
+        k0 = (torch.softmax(s0[:, :, 0] + bias[0], dim=1) * s0[:, :, 1]).sum(1)
+        k1 = (torch.softmax(s1[:, :, 0] + bias[1], dim=1) * s1[:, :, 1]).sum(1)
+        return 0.5 * (k0 + k1)
+
+    blocks = rms(two_series(comp, pb, 256), layer.kv_norm.double()).to(torch.bfloat16).double()
+    index = rms(two_series(p[:, 1792:2048], layer.idx_bias.double(), 64), layer.idx_norm.double()).to(torch.bfloat16)
+    return key, blocks, index
+
+
+@pytest.mark.parametrize("kind,chunks", [("csa", [4000, 200, 1, 1, 30]), ("hca", [4000, 200, 1])])
+def test_attention_long(lx, kind, chunks):
+    """Steps that end past the base context: YaRN on the queries and the window (and blocks), and CSA's selection."""
+    g = torch.Generator(DEVICE).manual_seed(11 + len(chunks))
+    layer = AttnLayer(kind, g)
+    W = layer.width + (1040 if layer.csa else 0)
+    T = sum(chunks)
+    top_k = 512
+    proj = torch.randn(T, W, device=DEVICE, generator=g)
+    qfull = torch.randn(T, 4096, device=DEVICE, generator=g)
+    key_ref, blocks_ref, index_ref = blocks_reference(layer, proj)
+    cache = layer.cache(2, 8192, entry=True)
+    slot = 1
+    out = torch.empty(T, 4096, device=DEVICE)
+    sel_all = torch.full((T, top_k), -1, dtype=torch.int32)
+    at = 0
+    for n in chunks:
+        step = StepMeta([(slot, at, n)])
+        pr = proj[at : at + n].contiguous()
+        q_lat = torch.empty(n, 512, dtype=torch.bfloat16, device=DEVICE)
+        key = torch.empty(n, 256, dtype=torch.bfloat16, device=DEVICE)
+        lx("m17_attn_prep", pr, W, layer.q_norm, layer.kv_norm, 1e-6, q_lat, key, n)
+        lx("m17_attn_pool", pr, W, ctypes.byref(cache), ctypes.byref(step.s), 1, n // layer.ratio + 1, 1e-6)
+        sel = None
+        if layer.csa:
+            sel = torch.full((n, top_k), -7, dtype=torch.int32, device=DEVICE)
+            scores = torch.zeros((n // 16 + 2) * cache.cap, device=DEVICE)
+            lx("m17_index_select", pr, W, ctypes.byref(cache), layer.rope, top_k, ctypes.byref(step.s), 1, sel, scores, n)
+            start = at
+
+            def score_ref(i, entry, end, nb):
+                row = pr[entry - start, 2048:] if entry >= start else layer.t["entry"][slot]
+                return index_scores_reference(row, layer.t["index"][slot, :nb], entry, end, layer.rope)
+
+            check_selection(sel, scores, [(slot, at, n)], cache.cap, top_k, score_ref)
+            sel_all[at : at + n] = sel.cpu()
+        o = torch.empty(n, 4096, device=DEVICE)
+        lx("m17_attention", qfull[at : at + n].contiguous(), layer.q_head_norm, 1e-6, key, ctypes.byref(cache), layer.sink,
+           layer.rope, 128, sel, top_k if sel is not None else 0, ctypes.byref(step.s), o, n)
+        lx("m17_attn_store", pr, W, key, ctypes.byref(cache), ctypes.byref(step.s), n)
+        out[at : at + n] = o
+        at += n
+    nb = T // layer.ratio
+    close(layer.t["blocks"][slot, :nb], blocks_ref, atol=1e-2, rtol=1e-2)
+    if layer.csa:
+        close(layer.t["index"][slot, :nb], index_ref, atol=1e-2, rtol=1e-2)
+    # the reference, for the steps past the base context: everything roped for the step's end
+    q = rms(qfull.double().reshape(T, 16, 256), layer.q_head_norm.double())
+    sink = layer.sink.double()
+    at = 0
+    for n in chunks:
+        lo, end = at, at + n
+        at = end
+        if end <= 4096:
+            continue
+        fw, mw = yarn64(layer.rope, end)
+        fb, mb = yarn64(layer.rope, -(-end // layer.ratio))
+        pos = torch.arange(end, device=DEVICE)
+        keys = rope_tail_at(key_ref[:end, None, :], pos, fw, mw)[:, 0]
+        nbe = end // layer.ratio
+        bk = rope_tail_at(blocks_ref[:nbe, None, :], torch.arange(nbe, device=DEVICE), fb, mb)[:, 0]
+        qs = rope_tail_at(q[lo:end], pos[lo:end], fw, mw)
+        want = []
+        for t in range(lo, end):
+            kk = keys[max(0, t - 127) : t + 1]
+            if layer.csa:
+                ids = sel_all[t][sel_all[t] >= 0].to(DEVICE).long()
+            else:
+                ids = torch.arange(t // 128, device=DEVICE)
+            kk = torch.cat((kk, bk[ids]))
+            sc = torch.cat(((qs[t - lo] @ kk.t()) / 16.0, sink[:, None]), -1)
+            want.append(torch.softmax(sc, -1)[:, :-1] @ kk)
+        close(out[lo:end], torch.stack(want).reshape(n, 4096), atol=2e-3, rtol=2e-3)
 
 
 # ---- routing, the n-gram gate --------------------------------------------------------------------

@@ -20,6 +20,12 @@ constexpr int kWindow = 128;     // the window ring
 constexpr int kMhcMaxD = 2048;   // the hyper-connection kernel: 256 threads x 8 columns
 constexpr int kMaxSlots = 16;    // routed slots per token
 constexpr int kMaxExperts = 512; // routing: 32 lanes x 16 experts
+constexpr int kStride = 16;      // tokens of a CSA selection group
+constexpr int kIdxQ = 2048;      // the indexer query's columns in a projection row
+constexpr int kEntry = 1040;     // an entry row: the 16 x 64 query and 16 head-weight logits
+constexpr int kScoreThreads = 256;
+constexpr int kPickThreads = 512;
+constexpr int kMaxTopK = 2048;
 
 // The step's arrays. A count the caller does not know (-1) gives its array an unknown extent: the range then runs to
 // the end of the buffer that holds it. The tokens, starts and has_state arrays are taken only when the kernel reads them.
@@ -215,14 +221,52 @@ int lx_m17_attn_store(const float* proj, int ld, const void* key, const lx_m17_c
   if (T <= 0) return kOk;
   if (!proj || !key || !cache || !step) return kInvalidValue;
   M17StoreArgs a{};
-  a.proj = addr(stream, proj, span(T, 768 + cache->raw_width, ld, 4));
+  a.proj = addr(stream, proj, span(T, cache->entry ? kIdxQ + kEntry : 768 + cache->raw_width, ld, 4));
   a.key = addr(stream, key, size_t(T) * kDh * 2);
   a.cache = cache_shape(cache);
   a.cache.window = addr_w(stream, cache->window, kUnknownExtent);
   a.cache.raw = addr_w(stream, cache->raw, kUnknownExtent);
+  a.cache.entry = addr_w(stream, cache->entry, cache->entry ? kUnknownExtent : 0);
   a.step = step_args(stream, step, T, -1, true, true, false);
   a.ld = ld;
   return k.launch(stream, a, size1(NSUInteger(T)), size1(256));
+}
+
+int lx_m17_index_select(const float* proj, int ld, const lx_m17_cache* cache, const float* rope, int top_k,
+                        const lx_m17_step* step, int n_seq, int32_t* selected, float* scores, int T, void* stream) {
+  static Kernel score_k("m17_index_score");
+  static Kernel pick_k("m17_index_pick");
+  if (T <= 0 || n_seq <= 0) return kOk;
+  if (!proj || ld < kIdxQ + kEntry || !cache || cache->ratio != 4 || !cache->index || !cache->entry || !rope || !step ||
+      !selected || !scores || top_k < 1 || top_k > kMaxTopK)
+    return kInvalidValue;
+  // Groups of a step: T / 16 + 2 per sequence bounds them. A group's blocks are scored by `ys` threadgroups, enough
+  // together to fill the GPU when the step has few groups (decode); the scores do not depend on it.
+  const int rows = T / kStride + 2 * n_seq;
+  const size_t score_bytes = size_t(rows) * size_t(cache->cap) * 4;
+  const int chunks = (cache->cap + kScoreThreads - 1) / kScoreThreads;
+  const int ys = std::max(1, std::min(chunks, (64 + rows - 1) / rows));
+  M17IndexArgs a{};
+  a.proj = addr(stream, proj, kUnknownExtent);
+  a.rope = addr(stream, rope, 64 * 4);
+  a.scores = addr_w(stream, scores, score_bytes);
+  a.cache = cache_shape(cache);
+  a.cache.index = addr(stream, cache->index, kUnknownExtent);
+  a.cache.entry = addr(stream, cache->entry, kUnknownExtent);
+  a.step = step_args(stream, step, -1, n_seq, false, true, false);
+  a.ld = ld;
+  a.top_k = top_k;
+  a.n_seq = n_seq;
+  if (const int err = score_k.launch(stream, a, size2(NSUInteger(rows), NSUInteger(ys)), size1(kScoreThreads))) return err;
+  // An address names a range for the next dispatch only, so the pick takes its own.
+  M17IndexArgs b{};
+  b.scores = addr(stream, scores, score_bytes);
+  b.selected = addr_w(stream, selected, size_t(T) * size_t(top_k) * 4);
+  b.cache = cache_shape(cache);
+  b.step = step_args(stream, step, -1, n_seq, false, true, false);
+  b.top_k = top_k;
+  b.n_seq = n_seq;
+  return pick_k.launch(stream, b, size1(NSUInteger(rows)), size1(kPickThreads));
 }
 
 int lx_m17_route(const float* logits, int ld, const float* bias, int32_t* ids, float* weights, int T, int E, int slots,

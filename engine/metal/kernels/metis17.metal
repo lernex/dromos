@@ -14,6 +14,11 @@ constant constexpr int kM17Base = 4096;  // YaRN's base context
 constant constexpr float kM17Pi = 3.14159265358979323846f;
 constant constexpr int kM17Threads = 256;
 constant constexpr int kM17Tile = 16;    // keys per threadgroup tile of the attention
+constant constexpr int kM17Stride = 16;  // tokens of a CSA selection group
+constant constexpr int kM17IdxQ = 2048;  // the indexer query's columns in a projection row: 16 heads of 64, 16 logits
+constant constexpr int kM17Entry = 1040;
+constant constexpr int kM17PickThreads = 512;
+constant constexpr int kM17MaxTopK = 2048;
 
 inline float m17_round_bf16(float x) { return bf(to_bf(x)); }
 
@@ -493,7 +498,8 @@ kernel void m17_attention(constant M17AttnArgs& a [[buffer(0)]], uint t [[thread
 }
 
 // The rings after the step: a token among its sequence's last 128 writes its key to the window ring, and one among the
-// last `ring` writes its compress row to the raw ring.
+// last `ring` writes its compress row to the raw ring. The first token of the sequence's last selection group writes
+// its indexer query row to the entry.
 kernel void m17_attn_store(constant M17StoreArgs& a [[buffer(0)]], uint t [[threadgroup_position_in_grid]],
                            uint tid [[thread_index_in_threadgroup]]) {
   const M17CacheArgs c = a.cache;
@@ -507,6 +513,192 @@ kernel void m17_attn_store(constant M17StoreArgs& a [[buffer(0)]], uint t [[thre
     device float* dst = c.raw + (slot * c.ring + p % c.ring) * c.raw_width;
     device const float* src = a.proj + long(tok) * a.ld + 768;
     for (int i = int(tid); i < c.raw_width; i += kM17Threads) dst[i] = src[i];
+  }
+  if (c.entry != nullptr && p == (end - 1) / kM17Stride * kM17Stride) {
+    device float* dst = c.entry + slot * kM17Entry;
+    device const float* src = a.proj + long(tok) * a.ld + kM17IdxQ;
+    for (int i = int(tid); i < kM17Entry; i += kM17Threads) dst[i] = src[i];
+  }
+}
+
+// ---- CSA's indexer ---------------------------------------------------------------------------------
+
+// Selection group `row` of the step: its sequence and its first position, or seq = -1 past the last group. A sequence
+// of n tokens from `start` has the groups start / 16 .. (start + n - 1) / 16, in order, after those of the sequences
+// before it.
+inline void m17_index_group(constant M17IndexArgs& a, int row, thread int& seq, thread int& entry) {
+  seq = -1;
+  entry = 0;
+  int base = 0;
+  for (int s = 0; s < a.n_seq; ++s) {
+    const int n = a.step.cu[s + 1] - a.step.cu[s];
+    if (n <= 0) continue;
+    const int st = a.step.start[s];
+    const int g = (st + n - 1) / kM17Stride - st / kM17Stride + 1;
+    if (row < base + g) {
+      seq = s;
+      entry = (st / kM17Stride + row - base) * kM17Stride;
+      return;
+    }
+    base += g;
+  }
+}
+
+// Scores of every block a group may select from, one thread per block: the group's roped query in threadgroup memory,
+// each thread ropes its block's key as the reference does (bf16 arithmetic) and sums the 16 heads' ReLUs in order.
+// Threadgroup (group, y) takes the blocks y * 256 + tid, stepping by the grid's height.
+kernel void m17_index_score(constant M17IndexArgs& a [[buffer(0)]], uint2 tg [[threadgroup_position_in_grid]],
+                            uint2 ntg [[threadgroups_per_grid]], uint tid [[thread_index_in_threadgroup]]) {
+  threadgroup float q[16 * 64];
+  threadgroup float w[16], fk[32], msk;
+  const M17CacheArgs c = a.cache;
+  int seq, entry;
+  m17_index_group(a, int(tg.x), seq, entry);
+  if (seq < 0) return;
+  const int st = a.step.start[seq], t0 = a.step.cu[seq], end = st + (a.step.cu[seq + 1] - t0);
+  const int nb = min(entry / 4, c.cap);
+  if (end <= kM17Base || nb <= a.top_k) return;  // the whole threadgroup leaves together
+  const long slot = a.step.slots[seq];
+  device const float* src =
+      entry >= st ? a.proj + long(t0 + entry - st) * a.ld + kM17IdxQ : c.entry + slot * kM17Entry;
+  for (int idx = int(tid); idx < 16 * 32; idx += kM17Threads) {
+    const int h = idx >> 5, i = idx & 31;
+    float f, ms;
+    m17_yarn(a.rope, end, i, f, ms);
+    const float ang = float(entry) * f;
+    const float cs = m17_round_bf16(cos(ang) * ms), sn = m17_round_bf16(sin(ang) * ms);
+    const float x1 = m17_round_bf16(src[h * 64 + i]), x2 = m17_round_bf16(src[h * 64 + 32 + i]);
+    q[h * 64 + i] = m17_round_bf16(x1 * cs - x2 * sn);
+    q[h * 64 + 32 + i] = m17_round_bf16(x2 * cs + x1 * sn);
+  }
+  if (tid < 16) w[tid] = softplus(m17_round_bf16(src[1024 + int(tid)])) * 0.125f;
+  if (tid < 32) {
+    float f, ms;
+    m17_yarn(a.rope, (end + 3) / 4, int(tid), f, ms);
+    fk[tid] = f;
+    if (tid == 0) msk = ms;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  device float* out = a.scores + long(tg.x) * c.cap;
+  device const ushort* keys = c.index + slot * c.cap * 64;
+  for (int b = int(tg.y) * kM17Threads + int(tid); b < nb; b += int(ntg.y) * kM17Threads) {
+    float k[64];
+    device const uint4* kp = (device const uint4*)(keys + long(b) * 64);
+    for (int v = 0; v < 8; ++v) {
+      const uint4 u = kp[v];
+      for (int j = 0; j < 4; ++j) {
+        k[8 * v + 2 * j] = bf_lo(u[j]);
+        k[8 * v + 2 * j + 1] = bf_hi(u[j]);
+      }
+    }
+    for (int i = 0; i < 32; ++i) {
+      const float ang = float(b) * fk[i];
+      const float cs = m17_round_bf16(cos(ang) * msk), sn = m17_round_bf16(sin(ang) * msk);
+      const float x1 = k[i], x2 = k[32 + i];
+      k[i] = m17_round_bf16(m17_round_bf16(x1 * cs) - m17_round_bf16(x2 * sn));
+      k[32 + i] = m17_round_bf16(m17_round_bf16(x2 * cs) + m17_round_bf16(x1 * sn));
+    }
+    float sc = 0.0f;
+    for (int h = 0; h < 16; ++h) {
+      float d = 0.0f;
+      for (int i = 0; i < 64; ++i) d = fma(q[h * 64 + i], k[i], d);
+      const float v = d * w[h];
+      sc += v > 0.0f ? v : 0.0f;
+    }
+    out[b] = sc;
+  }
+}
+
+// Inclusive prefix sum of v over the threadgroup (kM17PickThreads, whole simdgroups of 32), and its total.
+inline int m17_group_scan(int v, threadgroup int* sg_tot, uint tid, thread int& total) {
+  const uint lane = tid & 31u, sg = tid >> 5;
+  const int x = simd_prefix_inclusive_sum(v);
+  if (lane == 31u) sg_tot[sg] = x;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg == 0u) {
+    const int y = lane < uint(kM17PickThreads / 32) ? sg_tot[lane] : 0;
+    sg_tot[lane] = simd_prefix_inclusive_sum(y);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const int before = sg > 0u ? sg_tot[sg - 1] : 0;
+  total = sg_tot[kM17PickThreads / 32 - 1];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  return before + x;
+}
+
+// A group's selection, one threadgroup per group: the top_k by a radix select on the scores' bits (non-negative floats
+// order as their bits do), the threshold's ties taken from the latest blocks, then the blocks in ascending order,
+// written to every token of the group in the step. Only integer counts are shared, so the list never depends on the
+// order the threads run in.
+kernel void m17_index_pick(constant M17IndexArgs& a [[buffer(0)]], uint g [[threadgroup_position_in_grid]],
+                           uint tid [[thread_index_in_threadgroup]]) {
+  threadgroup int list[kM17MaxTopK];
+  threadgroup atomic_uint hist[256];
+  threadgroup int sg_tot[32];
+  threadgroup uint s_digit, s_above, s_count;
+  const M17CacheArgs c = a.cache;
+  int seq, entry;
+  m17_index_group(a, int(g), seq, entry);
+  if (seq < 0) return;
+  const int st = a.step.start[seq], t0 = a.step.cu[seq], end = st + (a.step.cu[seq + 1] - t0);
+  if (end <= kM17Base) return;
+  const int nb = min(entry / 4, c.cap);
+  const int top_k = a.top_k;
+  if (nb <= top_k) {
+    for (int i = int(tid); i < top_k; i += kM17PickThreads) list[i] = i < nb ? i : -1;
+  } else {
+    device const uint* bits = (device const uint*)(a.scores + long(g) * c.cap);
+    uint prefix = 0, mask = 0, ties = 0;
+    int need = top_k;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+      for (int i = int(tid); i < 256; i += kM17PickThreads) atomic_store_explicit(&hist[i], 0u, memory_order_relaxed);
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      for (int b = int(tid); b < nb; b += kM17PickThreads) {
+        const uint u = bits[b];
+        if ((u & mask) == prefix) atomic_fetch_add_explicit(&hist[(u >> shift) & 255u], 1u, memory_order_relaxed);
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (tid == 0) {
+        uint cum = 0;
+        for (int d = 255; d >= 0; --d) {
+          const uint n = atomic_load_explicit(&hist[d], memory_order_relaxed);
+          if (cum + n >= uint(need)) {
+            s_digit = uint(d);
+            s_above = cum;
+            s_count = n;
+            break;
+          }
+          cum += n;
+        }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      need -= int(s_above);
+      prefix |= s_digit << uint(shift);
+      mask |= 255u << uint(shift);
+      ties = s_count;
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    // `prefix` is the top_k-th score; `need` of its `ties` blocks are taken, the latest ones.
+    const int skip = int(ties) - need;
+    int taken = 0, ties_seen = 0;
+    for (int base = 0; base < nb; base += kM17PickThreads) {
+      const int b = base + int(tid);
+      const uint u = b < nb ? bits[b] : 0u;
+      const bool tie = b < nb && u == prefix;
+      int tie_total, sel_total;
+      const int tie_incl = m17_group_scan(tie ? 1 : 0, sg_tot, tid, tie_total);
+      const bool sel = (b < nb && u > prefix) || (tie && ties_seen + tie_incl > skip);
+      const int sel_incl = m17_group_scan(sel ? 1 : 0, sg_tot, tid, sel_total);
+      if (sel) list[taken + sel_incl - 1] = b;
+      taken += sel_total;
+      ties_seen += tie_total;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const int p_hi = min(entry + kM17Stride, end);
+  for (int p = max(entry, st); p < p_hi; ++p) {
+    device int* row = a.selected + long(t0 + p - st) * top_k;
+    for (int i = int(tid); i < top_k; i += kM17PickThreads) row[i] = list[i];
   }
 }
 

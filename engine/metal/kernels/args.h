@@ -594,7 +594,8 @@ struct M17StepArgs {
   LX_CPTR(int) start;
   LX_CPTR(int) has_state;
 };
-// The attention cache of one layer and pass (lx_m17_cache). A null index is HCA's (no indexer keys).
+// The attention cache of one layer and pass (lx_m17_cache). A null index is HCA's (no indexer keys); a null entry is
+// a cache that never selects (a context within the base).
 struct M17CacheArgs {
   LX_PTR(ushort) window;
   LX_PTR(float) raw;
@@ -604,6 +605,7 @@ struct M17CacheArgs {
   LX_CPTR(ushort) kv_norm;
   LX_CPTR(ushort) idx_bias;
   LX_CPTR(ushort) idx_norm;
+  LX_PTR(float) entry;
   int ring, raw_width, cap, ratio;
 };
 struct M17MhcReadArgs {
@@ -689,6 +691,15 @@ struct M17StoreArgs {
   M17CacheArgs cache;
   M17StepArgs step;
   int ld;
+};
+struct M17IndexArgs {
+  LX_CPTR(float) proj;
+  LX_CPTR(float) rope;
+  LX_PTR(float) scores;
+  LX_PTR(int) selected;
+  M17CacheArgs cache;
+  M17StepArgs step;
+  int ld, top_k, n_seq;
 };
 struct M17RouteArgs {
   LX_CPTR(float) logits;

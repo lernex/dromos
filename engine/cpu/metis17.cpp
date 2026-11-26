@@ -2,7 +2,10 @@
 // (sequence, head), each output written by one thread, so a row's values never depend on the other rows of its step.
 #include <algorithm>
 #include <cmath>
+#include <cstring>
+#include <functional>
 #include <limits>
+#include <utility>
 #include <vector>
 
 #include "cpu/cpu.h"
@@ -20,6 +23,9 @@ constexpr int kWindow = 128;
 constexpr int kBase = 4096;
 constexpr float kPi = 3.14159265358979323846f;
 constexpr int kMaxSlots = 16;
+constexpr int kStride = 16;   // tokens of a CSA selection group
+constexpr int kIdxQ = 2048;   // the indexer query's columns in a projection row
+constexpr int kEntry = 1040;  // its 16 heads of 64 and 16 head-weight logits
 
 inline float bf(const void* p, int64_t i) { return bf16_to_f32(static_cast<const uint16_t*>(p)[i]); }
 
@@ -443,7 +449,92 @@ int lx_m17_attn_store(const float* proj, int ld, const void* key, const lx_m17_c
                   static_cast<uint16_t*>(c.window) + (slot * kWindow + p % kWindow) * kDh);
     if (p >= end - c.ring)
       std::copy_n(proj + static_cast<int64_t>(t) * ld + 768, c.raw_width, c.raw + (slot * c.ring + p % c.ring) * c.raw_width);
+    if (c.entry && p == (end - 1) / kStride * kStride)
+      std::copy_n(proj + static_cast<int64_t>(t) * ld + kIdxQ, kEntry, c.entry + slot * kEntry);
   }
+  return kOk;
+}
+
+int lx_m17_index_select(const float* proj, int ld, const lx_m17_cache* cache, const float* rope, int top_k,
+                        const lx_m17_step* step, int n_seq, int32_t* selected, float* scores, int T, void* stream) {
+  LX_PROFILE("m17_index_select");
+  (void)stream;
+  if (T <= 0 || n_seq <= 0) return kOk;
+  if (!proj || ld < kIdxQ + kEntry || !cache || cache->ratio != 4 || !cache->index || !cache->entry || !rope || !step ||
+      !selected || !scores || top_k < 1 || top_k > 2048)
+    return fail(kInvalid);
+  const lx_m17_cache& c = *cache;
+  // The step's selection groups as (sequence, first position), in the order kernels.h gives their score rows.
+  std::vector<std::pair<int, int>> groups;
+  for (int s = 0; s < n_seq; ++s) {
+    const int n = step->cu[s + 1] - step->cu[s], st = step->start[s];
+    if (n <= 0) continue;
+    for (int g = st / kStride; g <= (st + n - 1) / kStride; ++g) groups.emplace_back(s, g * kStride);
+  }
+  parallel_for(static_cast<int64_t>(groups.size()), 1, [&](int64_t j0, int64_t j1) {
+    std::vector<uint64_t> keys;
+    std::vector<int32_t> list(static_cast<size_t>(top_k));
+    for (int64_t j = j0; j < j1; ++j) {
+      const int seq = groups[static_cast<size_t>(j)].first, entry = groups[static_cast<size_t>(j)].second;
+      const int st = step->start[seq], t0 = step->cu[seq], end = st + (step->cu[seq + 1] - t0);
+      if (end <= kBase) continue;
+      const int nb = std::min(entry / 4, c.cap);
+      const int64_t slot = step->slots[seq];
+      if (nb <= top_k) {
+        for (int i = 0; i < top_k; ++i) list[static_cast<size_t>(i)] = i < nb ? i : -1;
+      } else {
+        const float* src = entry >= st ? proj + static_cast<int64_t>(t0 + entry - st) * ld + kIdxQ : c.entry + slot * kEntry;
+        float q[16 * 64], w[16], fk[32], msk = 1.0f;
+        for (int i = 0; i < 32; ++i) {
+          float f, ms;
+          yarn(rope, end, i, f, ms);
+          const float a = static_cast<float>(entry) * f;
+          const float cs = round_bf16(std::cos(a) * ms), sn = round_bf16(std::sin(a) * ms);
+          for (int h = 0; h < 16; ++h) {
+            const float x1 = round_bf16(src[h * 64 + i]), x2 = round_bf16(src[h * 64 + 32 + i]);
+            q[h * 64 + i] = round_bf16(x1 * cs - x2 * sn);
+            q[h * 64 + 32 + i] = round_bf16(x2 * cs + x1 * sn);
+          }
+          yarn(rope, (end + 3) / 4, i, fk[i], msk);
+        }
+        for (int h = 0; h < 16; ++h) {
+          const float x = round_bf16(src[1024 + h]);
+          w[h] = (x > 20.0f ? x : std::log1p(std::exp(x))) * 0.125f;
+        }
+        float* out = scores + j * c.cap;
+        const uint16_t* kb = static_cast<const uint16_t*>(c.index) + slot * c.cap * 64;
+        keys.resize(static_cast<size_t>(nb));
+        for (int b = 0; b < nb; ++b) {
+          float k[64];
+          for (int d = 0; d < 64; ++d) k[d] = bf16_to_f32(kb[static_cast<int64_t>(b) * 64 + d]);
+          for (int i = 0; i < 32; ++i) {
+            const float a = static_cast<float>(b) * fk[i];
+            const float cs = round_bf16(std::cos(a) * msk), sn = round_bf16(std::sin(a) * msk);
+            const float x1 = k[i], x2 = k[32 + i];
+            k[i] = round_bf16(round_bf16(x1 * cs) - round_bf16(x2 * sn));
+            k[32 + i] = round_bf16(round_bf16(x2 * cs) + round_bf16(x1 * sn));
+          }
+          float s = 0.0f;
+          for (int h = 0; h < 16; ++h) {
+            float d = 0.0f;
+            for (int i = 0; i < 64; ++i) d = std::fma(q[h * 64 + i], k[i], d);
+            const float v = d * w[h];
+            s += v > 0.0f ? v : 0.0f;
+          }
+          out[b] = s;
+          uint32_t u;
+          std::memcpy(&u, &s, 4);
+          // the score's bits order as the score does (never negative), and a tie goes to the later block
+          keys[static_cast<size_t>(b)] = (static_cast<uint64_t>(u) << 32) | static_cast<uint32_t>(b);
+        }
+        std::nth_element(keys.begin(), keys.begin() + (top_k - 1), keys.end(), std::greater<uint64_t>());
+        for (int i = 0; i < top_k; ++i) list[static_cast<size_t>(i)] = static_cast<int32_t>(keys[static_cast<size_t>(i)] & 0xffffffffu);
+        std::sort(list.begin(), list.end());
+      }
+      for (int p = std::max(entry, st); p < std::min(entry + kStride, end); ++p)
+        std::copy(list.begin(), list.end(), selected + static_cast<int64_t>(t0 + p - st) * top_k);
+    }
+  });
   return kOk;
 }
 
