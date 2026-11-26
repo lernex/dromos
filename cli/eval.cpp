@@ -211,12 +211,22 @@ int cmd_eval(int argc, char** argv) {
       }
       lx_rt_stream_sync(stream);
       const double prefill_s = std::chrono::duration<double>(Clock::now() - t0).count();
-      // then one token at a time
+      // then one token at a time (LX_EVAL_TRACE=N prints the rate of every N tokens, to see a run slow down)
+      static const char* trace_env = std::getenv("LX_EVAL_TRACE");
+      static const int trace = trace_env && *trace_env ? std::max(1, std::atoi(trace_env)) : 0;
       const auto t1 = Clock::now();
+      auto mark = t1;
       for (int t = first; t < T; ++t) {
         lx::StepBatch one{{ids[t]}, {0, 1}, {0}};
         model.forward(one, d_logits, true, stream);
         keep(t, d_logits);
+        if (trace && (t - first + 1) % trace == 0) {
+          lx_rt_stream_sync(stream);
+          const auto now = Clock::now();
+          std::printf("  %s tokens %d-%d: %.1f tok/s\n", name.c_str(), t + 1 - trace, t,
+                      trace / std::chrono::duration<double>(now - mark).count());
+          mark = now;
+        }
       }
       lx_rt_stream_sync(stream);
       const double decode_s = std::chrono::duration<double>(Clock::now() - t1).count();
