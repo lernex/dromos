@@ -128,6 +128,10 @@ struct MetisConfig {
 // missing, mistyped or inconsistent value.
 MetisConfig load_config(const std::string& model_dir);
 
+// A Metis-1.7 folder must hold its n-gram tables and canonical ids beside the weights: throws naming the missing files
+// and saying to download again. load_config checks it, so an incomplete folder is refused before anything loads.
+void require_metis17_files(const std::string& model_dir, const MetisConfig& config);
+
 // The same from JSON text; `where` names the source in error messages.
 MetisConfig parse_config(std::string_view json_text, const std::string& where);
 

@@ -276,13 +276,29 @@ MetisConfig parse_config(std::string_view json_text, const std::string& where) {
   return c;
 }
 
+void require_metis17_files(const std::string& model_dir, const MetisConfig& c) {
+  if (!c.metis17) return;
+  const std::filesystem::path dir(model_dir);
+  const std::string tables = c.m17.ngram_file.empty() ? "ngram_memory.safetensors" : c.m17.ngram_file;
+  const std::string ids = c.m17.ngram_canonical_ids.empty() ? "NGRAM_CANONICAL_IDS.uint32" : c.m17.ngram_canonical_ids;
+  std::string missing;
+  for (const std::string& f : {tables, ids})
+    if (!std::filesystem::exists(dir / f)) missing += (missing.empty() ? "" : " and ") + f;
+  if (!missing.empty())
+    throw std::runtime_error(model_dir + " is an incomplete Metis-1.7 folder: it has no " + missing +
+                             ", which hold the n-gram memory the model reads at every token. Download the model "
+                             "again (dromos pull fetches every file it needs).");
+}
+
 MetisConfig load_config(const std::string& model_dir) {
   const std::filesystem::path path = std::filesystem::path(model_dir) / "config.json";
   std::ifstream in(path, std::ios::binary);
   if (!in) throw std::runtime_error("cannot open " + path.string());
   std::ostringstream text;
   text << in.rdbuf();
-  return parse_config(text.str(), path.string());
+  MetisConfig c = parse_config(text.str(), path.string());
+  require_metis17_files(model_dir, c);
+  return c;
 }
 
 }  // namespace lx

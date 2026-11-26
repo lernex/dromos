@@ -48,8 +48,20 @@ size_t page_size() {
 
 }  // namespace
 
-NgramMemory::NgramMemory(const std::filesystem::path& dir, const Metis17Spec& spec)
-    : file_(dir / (spec.ngram_file.empty() ? std::string("ngram_memory.safetensors") : spec.ngram_file)) {
+namespace {
+
+// The tables file (an incomplete folder is refused naming what it lacks).
+std::filesystem::path tables_file(const std::filesystem::path& dir, const Metis17Spec& spec) {
+  MetisConfig c;
+  c.metis17 = true;
+  c.m17 = spec;
+  require_metis17_files(dir.string(), c);
+  return dir / (spec.ngram_file.empty() ? std::string("ngram_memory.safetensors") : spec.ngram_file);
+}
+
+}  // namespace
+
+NgramMemory::NgramMemory(const std::filesystem::path& dir, const Metis17Spec& spec) : file_(tables_file(dir, spec)) {
   if (spec.ngram_trits_per_byte != 5) throw std::runtime_error("the n-gram memory packs 5 trits per byte");
   value_dim_ = spec.ngram_value_dim;
   if (value_dim_ != 64) throw std::runtime_error("the n-gram memory's rows are 64 values");
