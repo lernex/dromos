@@ -25,6 +25,7 @@ int cmd_features(int argc, char** argv);
 int cmd_block_check(int argc, char** argv);
 int cmd_weights(int argc, char** argv);
 int cmd_prefill(int argc, char** argv);
+int cmd_ngram(int argc, char** argv);
 int cmd_update(int argc, char** argv);
 
 namespace {
@@ -59,6 +60,7 @@ void usage() {
                "  weights MODEL_DIR bf16|int8|fp8|nvfp4|bf16x [--reference DIR] [--bytes-against DIR]\n"
                "                                            load a folder in a weight format and check it\n"
                "  prefill MODEL_DIR PROMPTS_JSON T [RUNS]   time one T-token prefill\n"
+               "  ngram MODEL_DIR [PROMPTS_JSON] [TOKENS]   what reading Metis-1.7's n-gram memory costs, cold and warm\n"
                "run, serve, bench, doctor, eval, prefill and the spec commands take --weights bf16|int8|fp8|nvfp4|bf16x\n"
                "(default: the format the file stores), --no-bf16x (decode reads the plain BF16 tensors,\n"
                "not their BF16X copies) and --batch-invariant (a request's tokens do not depend on the others\n"
@@ -99,6 +101,7 @@ int main(int argc, char** argv) {
     if (!std::strcmp(cmd, "block-check")) return cmd_block_check(argc - 1, argv + 1);
     if (!std::strcmp(cmd, "weights")) return cmd_weights(argc - 1, argv + 1);
     if (!std::strcmp(cmd, "prefill")) return cmd_prefill(argc - 1, argv + 1);
+    if (!std::strcmp(cmd, "ngram")) return cmd_ngram(argc - 1, argv + 1);
     if (!std::strcmp(cmd, "update")) return cmd_update(argc - 1, argv + 1);
   } catch (const std::exception& e) {
     std::fprintf(stderr, "dromos: %s\n", e.what());
