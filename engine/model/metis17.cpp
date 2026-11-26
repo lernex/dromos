@@ -126,6 +126,7 @@ struct Metis17Model::Impl {
     lx_m17_mamba prm{};
     // attention
     Proj q_down, window_kv, compress, indexer_kv, q_up, out_proj;
+    Proj indexer_q, indexer_w;  // CSA past the base context: the indexer's query and head weights
     Proj group[4];
     const void *q_norm = nullptr, *q_head_norm = nullptr, *kv_norm = nullptr, *pos_bias = nullptr;
     const void *idx_norm = nullptr, *idx_bias = nullptr;
@@ -153,6 +154,11 @@ struct Metis17Model::Impl {
   const void *ng_qnorm = nullptr, *ng_knorm = nullptr;  // bf16 [sites, D]
   float* loom = nullptr;       // f32 [L, 2, D]: tanh of the highway gates
   float* rope = nullptr;       // f32 [64]: inverse frequencies, then the YaRN ramps
+  // Past the base context (a capacity beyond rope_base_context): CSA's selection of each token's blocks.
+  bool long_context = false;
+  int top_k = 0;
+  int32_t* selected = nullptr;  // [max_tokens, top_k]
+  float* index_scores = nullptr;  // [max_tokens / 16 + 2 * max_slots, the CSA caches' cap]
 
   // ---- dimensions --------------------------------------------------------------------------
   int D = 0, L = 0, P = 0, V = 0, E = 0, K0 = 0, Slots = 0, Lat = 0, Iexp = 0, Ish = 0;
@@ -451,6 +457,16 @@ Metis17Model::Metis17Model(const std::string& dir, const MetisConfig& c, const M
     throw std::runtime_error("the attention kernels are built for Metis-1.7's geometry (docs/METIS17.md)");
   const int D = m.D, V = m.V, E = m.E;
   const int64_t D4 = static_cast<int64_t>(kStreams) * D;
+  // Past the base context the CSA layers select their blocks with the indexer (docs/METIS17.md).
+  m.long_context = kv_capacity > x.rope_base_context &&
+                   std::find(x.layer_kinds.begin(), x.layer_kinds.end(), Metis17Spec::kCsa) != x.layer_kinds.end();
+  if (m.long_context) {
+    if (x.csa_select_stride != 16 || x.indexer_heads != 16 || x.indexer_head_dim != 64 || x.csa_top_k < 1 ||
+        x.csa_top_k > 2048)
+      throw std::runtime_error("the CSA indexer kernels are built for groups of 16, 16 heads of 64 and up to 2048 "
+                               "selected blocks (docs/METIS17.md)");
+    m.top_k = x.csa_top_k;
+  }
 
   // ---- weights ----
   m.embed = need(weights, "embed_tokens.weight", LX_BF16, {V, D});
@@ -514,12 +530,17 @@ Metis17Model::Metis17Model(const std::string& dir, const MetisConfig& c, const M
       } else {
         const bool csa = kind == Metis17Spec::kCsa;
         mx.C = csa ? 4 * 256 : 2 * 256;
-        mx.width = 768 + mx.C + (csa ? 256 : 0);
+        // CSA's row: the indexer's keys, and past the base context its query and head weights (kernels.h)
+        mx.width = 768 + mx.C + (csa ? 256 : 0) + (csa && m.long_context ? 1024 + 16 : 0);
         m.proj_width = std::max(m.proj_width, mx.width);
         mx.q_down = make_proj(m, weights, a + ".q_down", 512, D);
         mx.window_kv = make_proj(m, weights, a + ".window_kv", 256, D);
         mx.compress = make_proj(m, weights, a + ".compress_proj", mx.C, D);
         if (csa) mx.indexer_kv = make_proj(m, weights, a + ".indexer_kv_proj", 256, D);
+        if (csa && m.long_context) {
+          mx.indexer_q = make_proj(m, weights, a + ".indexer_q_proj", 1024, 512);
+          mx.indexer_w = make_proj(m, weights, a + ".indexer_head_weights", 16, D);
+        }
         mx.q_up = make_proj(m, weights, a + ".q_up", 16 * 256, 512);
         const std::string og = a + ".out_group";
         const ModelWeights::Shape gs = weights.projection_shape(og);
@@ -607,6 +628,7 @@ Metis17Model::Metis17Model(const std::string& dir, const MetisConfig& c, const M
         cc.raw = m.alloc<float>(S * cc.ring * cc.raw_width);
         cc.blocks = m.alloc<uint16_t>(S * cc.cap * 256);
         cc.index = csa ? m.alloc<uint16_t>(S * cc.cap * 64) : nullptr;
+        cc.entry = csa && m.long_context ? m.alloc<float>(S * 1040) : nullptr;
         cc.pos_bias = mx.pos_bias;
         cc.kv_norm = mx.kv_norm;
         cc.idx_bias = mx.idx_bias;
@@ -643,6 +665,11 @@ Metis17Model::Metis17Model(const std::string& dir, const MetisConfig& c, const M
     m.qfull = m.alloc<float>(T * 4096);
     m.att = m.alloc<float>(T * 4096);
     m.grp = m.alloc<uint16_t>(T * 2048);
+  }
+  if (m.long_context) {
+    m.selected = m.alloc<int32_t>(T * static_cast<size_t>(m.top_k));
+    const size_t rows = T / 16 + 2 * S, cap = static_cast<size_t>(kv_capacity / x.csa_ratio + 1);
+    m.index_scores = m.alloc<float>(rows * cap);
   }
   m.lat = m.alloc<float>(T * Lat);
   m.latent = m.alloc<uint16_t>(T * Lat);
@@ -855,14 +882,24 @@ void attention_mixer(Impl& m, const Metis17Spec& x, const Impl::Mixer& mx, const
   linear(m, mx.q_down, m.h, LX_BF16, D, pr, LX_F32, W, T, s);
   linear(m, mx.window_kv, m.h, LX_BF16, D, pr + 512, LX_F32, W, T, s);
   linear(m, mx.compress, m.h, LX_BF16, D, pr + 768, LX_F32, W, T, s);
+  const bool select = mx.kind == Metis17Spec::kCsa && m.long_context;
   if (mx.kind == Metis17Spec::kCsa) linear(m, mx.indexer_kv, m.h, LX_BF16, D, pr + 768 + mx.C, LX_F32, W, T, s);
   LX_CHECK(lx_m17_attn_prep(pr, W, mx.q_norm, mx.kv_norm, m.eps, m.q_lat, m.key, T, s));
   linear(m, mx.q_up, m.q_lat, LX_BF16, 512, m.qfull, LX_F32, 4096, T, s);
+  if (select) {
+    // Every token's indexer query: a group's first token selects for the group, and the cache keeps the last one.
+    linear(m, mx.indexer_q, m.q_lat, LX_BF16, 512, pr + 2048, LX_F32, W, T, s);
+    linear(m, mx.indexer_w, m.h, LX_BF16, D, pr + 3072, LX_F32, W, T, s);
+  }
   // Blocks a sequence can complete in the step: one per token in a decode step, T / ratio + 1 at most otherwise.
   const int max_blocks = T == n_seq ? 1 : T / cache.ratio + 1;
   LX_CHECK(lx_m17_attn_pool(pr, W, &cache, &m.step, n_seq, max_blocks, m.eps, s));
+  // Which sequences select (their end past the base context) is the device's decision, so a captured decode step
+  // serves every length.
+  if (select)
+    LX_CHECK(lx_m17_index_select(pr, W, &cache, m.rope, m.top_k, &m.step, n_seq, m.selected, m.index_scores, T, s));
   LX_CHECK(lx_m17_attention(m.qfull, mx.q_head_norm, m.eps, m.key, &cache, mx.sink, m.rope, x.csa_compressed_horizon,
-                            nullptr, 0, &m.step, m.att, T, s));
+                            select ? m.selected : nullptr, m.top_k, &m.step, m.att, T, s));
   LX_CHECK(lx_m17_attn_store(pr, W, m.key, &cache, &m.step, T, s));
   for (int g = 0; g < 4; ++g)
     linear(m, mx.group[g], m.att + g * 1024, LX_F32, 4096, static_cast<uint16_t*>(m.grp) + g * 512, LX_BF16, 2048, T, s);
