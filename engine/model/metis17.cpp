@@ -101,6 +101,10 @@ constexpr int kStreams = 4;
 constexpr int kGemvRows = 8;  // decode-sized products run as GEMVs
 constexpr int kConnOut = 24;  // a connection's logits: 16 mix, 4 read, 4 write
 constexpr int kMaxSlots = 16;  // routed slots of a token (pass 1)
+// The products a decode step may run on a side stream beside the main one (Impl::side, a mask of these).
+constexpr int kSideDt = 1;      // the dt product beside zx
+constexpr int kSideRouter = 2;  // the router beside latent_down
+constexpr int kSideShared = 4;  // the shared expert beside the routed experts
 
 }  // namespace
 
@@ -187,6 +191,7 @@ struct Metis17Model::Impl {
   // ---- scratch -----------------------------------------------------------------------------
   std::vector<void*> allocations;
   float *streams = nullptr, *p0 = nullptr, *p0_exit = nullptr, *ctrl = nullptr, *write = nullptr, *update = nullptr;
+  float *write_moe = nullptr, *update2 = nullptr;  // the MoE read's write weights, the shared expert's update
   float *ng_kv = nullptr, *zx = nullptr, *mctrl = nullptr, *proj = nullptr, *qfull = nullptr, *att = nullptr;
   float *lat = nullptr, *rlog = nullptr, *rw = nullptr, *routed = nullptr, *sgu = nullptr;
   float *last_streams = nullptr, *last_exit = nullptr, *final_rows = nullptr;
@@ -212,6 +217,21 @@ struct Metis17Model::Impl {
   lx_m17_step step{};
   int32_t *d_tokens = nullptr, *d_cu = nullptr;
 
+  // ---- decode steps: fused connections and side streams ------------------------------------
+  // A decode step (at most kGemvRows tokens) runs each hyper-connection's write and the read after it as one launch,
+  // lx_m17_connect, and the products that share an input beside each other: the dt product beside zx, the router beside
+  // latent_down, and the shared expert beside the routed experts (its update joins at the next connection).
+  bool fused_connect = false;
+  bool route_norm = false;    // lx_m17_route_norm, for the fused steps
+  bool mamba_decode = false;  // lx_m17_mamba3_decode, for decode steps
+  void *dt_side = nullptr, *dt_fork = nullptr, *dt_join = nullptr;
+  void *router_side = nullptr, *router_fork = nullptr, *router_join = nullptr;
+  void *shared_side = nullptr, *shared_fork = nullptr, *shared_join = nullptr;
+  // Which of them do (LX_M17_SIDE): the shared expert. The dt product's join breaks the programmatic launch chain into
+  // the Mamba step, which costs more than the product it hides, and the router gains nothing beside latent_down (a
+  // sweep of the mask at one and eight streams).
+  int side = kSideShared;
+
   // ---- graphs: decode steps replay a capture of each part --------------------------------
   using GraphKey = std::tuple<int, int, bool, float*, int>;
   std::set<GraphKey> seen;
@@ -233,6 +253,10 @@ struct Metis17Model::Impl {
   }
   ~Impl() {
     for (auto& [key, exec] : graphs) lx_rt_graph_destroy(exec);
+    for (void* e : {dt_fork, dt_join, router_fork, router_join, shared_fork, shared_join})
+      if (e) lx_rt_event_destroy(e);
+    for (void* q : {dt_side, router_side, shared_side})
+      if (q) lx_rt_stream_destroy(q);
     if (meta_copied) lx_rt_event_destroy(meta_copied);
     if (rows_copied) lx_rt_event_destroy(rows_copied);
     if (h_meta) lx_rt_host_free(h_meta);
@@ -652,7 +676,9 @@ Metis17Model::Metis17Model(const std::string& dir, const MetisConfig& c, const M
   m.p0_exit = m.alloc<float>(T * D);
   m.ctrl = m.alloc<float>(T * kConnOut);
   m.write = m.alloc<float>(T * kStreams);
+  m.write_moe = m.alloc<float>(T * kStreams);
   m.update = m.alloc<float>(T * D);
+  m.update2 = m.alloc<float>(std::min<size_t>(T, kGemvRows) * D);  // decode steps only
   m.h = m.alloc<uint16_t>(T * D);
   m.ng_kv = m.alloc<float>(T * 2 * D);
   m.zx = m.alloc<float>(T * 2 * H * Pm);
@@ -714,6 +740,21 @@ Metis17Model::Metis17Model(const std::string& dir, const MetisConfig& c, const M
   m.step.start = m.d_cu + S + 1 + S;
   m.step.has_state = m.d_cu + S + 1 + 2 * S;
   if (std::getenv("LX_NO_GRAPHS")) m.use_graphs = false;
+  // The fused decode connections: CUDA's alone (a probe with no tokens answers 0 where the kernel runs). LX_M17_FUSE=0
+  // keeps the kernel-by-kernel path, for an A/B in one binary.
+  const char* fuse_env = std::getenv("LX_M17_FUSE");
+  const bool fuse_off = fuse_env && fuse_env[0] == '0';
+  m.fused_connect = !fuse_off && lx::dispatch::has("lx_m17_connect") && lx_m17_connect(nullptr, nullptr, 0, D, nullptr) == 0;
+  m.route_norm = m.fused_connect && lx::dispatch::has("lx_m17_route_norm") &&
+                 lx_m17_route_norm(nullptr, 0, nullptr, nullptr, nullptr, 0, 0, 0, 0, 0, 0.0f, nullptr, nullptr, 0.0f,
+                                   nullptr, m.Lat, nullptr) == 0;
+  m.mamba_decode = !fuse_off && lx::dispatch::has("lx_m17_mamba3_decode");
+  if (const char* e = std::getenv("LX_M17_SIDE"); e && *e) m.side = std::atoi(e) & (kSideDt | kSideRouter | kSideShared);
+  if (m.fused_connect) {
+    for (void** q : {&m.dt_side, &m.router_side, &m.shared_side}) check(lx_rt_stream_create(q), "stream create");
+    for (void** e : {&m.dt_fork, &m.dt_join, &m.router_fork, &m.router_join, &m.shared_fork, &m.shared_join})
+      check(lx_rt_event_create(e), "event create");
+  }
   free_on_throw.armed = false;
 }
 
@@ -870,24 +911,81 @@ void Metis17Model::launch(int T, int n_seq, bool all_rows, float* logits, int pa
 namespace {
 
 // One hyper-connection read: the controller product, then the kernel (the mix into the streams in place, the mixer
-// input h, the write weights).
-void conn_read(Impl& m, const Impl::Conn& c, const void* norm, int T, void* s) {
+// input h, the write weights into write_out).
+void conn_read(Impl& m, const Impl::Conn& c, const void* norm, float* write_out, int T, void* s) {
   const int D4 = kStreams * m.D;
   if (T <= kGemvRows)
     LX_CHECK(lx_gemv_w(m.streams, LX_F32, D4, &c.ctrl, nullptr, LX_BF16, m.ctrl, LX_F32, kConnOut, T, kConnOut, D4, 1.0f,
                        0.0f, s));
   else
     linear(m, Proj{c.ctrl, nullptr, kConnOut, D4}, m.streams, LX_F32, D4, m.ctrl, LX_F32, kConnOut, T, s);
-  LX_CHECK(lx_m17_mhc_read(m.streams, m.ctrl, kConnOut, c.base, c.alpha, m.sinkhorn, norm, m.eps, m.h, LX_BF16, m.write,
+  LX_CHECK(lx_m17_mhc_read(m.streams, m.ctrl, kConnOut, c.base, c.alpha, m.sinkhorn, norm, m.eps, m.h, LX_BF16, write_out,
                            m.residual_scale, T, m.D, s));
 }
 
-void mamba_mixer(Impl& m, const Impl::Mixer& mx, Impl::MambaState& st, int T, int n_seq, void* s) {
+// The write that ends an op, as a decode step defers it to the connection after it (lx_m17_connect): the write
+// weights, the update (and the shared expert's, when it ran beside the routed experts), and the highway's parts.
+struct PendingWrite {
+  const float* write = nullptr;
+  const float* update = nullptr;
+  const float* update2 = nullptr;
+  float* save = nullptr;
+  float* mean = nullptr;
+  const float* gate = nullptr;
+  const float* src = nullptr;
+};
+
+// The deferred write and the read after it in one launch.
+void connect(Impl& m, const Impl::Conn& c, const void* norm, const PendingWrite& w, float* write_out, int T, void* s) {
+  lx_m17_connect_args a{};
+  a.write = w.write;
+  a.update = w.update;
+  a.update2 = w.update2;
+  a.save = w.save;
+  a.mean = w.mean;
+  a.gate = w.gate;
+  a.src = w.src;
+  a.controller = c.ctrl.data;
+  a.base = c.base;
+  a.alpha = c.alpha;
+  a.iters = m.sinkhorn;
+  a.norm_w = norm;
+  a.eps = m.eps;
+  a.h = m.h;
+  a.write_out = write_out;
+  a.scale = m.residual_scale;
+  LX_CHECK(lx_m17_connect(m.streams, &a, T, m.D, s));
+}
+
+// Runs `body` on `side` beside the stream s: side waits for what s has issued so far, and s waits at join_into for what
+// side issued (the caller places that wait).
+template <typename Fn>
+void fork(void* s, void* side, void* fork_event, void* join_event, Fn&& body) {
+  check(lx_rt_event_record(fork_event, s), "event record");
+  check(lx_rt_stream_wait(side, fork_event), "stream wait");
+  body(side);
+  check(lx_rt_event_record(join_event, side), "event record");
+}
+void join(void* s, void* join_event) { check(lx_rt_stream_wait(s, join_event), "stream wait"); }
+
+void mamba_mixer(Impl& m, const Impl::Mixer& mx, Impl::MambaState& st, int T, int n_seq, bool beside, void* s) {
   const int D = m.D, HP = m.H * m.Pm;
-  linear(m, mx.zx, m.h, LX_BF16, D, m.zx, LX_F32, 2 * HP, T, s);
-  linear(m, mx.dt, m.h, LX_BF16, D, m.mctrl, LX_F32, m.ctrl_w, T, s);
-  LX_CHECK(lx_m17_mamba3(m.zx, 2 * HP, m.mctrl, m.ctrl_w, &mx.prm, st.angle, st.ssm, st.k, st.v, &m.step, n_seq, m.y,
-                         LX_BF16, m.H, m.mamba_eps, s));
+  if (beside && (m.side & kSideDt)) {
+    fork(s, m.dt_side, m.dt_fork, m.dt_join,
+         [&](void* side) { linear(m, mx.dt, m.h, LX_BF16, D, m.mctrl, LX_F32, m.ctrl_w, T, side); });
+    linear(m, mx.zx, m.h, LX_BF16, D, m.zx, LX_F32, 2 * HP, T, s);
+    join(s, m.dt_join);
+  } else {
+    linear(m, mx.zx, m.h, LX_BF16, D, m.zx, LX_F32, 2 * HP, T, s);
+    linear(m, mx.dt, m.h, LX_BF16, D, m.mctrl, LX_F32, m.ctrl_w, T, s);
+  }
+  // A decode step (a token per sequence) takes the decode kernel where the backend has it: the same bits.
+  if (T == n_seq && m.mamba_decode)
+    LX_CHECK(lx_m17_mamba3_decode(m.zx, 2 * HP, m.mctrl, m.ctrl_w, &mx.prm, st.angle, st.ssm, st.k, st.v, &m.step, n_seq,
+                                  m.y, LX_BF16, m.H, m.mamba_eps, s));
+  else
+    LX_CHECK(lx_m17_mamba3(m.zx, 2 * HP, m.mctrl, m.ctrl_w, &mx.prm, st.angle, st.ssm, st.k, st.v, &m.step, n_seq, m.y,
+                           LX_BF16, m.H, m.mamba_eps, s));
   linear(m, mx.out, m.y, LX_BF16, HP, m.update, LX_F32, D, T, s);
 }
 
@@ -922,22 +1020,61 @@ void attention_mixer(Impl& m, const Metis17Spec& x, const Impl::Mixer& mx, const
   linear(m, mx.out_proj, m.grp, LX_BF16, 2048, m.update, LX_F32, D, T, s);
 }
 
-void moe(Impl& m, const Impl::Layer& layer, int l, int pass, int T, void* s) {
+// The MoE of a layer-pass into m.update. `beside` (a decode step): the router may run beside latent_down and the shared
+// expert beside the routed experts (m.side), and the routing and the latent's norm take one launch; with `deferred` the
+// shared expert's down product goes to m.update2 for the next connection to add (which waits for it), else it adds
+// into m.update here.
+void moe(Impl& m, const Impl::Layer& layer, int l, int pass, int T, bool beside, bool deferred, void* s) {
   const int D = m.D, Lat = m.Lat, E = m.E;
-  linear(m, layer.latent_down, m.h, LX_BF16, D, m.lat, LX_F32, Lat, T, s);
-  LX_CHECK(lx_rmsnorm(m.lat, LX_F32, layer.latent_norm, m.latent, LX_BF16, T, Lat, m.eps, s));
-  linear(m, layer.router[pass], m.h, LX_BF16, D, m.rlog, LX_F32, E + 1, T, s);
+  auto shared_up = [&](void* q) {
+    linear(m, layer.shared_gu, m.h, LX_BF16, D, m.sgu, LX_F32, 2 * m.Ish, T, q);
+    LX_CHECK(lx_silu_mul(m.sgu, 2 * m.Ish, m.sact, LX_BF16, T, m.Ish, q));
+  };
   // The offload runtime reads every pass 16 wide (pass 0's last 8 slots null); the resident kernels take each pass's
   // own width.
   const int slots = pass == 0 ? m.K0 : m.Slots;
   const int width = m.offload ? m.Slots : slots;
-  LX_CHECK(lx_m17_route(m.rlog, E + 1, layer.sel_bias[pass], m.ids, m.rw, T, E, slots, m.K0, width, layer.null_bias,
-                        s));
+  if (!beside) {
+    linear(m, layer.latent_down, m.h, LX_BF16, D, m.lat, LX_F32, Lat, T, s);
+    LX_CHECK(lx_rmsnorm(m.lat, LX_F32, layer.latent_norm, m.latent, LX_BF16, T, Lat, m.eps, s));
+    linear(m, layer.router[pass], m.h, LX_BF16, D, m.rlog, LX_F32, E + 1, T, s);
+    LX_CHECK(lx_m17_route(m.rlog, E + 1, layer.sel_bias[pass], m.ids, m.rw, T, E, slots, m.K0, width, layer.null_bias,
+                          s));
+    routed_experts(m, layer, l, T, width, s);
+    linear(m, layer.latent_up, m.routed, LX_F32, Lat, m.update, LX_F32, D, T, s);
+    shared_up(s);
+    linear(m, layer.shared_down, m.sact, LX_BF16, m.Ish, m.update, LX_F32, D, T, s, 1.0f);
+    return;
+  }
+  const bool shared_side = (m.side & kSideShared) != 0, router_side = (m.side & kSideRouter) != 0;
+  auto shared = [&](void* q) {
+    shared_up(q);
+    if (deferred) linear(m, layer.shared_down, m.sact, LX_BF16, m.Ish, m.update2, LX_F32, D, T, q);
+  };
+  if (shared_side)
+    fork(s, m.shared_side, m.shared_fork, m.shared_join, shared);
+  else
+    shared(s);
+  auto router = [&](void* q) { linear(m, layer.router[pass], m.h, LX_BF16, D, m.rlog, LX_F32, E + 1, T, q); };
+  if (router_side) fork(s, m.router_side, m.router_fork, m.router_join, router);
+  linear(m, layer.latent_down, m.h, LX_BF16, D, m.lat, LX_F32, Lat, T, s);
+  if (router_side)
+    join(s, m.router_join);
+  else
+    router(s);
+  // the routing and the latent's norm in one launch where the backend has it (the same bits as the two calls)
+  if (m.route_norm) {
+    LX_CHECK(lx_m17_route_norm(m.rlog, E + 1, layer.sel_bias[pass], m.ids, m.rw, T, E, slots, m.K0, width,
+                               layer.null_bias, m.lat, layer.latent_norm, m.eps, m.latent, Lat, s));
+  } else {
+    LX_CHECK(lx_rmsnorm(m.lat, LX_F32, layer.latent_norm, m.latent, LX_BF16, T, Lat, m.eps, s));
+    LX_CHECK(lx_m17_route(m.rlog, E + 1, layer.sel_bias[pass], m.ids, m.rw, T, E, slots, m.K0, width, layer.null_bias,
+                          s));
+  }
   routed_experts(m, layer, l, T, width, s);
   linear(m, layer.latent_up, m.routed, LX_F32, Lat, m.update, LX_F32, D, T, s);
-  linear(m, layer.shared_gu, m.h, LX_BF16, D, m.sgu, LX_F32, 2 * m.Ish, T, s);
-  LX_CHECK(lx_silu_mul(m.sgu, 2 * m.Ish, m.sact, LX_BF16, T, m.Ish, s));
-  linear(m, layer.shared_down, m.sact, LX_BF16, m.Ish, m.update, LX_F32, D, T, s, 1.0f);
+  if (shared_side) join(s, m.shared_join);
+  if (!deferred) linear(m, layer.shared_down, m.sact, LX_BF16, m.Ish, m.update, LX_F32, D, T, s, 1.0f);
 }
 
 }  // namespace
@@ -952,39 +1089,66 @@ void Metis17Model::run(int T, int n_seq, bool all_rows, float* logits, int part,
   const size_t MTD4 = static_cast<size_t>(m.max_tokens) * D4;
   auto p0 = [&](int l) { return m.p0 + static_cast<size_t>(l) * MTD4; };
 
+  // A decode step (fuse) defers each write to the connection after it (lx_m17_connect), so the write of the MoE of the
+  // layer-pass before (pass, l) is the first thing the mixer's connection does; otherwise each write runs where it ends
+  // its op. The last layer-pass's write runs alone before the final state.
+  const bool fuse = m.fused_connect && T <= kGemvRows;
+  auto is_last = [&](int pass, int l) { return pass == m.P - 1 && l == L - 1; };
+  // The MoE write of layer-pass (pass, l): its update, the save of pass 0's streams for the highway, the highway's add for
+  // the next layer of pass 1 (pass 0's last layer adds layer 0's, which pass 1 reads first), and pass 0's mean output.
+  auto moe_write = [&](int pass, int l) {
+    PendingWrite w;
+    w.write = m.write_moe;
+    w.update = m.update;
+    if (fuse && !is_last(pass, l)) w.update2 = m.update2;
+    if (m.loom_on) {
+      if (pass == 0) w.save = p0(l);
+      const int next = pass == 0 ? (l == L - 1 ? 0 : -1) : (l < L - 1 ? l + 1 : -1);
+      if (next >= 0) {
+        w.gate = m.loom + static_cast<size_t>(next) * 2 * D;  // tanh(gate[next, 0])
+        w.src = p0(next);
+      }
+      if (pass == 0 && l == L - 1) w.mean = m.p0_exit;
+    }
+    return w;
+  };
+  auto apply = [&](const PendingWrite& w) {
+    LX_CHECK(lx_m17_mhc_write(m.streams, w.write, w.update, w.save, w.gate, w.src, T, D, s));
+    if (w.mean) LX_CHECK(lx_stream_mean(w.save, w.mean, T, kStreams, D, s));
+  };
+
   auto layer_pass = [&](int pass, int l) {
     const Impl::Layer& layer = m.layers[static_cast<size_t>(l)];
     const size_t li = static_cast<size_t>(pass * L + l);
     const Impl::Mixer& mx = layer.mixer[pass];
-    conn_read(m, layer.mix_conn[pass], static_cast<const uint16_t*>(layer.mixer_norm) + static_cast<size_t>(pass) * D,
-              T, s);
+    const void* mixer_norm = static_cast<const uint16_t*>(layer.mixer_norm) + static_cast<size_t>(pass) * D;
+    const void* moe_norm = static_cast<const uint16_t*>(layer.moe_norm) + static_cast<size_t>(pass) * D;
+    if (fuse) {
+      PendingWrite before;
+      if (pass > 0 || l > 0) before = l > 0 ? moe_write(pass, l - 1) : moe_write(pass - 1, L - 1);
+      connect(m, layer.mix_conn[pass], mixer_norm, before, m.write, T, s);
+    } else {
+      conn_read(m, layer.mix_conn[pass], mixer_norm, m.write, T, s);
+    }
     const int site = m.inject[static_cast<size_t>(l)];
     if (site >= 0)
       LX_CHECK(lx_m17_engram(m.h, LX_BF16, m.ng_kv, 2 * D, static_cast<const uint16_t*>(m.ng_qnorm) + site * D,
                              static_cast<const uint16_t*>(m.ng_knorm) + site * D, m.eps, T, D, s));
     if (mx.kind == Metis17Spec::kMamba3)
-      mamba_mixer(m, mx, m.mamba[li], T, n_seq, s);
+      mamba_mixer(m, mx, m.mamba[li], T, n_seq, fuse, s);
     else
       attention_mixer(m, x, mx, m.caches[li], T, n_seq, s);
-    LX_CHECK(lx_m17_mhc_write(m.streams, m.write, m.update, nullptr, nullptr, nullptr, T, D, s));
-    conn_read(m, layer.moe_conn[pass], static_cast<const uint16_t*>(layer.moe_norm) + static_cast<size_t>(pass) * D, T,
-              s);
-    moe(m, layer, l, pass, T, s);
-    // The write, the save of pass 0's streams for the highway, and the highway's add for the next layer of pass 1
-    // (pass 0's last layer adds layer 0's, which pass 1 reads first).
-    float* save = nullptr;
-    const float* gate = nullptr;
-    const float* src = nullptr;
-    if (m.loom_on) {
-      if (pass == 0) save = p0(l);
-      const int next = pass == 0 ? (l == L - 1 ? 0 : -1) : (l < L - 1 ? l + 1 : -1);
-      if (next >= 0) {
-        gate = m.loom + static_cast<size_t>(next) * 2 * D;  // tanh(gate[next, 0])
-        src = p0(next);
-      }
+    if (fuse) {
+      PendingWrite w;
+      w.write = m.write;
+      w.update = m.update;
+      connect(m, layer.moe_conn[pass], moe_norm, w, m.write_moe, T, s);
+    } else {
+      LX_CHECK(lx_m17_mhc_write(m.streams, m.write, m.update, nullptr, nullptr, nullptr, T, D, s));
+      conn_read(m, layer.moe_conn[pass], moe_norm, m.write_moe, T, s);
     }
-    LX_CHECK(lx_m17_mhc_write(m.streams, m.write, m.update, save, gate, src, T, D, s));
-    if (pass == 0 && l == L - 1 && m.loom_on) LX_CHECK(lx_stream_mean(p0(L - 1), m.p0_exit, T, kStreams, D, s));
+    moe(m, layer, l, pass, T, fuse, fuse && !is_last(pass, l), s);
+    if (!fuse || is_last(pass, l)) apply(moe_write(pass, l));
   };
 
   if (part == 1) {

@@ -271,6 +271,23 @@ LX_API int lx_m17_mhc_read(float* streams, const float* proj, int ld_proj, const
 LX_API int lx_m17_mhc_write(float* streams, const float* write, const float* update, float* save, const float* gate,
                             const float* src, int T, int D, void* stream);
 
+// A decode step's hyper-connection in one launch: the write that ends one op, then the read that starts the next, with
+// the read's controller product (x @ controller^T) computed in the same kernel. Per token t:
+//   when write is set: x = streams[t] + write[t, s] * (update[t] + update2[t]) (update2 may be null), save[t] = x and
+//     mean[t] = mean_s x (each when set), then x += gate * src[t] (when gate is set), as lx_m17_mhc_write;
+//   then the read of lx_m17_mhc_read on x, with proj[t, j] = sum over the 4D values of controller[j] * x.
+// controller bf16 [24, 4D]; the other fields as lx_m17_mhc_write and lx_m17_mhc_read take them (h bf16). Each token
+// runs on its own cluster of blocks with its sums in an order fixed by D, so its bits do not depend on the step.
+// T = 0 answers 0 where the kernel runs (sm_90 and newer, D <= 2048) and LX_ERR_NOT_SUPPORTED elsewhere. CUDA only:
+// hosts check lx::dispatch::has("lx_m17_connect") and fall back to the controller product and the two calls.
+typedef struct {
+  const float* write; const float* update; const float* update2;
+  float* save; float* mean; const float* gate; const float* src;
+  const void* controller; const float* base; const float* alpha; int iters; const void* norm_w; float eps;
+  void* h; float* write_out; float scale;
+} lx_m17_connect_args;
+LX_API int lx_m17_connect(float* streams, const lx_m17_connect_args* args, int T, int D, void* stream);
+
 // out[t] = mean_s streams[t, s] + gate * exit[t] (gate f32 [D] and exit f32 [T, D], or both null).
 LX_API int lx_m17_final(const float* streams, const float* gate, const float* exit, float* out, int T, int D,
                         void* stream);
@@ -296,6 +313,13 @@ typedef struct {
 LX_API int lx_m17_mamba3(const float* zx, int ld_zx, const float* ctrl, int ld_ctrl, const lx_m17_mamba* params,
                          float* angle, float* ssm, float* k, float* v, const lx_m17_step* step, int n_seq,
                          void* out, lx_dtype out_dtype, int H, float eps, void* stream);
+
+// lx_m17_mamba3 for a decode step, where every sequence has exactly one token (tokens = n_seq): the same outputs and
+// state, bit for bit, from a kernel that loads all it can before the products it follows finish. CUDA only: hosts
+// check lx::dispatch::has("lx_m17_mamba3_decode") and fall back to lx_m17_mamba3.
+LX_API int lx_m17_mamba3_decode(const float* zx, int ld_zx, const float* ctrl, int ld_ctrl, const lx_m17_mamba* params,
+                                float* angle, float* ssm, float* k, float* v, const lx_m17_step* step, int n_seq,
+                                void* out, lx_dtype out_dtype, int H, float eps, void* stream);
 
 // Compressed attention (HCA: one key per 128 tokens; CSA: one per 4, two series, and the indexer's keys).
 // The projections of a token sit in one f32 row of `proj` [T, ld]: q_down [0, 512) | window_kv [512, 768) |
@@ -387,6 +411,14 @@ LX_API int lx_m17_attn_store(const float* proj, int ld, const void* key, const l
 // the offload runtime reads both passes 16 wide.
 LX_API int lx_m17_route(const float* logits, int ld, const float* bias, int32_t* ids, float* weights, int T, int E,
                         int slots, int top_k, int width, float null_bias, void* stream);
+
+// lx_m17_route and the latent's RMSNorm in one launch: latent[t] = bf16(rmsnorm(lat[t]) * norm_w) (lat f32 [T, L],
+// norm_w bf16 [L]), with the bits of lx_m17_route and lx_rmsnorm. L must be in (480, 512] (the norm's thread count is
+// the one lx_rmsnorm takes, which its sum order depends on); other L answer LX_ERR_NOT_SUPPORTED. CUDA only: hosts check
+// lx::dispatch::has("lx_m17_route_norm") and fall back to the two calls.
+LX_API int lx_m17_route_norm(const float* logits, int ld, const float* bias, int32_t* ids, float* weights, int T, int E,
+                             int slots, int top_k, int width, float null_bias, const float* lat, const void* norm_w,
+                             float eps, void* latent, int L, void* stream);
 
 // The n-gram memory's gate, in place on the mixer input h (h_dtype [T, D]); kv f32 [T, ld_kv], k = [0, D), v = [D, 2D):
 //   h += sigmoid(dot(rmsnorm(h) * qw, rmsnorm(k) * kw) / sqrt(D)) * v

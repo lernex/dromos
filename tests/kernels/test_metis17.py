@@ -126,6 +126,114 @@ def test_mhc_write_and_final(lx):
     close(out, streams.mean(1) + gate * exit_, atol=1e-5)
 
 
+class ConnectArgs(ctypes.Structure):
+    _fields_ = [
+        ("write", ctypes.c_void_p), ("update", ctypes.c_void_p), ("update2", ctypes.c_void_p),
+        ("save", ctypes.c_void_p), ("mean", ctypes.c_void_p), ("gate", ctypes.c_void_p), ("src", ctypes.c_void_p),
+        ("controller", ctypes.c_void_p), ("base", ctypes.c_void_p), ("alpha", ctypes.c_void_p), ("iters", ctypes.c_int),
+        ("norm_w", ctypes.c_void_p), ("eps", ctypes.c_float), ("h", ctypes.c_void_p), ("write_out", ctypes.c_void_p),
+        ("scale", ctypes.c_float),
+    ]
+
+
+def connect_inputs(T, D, seed):
+    g = torch.Generator(DEVICE).manual_seed(seed)
+    r = lambda *s: torch.randn(*s, device=DEVICE, generator=g)
+    return dict(
+        streams=r(T, 4, D), write=torch.rand(T, 4, device=DEVICE, generator=g), update=r(T, D), update2=r(T, D),
+        gate=r(D), src=r(T, 4, D), controller=(0.05 * r(24, 4 * D)).to(torch.bfloat16), base=r(24),
+        alpha=torch.rand(3, device=DEVICE, generator=g), norm_w=(1 + 0.1 * r(D)).to(torch.bfloat16),
+    )
+
+
+def run_connect(lx, inp, T, D, iters, write=True, update2=True, highway=True):
+    if not hasattr(lx.lib, "lx_m17_connect"):
+        pytest.skip("the fused connection is CUDA's alone")
+    streams = inp["streams"].clone()
+    save, mean = torch.empty(T, 4, D, device=DEVICE), torch.empty(T, D, device=DEVICE)
+    h = torch.empty(T, D, device=DEVICE, dtype=torch.bfloat16)
+    write_out = torch.empty(T, 4, device=DEVICE)
+    a = ConnectArgs(
+        write=ptr(inp["write"]) if write else None, update=ptr(inp["update"]),
+        update2=ptr(inp["update2"]) if update2 else None, save=ptr(save) if highway else None,
+        mean=ptr(mean) if highway else None, gate=ptr(inp["gate"]) if highway else None, src=ptr(inp["src"]),
+        controller=ptr(inp["controller"]), base=ptr(inp["base"]), alpha=ptr(inp["alpha"]), iters=iters,
+        norm_w=ptr(inp["norm_w"]), eps=1e-6, h=ptr(h), write_out=ptr(write_out), scale=0.5,
+    )
+    status = lx.status("m17_connect", streams, ctypes.byref(a), T, D)
+    if status == 801:
+        pytest.skip("this backend has no fused connection")
+    assert status == 0
+    lx.sync()
+    return streams, save, mean, h, write_out
+
+
+@pytest.mark.parametrize("T,D,iters,write,update2,highway", [
+    (1, 1536, 20, True, True, True), (8, 1536, 20, True, False, False), (3, 1536, 20, False, False, False),
+    (5, 1000, 8, True, True, False), (2, 2048, 20, True, True, True)])
+def test_connect(lx, T, D, iters, write, update2, highway):
+    """The fused decode connection against the write, the controller product and the read it replaces."""
+    inp = connect_inputs(T, D, T + D)
+    streams, save, mean, h, write_out = run_connect(lx, inp, T, D, iters, write, update2, highway)
+    x = inp["streams"].double()
+    if write:
+        u = inp["update"].double() + (inp["update2"].double() if update2 else 0)
+        x = x + inp["write"].double()[:, :, None] * u[:, None, :]
+        if highway:
+            close(save, x, atol=1e-5)
+            close(mean, x.mean(1), atol=1e-5)
+            x = x + inp["gate"].double() * inp["src"].double()
+    proj = x.reshape(T, -1) @ inp["controller"].double().t()
+    want_mixed, want_h, want_w = mhc_reference(x, proj, inp["base"], inp["alpha"], iters, inp["norm_w"].float(), 1e-6,
+                                               0.5)
+    close(streams, want_mixed, atol=1e-4, rtol=1e-4)
+    close(h.float(), want_h, atol=2e-2, rtol=1e-2)
+    close(write_out, want_w, atol=1e-5, rtol=1e-4)
+
+
+def test_connect_batch_invariant(lx):
+    """A token's bits do not depend on the other tokens of its step."""
+    D = 1536
+    inp = connect_inputs(8, D, 3)
+    one = {k: (v[:1].contiguous() if v.dim() > 1 and v.shape[0] == 8 else v) for k, v in inp.items()}
+    full = run_connect(lx, inp, 8, D, 20)
+    alone = run_connect(lx, one, 1, D, 20)
+    for a, b in zip(full, alone):
+        assert torch.equal(a[:1], b), "the first token's outputs differ with seven more beside it"
+
+
+def test_connect_matches_read(lx):
+    """The fused read against mhc_read on the same streams, given the controller product in f32: equal to an ulp or two
+    (the fused kernel sums the product in its own order and balances the mix in the linear domain)."""
+    T, D = 4, 1536
+    inp = connect_inputs(T, D, 11)
+    streams, _, _, h, write_out = run_connect(lx, inp, T, D, 20, write=False, highway=False)
+    proj = (inp["streams"].reshape(T, -1).double() @ inp["controller"].double().t()).float()
+    ref = inp["streams"].clone()
+    h2 = torch.empty(T, D, device=DEVICE)
+    w2 = torch.empty(T, 4, device=DEVICE)
+    lx("m17_mhc_read", ref, proj, 24, inp["base"], inp["alpha"], 20, inp["norm_w"], 1e-6, h2, F32, w2, 0.5, T, D)
+    close(write_out, w2, atol=1e-6, rtol=1e-5)
+    close(streams, ref, atol=1e-5, rtol=1e-5)
+
+
+
+def test_connect_extreme_logits(lx):
+    """A mix column whose logits sit far below the rest underflows the linear-domain balance: the kernel falls back to
+    the log domain and still matches the reference."""
+    T, D = 2, 1536
+    inp = connect_inputs(T, D, 29)
+    inp["base"][[0, 4, 8, 12]] -= 150.0
+    streams, _, _, h, write_out = run_connect(lx, inp, T, D, 20, write=False, highway=False)
+    x = inp["streams"].double()
+    proj = x.reshape(T, -1) @ inp["controller"].double().t()
+    want_mixed, want_h, want_w = mhc_reference(x, proj, inp["base"], inp["alpha"], 20, inp["norm_w"].float(), 1e-6,
+                                               0.5)
+    assert torch.isfinite(streams).all()
+    close(streams, want_mixed, atol=1e-4, rtol=1e-4)
+    close(h.float(), want_h, atol=2e-2, rtol=1e-2)
+
+
 # ---- Mamba-3 -----------------------------------------------------------------------------------
 
 
@@ -246,6 +354,37 @@ def test_mamba3_two_sequences(lx):
     want_b, _ = mamba_reference(zb, cb, prm, 1e-5)
     close(o[:4], want_a[5:], atol=2e-3, rtol=2e-3)
     close(o[4:], want_b, atol=2e-3, rtol=2e-3)
+
+
+def test_mamba3_decode(lx):
+    """The decode kernel (a token per sequence) against lx_m17_mamba3 on the same step: the same outputs and state, bit
+    for bit, over three steps of four sequences, one of them fresh at each step."""
+    if not hasattr(lx.lib, "lx_m17_mamba3_decode"):
+        pytest.skip("the decode Mamba-3 kernel is CUDA's alone")
+    g = torch.Generator(DEVICE).manual_seed(19)
+    ctrl_w = 2 * N + 3 * H + R
+    prm = mamba_params(g)
+    m = Mamba(**{k: ptr(v) for k, v in prm.items()})
+    slots = 5
+    state = lambda: [torch.randn(slots, H, R, device=DEVICE, generator=g),
+                     torch.randn(slots, H, P, N, device=DEVICE, generator=g),
+                     torch.randn(slots, H, N, device=DEVICE, generator=g),
+                     torch.randn(slots, H, P, device=DEVICE, generator=g)]
+    a = state()
+    b = [t.clone() for t in a]
+    for step_i in range(3):
+        seqs = [(4, step_i + 3, 1), (1, 0 if step_i == 1 else 7, 1), (0, 2, 1), (2, 0 if step_i != 1 else 5, 1)]
+        step = StepMeta(seqs)
+        zx = torch.randn(4, 2 * H * P, device=DEVICE, generator=g)
+        ctrl = torch.randn(4, ctrl_w, device=DEVICE, generator=g)
+        oa, ob = torch.empty(4, H * P, device=DEVICE), torch.empty(4, H * P, device=DEVICE)
+        lx("m17_mamba3", zx, 2 * H * P, ctrl, ctrl_w, ctypes.byref(m), *a, ctypes.byref(step.s), 4, oa, F32, H, 1e-5)
+        lx("m17_mamba3_decode", zx, 2 * H * P, ctrl, ctrl_w, ctypes.byref(m), *b, ctypes.byref(step.s), 4, ob, F32, H,
+           1e-5)
+        assert torch.equal(oa, ob), f"step {step_i}: the outputs differ"
+        for x, y in zip(a, b):
+            assert torch.equal(x, y), f"step {step_i}: the state differs"
+
 
 
 # ---- attention ---------------------------------------------------------------------------------
@@ -641,6 +780,30 @@ def test_route(lx, T, slots, top_k, width, null_bias):
     assert (ids[:, slots:] == -1).all() and (w[:, slots:] == 0).all(), "the columns past the slots are not null"
     if slots > top_k:
         assert (ids < 0).any(), "the test means to cover null slots"
+
+
+@pytest.mark.parametrize("T,slots,width", [(1, 8, 8), (8, 16, 16), (5, 8, 16), (13, 16, 16)])
+def test_route_norm(lx, T, slots, width):
+    """The routing and the latent's norm in one launch: the bits of lx_m17_route and lx_rmsnorm."""
+    if not hasattr(lx.lib, "lx_m17_route_norm"):
+        pytest.skip("the fused routing is CUDA's alone")
+    E, L = 320, 512
+    g = torch.Generator(DEVICE).manual_seed(T * 3 + slots)
+    logits = torch.randn(T, E + 1, device=DEVICE, generator=g) * 2
+    logits[:, E] = torch.randn(T, device=DEVICE, generator=g) * 0.3 + 3.5
+    bias = torch.randn(E, device=DEVICE, generator=g) * 0.05
+    lat = torch.randn(T, L, device=DEVICE, generator=g) * 3
+    norm_w = (1 + 0.1 * torch.randn(L, device=DEVICE, generator=g)).to(torch.bfloat16)
+    ids = torch.full((T, width), 7, dtype=torch.int32, device=DEVICE)
+    w = torch.full((T, width), 9.0, device=DEVICE)
+    latent = torch.empty(T, L, device=DEVICE, dtype=torch.bfloat16)
+    lx("m17_route_norm", logits, E + 1, bias, ids, w, T, E, slots, 8, width, 0.02, lat, norm_w, 1e-6, latent, L)
+    ids2, w2 = torch.full_like(ids, 7), torch.full_like(w, 9.0)
+    latent2 = torch.empty_like(latent)
+    lx("m17_route", logits, E + 1, bias, ids2, w2, T, E, slots, 8, width, 0.02)
+    lx("rmsnorm", lat, F32, norm_w, latent2, BF16, T, L, 1e-6)
+    assert torch.equal(ids, ids2) and torch.equal(w, w2), "the routing differs from lx_m17_route"
+    assert torch.equal(latent, latent2), "the latent differs from lx_rmsnorm"
 
 
 def test_engram(lx):

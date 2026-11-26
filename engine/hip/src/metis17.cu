@@ -167,6 +167,228 @@ __global__ void mhc_write_kernel(float* __restrict__ streams, const float* __res
   }
 }
 
+// The coefficients of one read from its controller row proj [24] and the sum of squares of the token's streams: the
+// Sinkhorn mix M [16], then the read [4] and write [4] softmaxes, into coef [24]. One thread, so the balancing runs in
+// the linear domain: M = diag(r) K diag(c) with K = exp(the logits less each row's max), r and c rescaling the rows and
+// columns in turn. That is the log-domain sweeps of mhc_read_kernel (and the reference) to rounding, with a division
+// where they take a logarithm and four exponentials, so one thread finishes the twenty sweeps in about the time the
+// sixteen lanes of the log-domain form take. A scale that is not finite (a column wholly underflowed in K) falls back
+// to the log domain.
+__device__ __forceinline__ void connect_coefs(const float* proj, float ss, int D, const float* base, const float* alpha,
+                                              int iters, float* coef) {
+  const float r = rsqrtf(ss / static_cast<float>(kS * D) + 1e-6f);
+  float raw[24];
+#pragma unroll
+  for (int j = 0; j < 24; ++j) raw[j] = base[j] + alpha[j < 16 ? 0 : (j < 20 ? 1 : 2)] * (r * proj[j]);
+  float lm[16];
+#pragma unroll
+  for (int i = 0; i < 16; ++i) lm[i] = raw[i] + ((i >> 2) == (i & 3) ? 2.0f : 0.0f);
+  float K[16], rs[4] = {1.0f, 1.0f, 1.0f, 1.0f}, cs[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+#pragma unroll
+  for (int o = 0; o < 4; ++o) {
+    const float mx = fmaxf(fmaxf(lm[4 * o], lm[4 * o + 1]), fmaxf(lm[4 * o + 2], lm[4 * o + 3]));
+#pragma unroll
+    for (int i = 0; i < 4; ++i) K[4 * o + i] = expf(lm[4 * o + i] - mx);
+  }
+  for (int it = 0; it < iters; ++it) {
+#pragma unroll
+    for (int o = 0; o < 4; ++o)
+      rs[o] = 1.0f / ((K[4 * o] * cs[0] + K[4 * o + 1] * cs[1]) + (K[4 * o + 2] * cs[2] + K[4 * o + 3] * cs[3]));
+#pragma unroll
+    for (int j = 0; j < 4; ++j) cs[j] = 1.0f / ((K[j] * rs[0] + K[4 + j] * rs[1]) + (K[8 + j] * rs[2] + K[12 + j] * rs[3]));
+  }
+  bool finite = true;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) finite = finite && isfinite(rs[i]) && isfinite(cs[i]);
+  if (finite) {
+#pragma unroll
+    for (int i = 0; i < 16; ++i) coef[i] = rs[i >> 2] * K[i] * cs[i & 3];
+  } else {
+    for (int it = 0; it < iters; ++it) {
+#pragma unroll
+      for (int o = 0; o < 4; ++o) {
+        float* row = lm + 4 * o;
+        const float mx = fmaxf(fmaxf(row[0], row[1]), fmaxf(row[2], row[3]));
+        const float e0 = expf(row[0] - mx), e1 = expf(row[1] - mx), e2 = expf(row[2] - mx), e3 = expf(row[3] - mx);
+        const float sub = mx + logf((e0 + e1) + (e2 + e3));
+#pragma unroll
+        for (int i = 0; i < 4; ++i) row[i] -= sub;
+      }
+#pragma unroll
+      for (int c = 0; c < 4; ++c) {
+        const float mx = fmaxf(fmaxf(lm[c], lm[c + 4]), fmaxf(lm[c + 8], lm[c + 12]));
+        const float e0 = expf(lm[c] - mx), e1 = expf(lm[c + 4] - mx), e2 = expf(lm[c + 8] - mx),
+                    e3 = expf(lm[c + 12] - mx);
+        const float sub = mx + logf((e0 + e1) + (e2 + e3));
+#pragma unroll
+        for (int i = 0; i < 4; ++i) lm[c + 4 * i] -= sub;
+      }
+    }
+#pragma unroll
+    for (int i = 0; i < 16; ++i) coef[i] = expf(lm[i]);
+  }
+#pragma unroll
+  for (int g = 16; g < 24; g += 4) {
+    const float gm = fmaxf(fmaxf(raw[g], raw[g + 1]), fmaxf(raw[g + 2], raw[g + 3]));
+    const float e0 = expf(raw[g] - gm), e1 = expf(raw[g + 1] - gm), e2 = expf(raw[g + 2] - gm),
+                e3 = expf(raw[g + 3] - gm);
+    const float gs = (e0 + e1) + (e2 + e3);
+    coef[g] = e0 / gs;
+    coef[g + 1] = e1 / gs;
+    coef[g + 2] = e2 / gs;
+    coef[g + 3] = e3 / gs;
+  }
+}
+
+// lx_m17_connect: one token per cluster of kConnCluster blocks, block `rank` owning columns [rank W, rank W + W) of
+// every stream, one column per thread. The controller's rows for the block's columns load before the predecessor
+// finishes (they are weights); the token's sums cross the cluster twice through distributed shared memory: the
+// controller row and sum of squares, then the read's sum of squares. Every block forms the coefficients itself from the
+// same partials in the same order.
+constexpr int kConnCluster = 8;
+constexpr int kConnMaxThreads = 256;  // one column per thread: D <= 2048
+constexpr int kConnSums = 25;         // the 24 controller dots and the sum of squares
+
+__global__ void __launch_bounds__(kConnMaxThreads) LX_CLUSTER_DIMS(kConnCluster)
+connect_kernel(float* __restrict__ streams, lx_m17_connect_args a, int D, int W) {
+  lx::pdl_trigger();
+  __shared__ float red[kConnMaxThreads / 32][kConnSums];
+  __shared__ float part[kConnCluster][kConnSums];
+  __shared__ float part2[kConnCluster];
+  __shared__ float coef[24];
+  __shared__ float scratch[32];
+  const int rank = static_cast<int>(lx::cluster_block_rank());
+  const int t = blockIdx.x / kConnCluster;
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+  const int d = rank * W + tid;
+  const bool own = tid < W && d < D;
+  const int dc = min(d, D - 1);  // padding threads read a valid column and store nothing
+  const int64_t D4 = static_cast<int64_t>(kS) * D;
+
+  // weights: the controller's 24 rows at this column of each stream, as bf16 pairs (j, j + 1)
+  uint32_t wp[kS][12];
+  {
+    const uint16_t* cw = static_cast<const uint16_t*>(a.controller);
+#pragma unroll
+    for (int s = 0; s < kS; ++s)
+#pragma unroll
+      for (int j = 0; j < 12; ++j) {
+        const uint32_t lo = cw[(2 * j) * D4 + s * D + dc], hi = cw[(2 * j + 1) * D4 + s * D + dc];
+        wp[s][j] = lo | (hi << 16);
+      }
+  }
+  const float nw = __bfloat162float(static_cast<const bf16*>(a.norm_w)[dc]);
+  const float g = a.gate ? a.gate[dc] : 0.0f;
+  __shared__ float sh_base[24], sh_alpha[3];
+  if (tid < 24) sh_base[tid] = a.base[tid];
+  if (tid < 3) sh_alpha[tid] = a.alpha[tid];
+  lx::pdl_wait();
+
+  float* row = streams + static_cast<int64_t>(t) * D4;
+  float x[kS];
+#pragma unroll
+  for (int s = 0; s < kS; ++s) x[s] = row[s * D + dc];
+  if (a.write) {
+    float u = a.update[static_cast<int64_t>(t) * D + dc];
+    if (a.update2) u = u + a.update2[static_cast<int64_t>(t) * D + dc];
+#pragma unroll
+    for (int s = 0; s < kS; ++s) x[s] = fmaf(a.write[static_cast<int64_t>(t) * kS + s], u, x[s]);
+    if (own && a.save) {
+#pragma unroll
+      for (int s = 0; s < kS; ++s) a.save[static_cast<int64_t>(t) * D4 + s * D + d] = x[s];
+    }
+    if (own && a.mean) {
+      float acc = 0.0f;
+#pragma unroll
+      for (int s = 0; s < kS; ++s) acc += x[s];
+      a.mean[static_cast<int64_t>(t) * D + d] = acc / kS;
+    }
+    if (a.gate) {
+      const float* sr = a.src + static_cast<int64_t>(t) * D4;
+#pragma unroll
+      for (int s = 0; s < kS; ++s) x[s] = fmaf(g, sr[s * D + dc], x[s]);
+    }
+  }
+
+  // the controller row and the sum of squares, this thread's column, then the block's, then the cluster's
+  float acc[kConnSums];
+#pragma unroll
+  for (int j = 0; j < 12; ++j) {
+    float lo = 0.0f, hi = 0.0f;
+#pragma unroll
+    for (int s = 0; s < kS; ++s) {
+      lo = fmaf(__uint_as_float(wp[s][j] << 16), x[s], lo);
+      hi = fmaf(__uint_as_float(wp[s][j] & 0xffff0000u), x[s], hi);
+    }
+    acc[2 * j] = own ? lo : 0.0f;
+    acc[2 * j + 1] = own ? hi : 0.0f;
+  }
+  {
+    float ss = 0.0f;
+#pragma unroll
+    for (int s = 0; s < kS; ++s) ss = fmaf(x[s], x[s], ss);
+    acc[24] = own ? ss : 0.0f;
+  }
+#pragma unroll
+  for (int j = 0; j < kConnSums; ++j) acc[j] = lx::warp_sum(acc[j]);
+  if (lane == 0) {
+#pragma unroll
+    for (int j = 0; j < kConnSums; ++j) red[warp][j] = acc[j];
+  }
+  __syncthreads();
+  if (tid < kConnSums) {
+    const int warps = (blockDim.x + 31) >> 5;
+    float v = 0.0f;
+    for (int w = 0; w < warps; ++w) v += red[w][tid];
+#pragma unroll
+    for (int r = 0; r < kConnCluster; ++r) lx::cluster_peer(&part[rank][0], r)[tid] = v;
+  }
+  lx::cluster_sync();
+  if (tid == 0) {
+    float proj[24];
+#pragma unroll
+    for (int j = 0; j < 24; ++j) {
+      float v = 0.0f;
+#pragma unroll
+      for (int r = 0; r < kConnCluster; ++r) v += part[r][j];
+      proj[j] = v;
+    }
+    float ss = 0.0f;
+#pragma unroll
+    for (int r = 0; r < kConnCluster; ++r) ss += part[r][24];
+    connect_coefs(proj, ss, D, sh_base, sh_alpha, a.iters, coef);
+    if (rank == 0) {
+#pragma unroll
+      for (int s = 0; s < kS; ++s) a.write_out[static_cast<int64_t>(t) * kS + s] = a.scale * coef[20 + s];
+    }
+  }
+  __syncthreads();
+
+  // the read: the source and the mix, as mhc_read_kernel forms them
+  float src = 0.0f;
+#pragma unroll
+  for (int i = 0; i < kS; ++i) src = fmaf(coef[16 + i], x[i], src);
+  if (own) {
+#pragma unroll
+    for (int o = 0; o < kS; ++o) {
+      float m = 0.0f;
+#pragma unroll
+      for (int i = 0; i < kS; ++i) m = fmaf(coef[o * kS + i], x[i], m);
+      row[o * D + d] = m;
+    }
+  }
+  const float bs = lx::block_sum(own ? src * src : 0.0f, scratch);
+  if (tid < kConnCluster) *lx::cluster_peer(&part2[rank], tid) = bs;
+  lx::cluster_sync();
+  float total = 0.0f;
+#pragma unroll
+  for (int r = 0; r < kConnCluster; ++r) total += part2[r];
+  if (own) {
+    const float rinv = rsqrtf(total / static_cast<float>(D) + a.eps);
+    static_cast<bf16*>(a.h)[static_cast<int64_t>(t) * D + d] = __float2bfloat16(src * rinv * nw);
+  }
+}
+
 __global__ void final_kernel(const float* __restrict__ streams, const float* __restrict__ gate,
                              const float* __restrict__ exit, float* __restrict__ out, int D) {
   lx::pdl_trigger();
@@ -311,6 +533,138 @@ __global__ void __launch_bounds__(kMambaThreads) mamba3_kernel(const float* __re
   if (tid < kR) ang_g[tid] = sh_ang[tid];
   if (tid < kN) k_g[tid] = sh_kprev[tid];
   if (tid < kP) v_g[tid] = sh_vprev[tid];
+}
+
+// A decode step's Mamba-3: one token per sequence, the arithmetic of one token of mamba3_kernel (the same
+// expressions in the same order, so the same bits). Everything that does not come from the products just before it
+// (the step's metadata, the slot's state, the parameters) is loaded before the programmatic wait, and the token's
+// controller row and zx values in one batch after it, so the kernel waits on memory twice instead of once per phase.
+template <typename OT>
+__global__ void __launch_bounds__(kMambaThreads) mamba3_decode_kernel(const float* __restrict__ zx, int ld_zx,
+                                                                      const float* __restrict__ ctrl, int ld_ctrl,
+                                                                      lx_m17_mamba prm, float* __restrict__ angle_st,
+                                                                      float* __restrict__ ssm_st,
+                                                                      float* __restrict__ k_st, float* __restrict__ v_st,
+                                                                      lx_m17_step step, void* out, int H, float eps) {
+  lx::pdl_trigger();
+  const int h = blockIdx.x, seq = blockIdx.y, tid = threadIdx.x;
+  // The metadata was copied before the step's first kernel and the state written by an earlier step: neither comes
+  // from the kernel this one may overlap.
+  const int t = step.cu[seq];
+  const int64_t slot = step.slots[seq];
+  const bool fresh = step.has_state[seq] == 0;
+  const int pp = tid >> 2, q = tid & 3;
+  const int HP = H * kP;
+  float* ssm = ssm_st + (slot * H + h) * kP * kN + pp * kN + q * 32;
+  float* ang_g = angle_st + (slot * H + h) * kR;
+  float* k_g = k_st + (slot * H + h) * kN;
+  float* v_g = v_st + (slot * H + h) * kP;
+
+  __shared__ float sh_k[kN], sh_q[kN], sh_kprev[kN], sh_v[kP], sh_vprev[kP], sh_y[kP];
+  __shared__ float sh_ang[kR], sh_cos[kR], sh_sin[kR];
+  __shared__ float sh_red[9], sh_sc[4];
+
+  float s[32];
+  if (fresh) {
+#pragma unroll
+    for (int i = 0; i < 32; ++i) s[i] = 0.0f;
+  } else {
+#pragma unroll
+    for (int i = 0; i < 32; i += 4) {
+      const float4 w = *reinterpret_cast<const float4*>(ssm + i);
+      s[i] = w.x, s[i + 1] = w.y, s[i + 2] = w.z, s[i + 3] = w.w;
+    }
+  }
+  if (tid < kR) sh_ang[tid] = fresh ? 0.0f : ang_g[tid];
+  if (tid < kN) sh_kprev[tid] = fresh ? 0.0f : k_g[tid];
+  if (tid < kP) sh_vprev[tid] = fresh ? 0.0f : v_g[tid];
+  const float dt_bias = prm.dt_bias[h], Dh = prm.D[h];
+  // the norms and biases of this thread's B (tid < N) or C entry, and the gate weight of its output column
+  const float nb = tid < kN ? ld_bf16(prm.B_norm, tid) : ld_bf16(prm.C_norm, tid - kN);
+  const float bb = tid < kN ? prm.B_bias[h * kN + tid] : prm.C_bias[h * kN + tid - kN];
+  const float gw = tid < kP ? ld_bf16(prm.gate_w, h * kP + tid) : 0.0f;
+
+  lx::pdl_wait();
+  const float* c = ctrl + static_cast<int64_t>(t) * ld_ctrl;
+  const float bc = c[tid];
+  const float dd_dt = c[2 * kN + h], dd_a = c[2 * kN + H + h], tr = c[2 * kN + 2 * H + h];
+  const float ain = tid < kR ? c[2 * kN + 3 * H + tid] : 0.0f;
+  const float xv = tid < kP ? zx[static_cast<int64_t>(t) * ld_zx + HP + h * kP + tid] : 0.0f;
+  const float z = tid < kP ? zx[static_cast<int64_t>(t) * ld_zx + h * kP + tid] : 0.0f;
+
+  // B (threads 0..127) and C (128..255), their sums of squares per warp
+  const float sq = lx::warp_sum(bc * bc);
+  if ((tid & 31) == 0) sh_red[tid >> 5] = sq;
+  if (tid == 0) {
+    const float dt = softplus_(dd_dt + dt_bias);
+    const float neg = fminf(dd_a, 0.0f), pos = fmaxf(dd_a, 0.0f);
+    const float a = -fmaxf(pos + 1.0f / (1.0f - neg), 1e-4f);
+    const float decay = expf(a * dt);
+    const float sg = sigmoidf_(tr);
+    sh_sc[0] = dt;
+    sh_sc[1] = decay;
+    sh_sc[2] = decay * (dt * (1.0f - sg));
+    sh_sc[3] = dt * sg;
+  }
+  if (tid < kP) sh_v[tid] = xv;
+  __syncthreads();
+  if (tid < kR) {
+    float th = sh_ang[tid] + tanhf(ain) * kPi * sh_sc[0];
+    th = th - 2.0f * kPi * floorf(th / (2.0f * kPi));
+    sh_ang[tid] = th;
+    float sn, cs;
+    sincosf(th, &sn, &cs);
+    sh_cos[tid] = cs;
+    sh_sin[tid] = sn;
+  }
+  if (tid < kN) {
+    const float r = rsqrtf((sh_red[0] + sh_red[1] + sh_red[2] + sh_red[3]) / kN + eps);
+    sh_k[tid] = bc * r * nb + bb;
+  } else {
+    const int n = tid - kN;
+    const float r = rsqrtf((sh_red[4] + sh_red[5] + sh_red[6] + sh_red[7]) / kN + eps);
+    sh_q[n] = bc * r * nb + bb;
+  }
+  __syncthreads();
+  if (tid < 2 * kR) {
+    float* x = tid < kR ? sh_k : sh_q;
+    const int j = tid & (kR - 1);
+    const float x0 = x[2 * j], x1 = x[2 * j + 1];
+    x[2 * j] = x0 * sh_cos[j] - x1 * sh_sin[j];
+    x[2 * j + 1] = x0 * sh_sin[j] + x1 * sh_cos[j];
+  }
+  __syncthreads();
+  {
+    const float decay = sh_sc[1], beta = sh_sc[2], gamma = sh_sc[3];
+    const float vp = sh_vprev[pp] * beta, vc = sh_v[pp] * gamma;
+    float acc = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 32; ++i) {
+      const int n = q * 32 + i;
+      s[i] = fmaf(decay, s[i], fmaf(vp, sh_kprev[n], vc * sh_k[n]));
+      acc = fmaf(s[i], sh_q[n], acc);
+    }
+    acc += lx_shfl_xor_sync(0xffffffffu, acc, 1);
+    acc += lx_shfl_xor_sync(0xffffffffu, acc, 2);
+    if (q == 0) sh_y[pp] = fmaf(Dh, sh_v[pp], acc);
+  }
+  __syncthreads();
+  if (tid < 32) {
+    const float y0 = sh_y[tid], y1 = sh_y[tid + 32];
+    const float s2 = lx::warp_sum(y0 * y0 + y1 * y1);
+    if (tid == 0) sh_red[8] = rsqrtf(s2 / kP + eps);
+  }
+  __syncthreads();
+  if (tid < kP) {
+    const int col = h * kP + tid;
+    const float o = sh_y[tid] * sh_red[8] * gw * silu_(z);
+    st<OT>(out, static_cast<int64_t>(t) * HP + col, o);
+  }
+#pragma unroll
+  for (int i = 0; i < 32; i += 4) *reinterpret_cast<float4*>(ssm + i) = make_float4(s[i], s[i + 1], s[i + 2], s[i + 3]);
+  if (tid < kR) ang_g[tid] = sh_ang[tid];
+  if (tid < kN) k_g[tid] = sh_k[tid];
+  if (tid < kP) v_g[tid] = sh_v[tid];
 }
 
 // ---- attention -----------------------------------------------------------------------------------------------------
@@ -852,6 +1206,101 @@ constexpr int kRouteWarps = 8;
 constexpr int kMaxSlots = 16;
 constexpr int kPerLane = 16;  // E <= 512
 
+// A float's bits in an order where unsigned comparison is the float comparison (scores are never NaN), and back.
+__device__ __forceinline__ unsigned route_key(float x) {
+  const unsigned u = __float_as_uint(x);
+  return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+__device__ __forceinline__ float route_unkey(unsigned k) {
+  return __uint_as_float((k & 0x80000000u) ? (k & 0x7fffffffu) : ~k);
+}
+
+// The routing of token t, by one warp. Each pick is the highest score, the lowest index among equals: every lane
+// offers its best (a tree over its entries, the lower index kept on a tie), one warp reduction finds the highest key
+// and a second the lowest index that holds it, and the lane that holds it hands over the expert's sigmoid. The picks
+// sit in registers (the loops run to kMaxSlots), so nothing goes through local memory.
+__device__ __forceinline__ void route_token(const float* __restrict__ logits, int ld, const float* __restrict__ bias,
+                                            int32_t* __restrict__ ids, float* __restrict__ weights, int t, int E,
+                                            int slots, int top_k, int width, float null_bias, int lane) {
+  const float* row = logits + static_cast<int64_t>(t) * ld;
+  unsigned key[kPerLane];
+  float sig[kPerLane];
+#pragma unroll
+  for (int i = 0; i < kPerLane; ++i) {
+    const int e = lane + 32 * i;
+    if (e < E) {
+      sig[i] = sigmoidf_(round_bf16(row[e]));
+      key[i] = route_key(sig[i] + bias[e]);
+    } else {
+      sig[i] = 0.0f;
+      key[i] = route_key(-INFINITY);
+    }
+  }
+  const bool has_null = slots > top_k;
+  const float null_sig = has_null ? sigmoidf_(round_bf16(row[E])) : 0.0f;
+  int pick[kMaxSlots];
+  float pick_score[kMaxSlots], pick_sig[kMaxSlots];
+#pragma unroll
+  for (int k = 0; k < kMaxSlots; ++k) {
+    if (k >= slots) break;
+    unsigned bk[kPerLane / 2];
+    int bi[kPerLane / 2];
+#pragma unroll
+    for (int j = 0; j < kPerLane / 2; ++j) {
+      const bool hi = key[2 * j + 1] > key[2 * j];
+      bk[j] = hi ? key[2 * j + 1] : key[2 * j];
+      bi[j] = hi ? 2 * j + 1 : 2 * j;
+    }
+#pragma unroll
+    for (int w = kPerLane / 4; w > 0; w >>= 1)
+#pragma unroll
+      for (int j = 0; j < w; ++j) {
+        const bool hi = bk[2 * j + 1] > bk[2 * j];
+        bk[j] = hi ? bk[2 * j + 1] : bk[2 * j];
+        bi[j] = hi ? bi[2 * j + 1] : bi[2 * j];
+      }
+    const unsigned top = lx_reduce_max_sync(0xffffffffu, bk[0]);
+    // the lowest index among the lanes holding the top key, as the highest complement
+    const int e = static_cast<int>(~lx_reduce_max_sync(0xffffffffu, bk[0] == top ? ~static_cast<unsigned>(lane + 32 * bi[0]) : 0u));
+    float s = 0.0f;
+#pragma unroll
+    for (int i = 0; i < kPerLane; ++i) {
+      const bool mine = lane + 32 * i == e;
+      s = mine ? sig[i] : s;
+      key[i] = mine ? 0u : key[i];  // below every key, -INFINITY's included
+    }
+    pick[k] = e;
+    pick_score[k] = route_unkey(top);
+    pick_sig[k] = lx_shfl_sync(0xffffffffu, s, e & 31);
+  }
+  if (lane == 0) {
+    float sum = 0.0f;
+    int n_real = 0;
+    bool real[kMaxSlots];
+#pragma unroll
+    for (int k = 0; k < kMaxSlots; ++k) {
+      if (k >= slots) break;
+      real[k] = !has_null || (pick_score[k] - null_sig) > null_bias;
+      if (real[k]) {
+        sum += pick_sig[k];
+        ++n_real;
+      }
+    }
+    if (has_null) sum += static_cast<float>(slots - n_real) * null_sig;
+    sum = fmaxf(sum, 1e-9f);
+#pragma unroll
+    for (int k = 0; k < kMaxSlots; ++k) {
+      if (k >= slots) break;
+      ids[static_cast<int64_t>(t) * width + k] = real[k] ? pick[k] : -1;
+      weights[static_cast<int64_t>(t) * width + k] = real[k] ? pick_sig[k] / sum : 0.0f;
+    }
+    for (int k = slots; k < width; ++k) {
+      ids[static_cast<int64_t>(t) * width + k] = -1;
+      weights[static_cast<int64_t>(t) * width + k] = 0.0f;
+    }
+  }
+}
+
 // One warp per token.
 __global__ void route_kernel(const float* __restrict__ logits, int ld, const float* __restrict__ bias,
                              int32_t* __restrict__ ids, float* __restrict__ weights, int T, int E, int slots,
@@ -861,75 +1310,36 @@ __global__ void route_kernel(const float* __restrict__ logits, int ld, const flo
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
   const int t = blockIdx.x * kRouteWarps + warp;
   if (t >= T) return;
-  const float* row = logits + static_cast<int64_t>(t) * ld;
-  float score[kPerLane], sig[kPerLane];
-#pragma unroll
-  for (int i = 0; i < kPerLane; ++i) {
-    const int e = lane + 32 * i;
-    if (e < E) {
-      sig[i] = sigmoidf_(round_bf16(row[e]));
-      score[i] = sig[i] + bias[e];
-    } else {
-      sig[i] = 0.0f;
-      score[i] = -INFINITY;
-    }
+  route_token(logits, ld, bias, ids, weights, t, E, slots, top_k, width, null_bias, lane);
+}
+
+// lx_m17_route_norm: the routing's blocks (a warp per token, the first kRouteWarps warps of each) and then one block per
+// token for the latent's RMSNorm, every thread one value as lx_rmsnorm's kernel takes a row of L <= kNormThreads, so
+// both outputs keep the bits of the two calls.
+constexpr int kNormThreads = 512;
+
+__global__ void __launch_bounds__(kNormThreads) route_norm_kernel(
+    const float* __restrict__ logits, int ld, const float* __restrict__ bias, int32_t* __restrict__ ids,
+    float* __restrict__ weights, int T, int E, int slots, int top_k, int width, float null_bias,
+    const float* __restrict__ lat, const bf16* __restrict__ norm_w, float eps, bf16* __restrict__ latent, int L,
+    int route_blocks) {
+  lx::pdl_trigger();
+  const int tid = threadIdx.x;
+  if (static_cast<int>(blockIdx.x) < route_blocks) {
+    lx::pdl_wait();
+    const int warp = tid >> 5;
+    const int t = blockIdx.x * kRouteWarps + warp;
+    if (warp >= kRouteWarps || t >= T) return;
+    route_token(logits, ld, bias, ids, weights, t, E, slots, top_k, width, null_bias, tid & 31);
+    return;
   }
-  const bool has_null = slots > top_k;
-  const float null_sig = has_null ? sigmoidf_(round_bf16(row[E])) : 0.0f;
-  int pick[kMaxSlots];
-  float pick_score[kMaxSlots], pick_sig[kMaxSlots];
-  for (int k = 0; k < slots; ++k) {
-    // this lane's best: the highest score, the lowest index among equals (scanned in ascending index)
-    float best = -INFINITY;
-    int bi = 0x7fffffff;
-#pragma unroll
-    for (int i = 0; i < kPerLane; ++i) {
-      if (score[i] > best) {
-        best = score[i];
-        bi = lane + 32 * i;
-      }
-    }
-    for (int o = 16; o > 0; o >>= 1) {
-      const float ob = lx_shfl_xor_sync(0xffffffffu, best, o);
-      const int oi = lx_shfl_xor_sync(0xffffffffu, bi, o);
-      if (ob > best || (ob == best && oi < bi)) {
-        best = ob;
-        bi = oi;
-      }
-    }
-    pick[k] = bi;
-    pick_score[k] = best;
-    float s = 0.0f;
-#pragma unroll
-    for (int i = 0; i < kPerLane; ++i)
-      if (lane + 32 * i == bi) {
-        s = sig[i];
-        score[i] = -INFINITY;
-      }
-    pick_sig[k] = lx::warp_sum(s);  // exactly one lane holds it
-  }
-  if (lane == 0) {
-    float sum = 0.0f;
-    int n_real = 0;
-    bool real[kMaxSlots];
-    for (int k = 0; k < slots; ++k) {
-      real[k] = !has_null || (pick_score[k] - null_sig) > null_bias;
-      if (real[k]) {
-        sum += pick_sig[k];
-        ++n_real;
-      }
-    }
-    if (has_null) sum += static_cast<float>(slots - n_real) * null_sig;
-    sum = fmaxf(sum, 1e-9f);
-    for (int k = 0; k < slots; ++k) {
-      ids[static_cast<int64_t>(t) * width + k] = real[k] ? pick[k] : -1;
-      weights[static_cast<int64_t>(t) * width + k] = real[k] ? pick_sig[k] / sum : 0.0f;
-    }
-    for (int k = slots; k < width; ++k) {
-      ids[static_cast<int64_t>(t) * width + k] = -1;
-      weights[static_cast<int64_t>(t) * width + k] = 0.0f;
-    }
-  }
+  const int t = blockIdx.x - route_blocks;
+  const float w0 = tid < L ? __bfloat162float(norm_w[tid]) : 0.0f;
+  lx::pdl_wait();
+  __shared__ float scratch[32];
+  const float v = tid < L ? lat[static_cast<int64_t>(t) * L + tid] : 0.0f;
+  const float scale = rsqrtf(lx::block_sum(tid < L ? v * v : 0.0f, scratch) / L + eps);
+  if (tid < L) latent[static_cast<int64_t>(t) * L + tid] = __float2bfloat16(v * scale * w0);
 }
 
 // ---- the n-gram gate -----------------------------------------------------------------------------------------------
@@ -990,6 +1400,20 @@ extern "C" int lx_m17_mhc_write(float* streams, const float* write, const float*
   return status();
 }
 
+extern "C" int lx_m17_connect(float* streams, const lx_m17_connect_args* args, int T, int D, void* stream) {
+  if (lx_arch() < lx::kNoClusterArch || D <= 0 || D > kConnCluster * kConnMaxThreads)
+    return static_cast<int>(LX_ERR_NOT_SUPPORTED);
+  if (T <= 0) return 0;
+  const lx_m17_connect_args& a = *args;
+  if (!streams || !a.controller || !a.base || !a.alpha || !a.norm_w || !a.h || !a.write_out ||
+      (a.write && !a.update) || (a.gate && !a.src))
+    return static_cast<int>(hipErrorInvalidValue);
+  const int W = (D + kConnCluster - 1) / kConnCluster;
+  lx::launch_pdl(connect_kernel, dim3(T * kConnCluster), dim3((W + 31) / 32 * 32), 0, static_cast<hipStream_t>(stream),
+                 streams, a, D, W);
+  return status();
+}
+
 extern "C" int lx_m17_final(const float* streams, const float* gate, const float* exit, float* out, int T, int D,
                             void* stream) {
   if (T <= 0) return 0;
@@ -1013,6 +1437,24 @@ extern "C" int lx_m17_mamba3(const float* zx, int ld_zx, const float* ctrl, int 
   else
     lx::launch_pdl(mamba3_kernel<float>, dim3(H, n_seq), dim3(kMambaThreads), 0, s, zx, ld_zx, ctrl, ld_ctrl, *params,
                    angle, ssm, k, v, *step, out, H, eps);
+  return status();
+}
+
+extern "C" int lx_m17_mamba3_decode(const float* zx, int ld_zx, const float* ctrl, int ld_ctrl,
+                                    const lx_m17_mamba* params, float* angle, float* ssm, float* k, float* v,
+                                    const lx_m17_step* step, int n_seq, void* out, lx_dtype out_dtype, int H, float eps,
+                                    void* stream) {
+  if (n_seq <= 0) return 0;
+  if (!zx || !ctrl || !params || !angle || !ssm || !k || !v || !step || !out || H <= 0 ||
+      ld_ctrl < 2 * kN + 3 * H + kR || ld_zx < 2 * H * kP)
+    return static_cast<int>(hipErrorInvalidValue);
+  auto s = static_cast<hipStream_t>(stream);
+  if (out_dtype == LX_BF16)
+    lx::launch_pdl(mamba3_decode_kernel<bf16>, dim3(H, n_seq), dim3(kMambaThreads), 0, s, zx, ld_zx, ctrl, ld_ctrl,
+                   *params, angle, ssm, k, v, *step, out, H, eps);
+  else
+    lx::launch_pdl(mamba3_decode_kernel<float>, dim3(H, n_seq), dim3(kMambaThreads), 0, s, zx, ld_zx, ctrl, ld_ctrl,
+                   *params, angle, ssm, k, v, *step, out, H, eps);
   return status();
 }
 
@@ -1091,6 +1533,23 @@ extern "C" int lx_m17_route(const float* logits, int ld, const float* bias, int3
     return static_cast<int>(hipErrorInvalidValue);
   lx::launch_pdl(route_kernel, dim3((T + kRouteWarps - 1) / kRouteWarps), dim3(kRouteWarps * 32), 0,
                  static_cast<hipStream_t>(stream), logits, ld, bias, ids, weights, T, E, slots, top_k, width, null_bias);
+  return status();
+}
+
+extern "C" int lx_m17_route_norm(const float* logits, int ld, const float* bias, int32_t* ids, float* weights, int T,
+                                 int E, int slots, int top_k, int width, float null_bias, const float* lat,
+                                 const void* norm_w, float eps, void* latent, int L, void* stream) {
+  // the thread count lx_rmsnorm gives a row of L, which its sum order depends on
+  if ((L + 31) / 32 * 32 != kNormThreads) return static_cast<int>(LX_ERR_NOT_SUPPORTED);
+  if (T <= 0) return 0;
+  if (!logits || !bias || !ids || !weights || E <= 0 || E > 32 * kPerLane || slots < top_k || width < slots ||
+      width > kMaxSlots || top_k < 1 || ld < E + (slots > top_k ? 1 : 0) || !lat || !norm_w || !latent || L <= 0 ||
+      L > kNormThreads)
+    return static_cast<int>(hipErrorInvalidValue);
+  const int route_blocks = (T + kRouteWarps - 1) / kRouteWarps;
+  lx::launch_pdl(route_norm_kernel, dim3(route_blocks + T), dim3(kNormThreads), 0, static_cast<hipStream_t>(stream),
+                 logits, ld, bias, ids, weights, T, E, slots, top_k, width, null_bias, lat,
+                 static_cast<const bf16*>(norm_w), eps, static_cast<bf16*>(latent), L, route_blocks);
   return status();
 }
 
