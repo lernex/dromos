@@ -1203,7 +1203,7 @@ void MetisModel::save_slot(int slot, void* dst, int length, void* stream) {
   });
 }
 
-void MetisModel::restore_slot(int slot, const void* src, int length, void* stream) {
+void MetisModel::restore_slot(int slot, const void* src, int length, const int32_t*, void* stream) {
   Impl& m = *impl_;
   if (slot < 0 || slot >= m.max_slots || length < 0 || length > m.kv_capacity)
     throw std::runtime_error("restore_slot: slot or length out of range");
@@ -1217,6 +1217,20 @@ void MetisModel::restore_slot(int slot, const void* src, int length, void* strea
   slot_len_.at(slot) = length;
   folded_.at(slot) = length;
   pending_.at(slot) = 0;
+}
+
+std::string MetisModel::state_layout() const {
+  const Impl& m = *impl_;
+  // The pieces each_piece lays out, in order: per (pass, layer) a Mamba layer's conv and SSM state, an attention
+  // layer's K and V rows.
+  std::string out = "metis16/1 passes=" + std::to_string(m.P_passes) + " layers=" + std::to_string(m.L_layers) + " kv=" +
+                    std::to_string(m.KVH) + "x" + std::to_string(m.Dh);
+  for (int i = 0; i < m.L_layers; ++i)
+    out += m.layers[static_cast<size_t>(i)].attention ? " a"
+                                                      : " m" + std::to_string(m.W) + "," + std::to_string(m.conv_dim) +
+                                                            "," + std::to_string(m.H) + "," + std::to_string(m.Pd) + "," +
+                                                            std::to_string(m.N);
+  return out;
 }
 
 namespace {

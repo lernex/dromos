@@ -1019,10 +1019,101 @@ void Metis17Model::run(int T, int n_seq, bool all_rows, float* logits, int part,
 
 // ---- prefix snapshots ----------------------------------------------------------------------
 
-size_t Metis17Model::slot_state_bytes(int) const { return 0; }
-void Metis17Model::save_slot(int, void*, int, void*) { throw std::runtime_error("Metis-1.7 has no slot snapshots yet"); }
-void Metis17Model::restore_slot(int, const void*, int, void*) {
-  throw std::runtime_error("Metis-1.7 has no slot snapshots yet");
+// A slot's state after `length` tokens is fixed-size recurrent state and the attention caches' rings, plus the
+// compressed blocks completed so far; nothing in it depends on the context capacity, so a snapshot taken by an engine
+// with one capacity restores into another. Per (pass, layer), in order:
+//   Mamba-3     angle [H, R], ssm [H, P, N], k [H, N], v [H, P]           f32
+//   attention   window [128, 256] bf16, raw [ring, raw_width] f32 (both indexed by position, so a restore at the
+//               same length lines up), blocks [length / ratio, 256] bf16, CSA: index [length / ratio, 64] bf16 and,
+//               past the base context, entry [1040] f32
+// The host's part, the canonical ids the next token's n-gram keys read, comes back from the prefix's tokens.
+namespace {
+
+template <typename Fn>
+void each_piece17(const Metis17Model::Impl& m, int slot, int length, Fn&& piece) {
+  const size_t S = static_cast<size_t>(slot);
+  const size_t H = static_cast<size_t>(m.H), R = static_cast<size_t>(m.R), Pm = static_cast<size_t>(m.Pm),
+               N = static_cast<size_t>(m.N);
+  for (int pass = 0; pass < m.P; ++pass)
+    for (int l = 0; l < m.L; ++l) {
+      const size_t li = static_cast<size_t>(pass * m.L + l);
+      if (m.layers[static_cast<size_t>(l)].mixer[pass].kind == Metis17Spec::kMamba3) {
+        const Metis17Model::Impl::MambaState& st = m.mamba[li];
+        piece(st.angle + S * H * R, sizeof(float) * H * R);
+        piece(st.ssm + S * H * Pm * N, sizeof(float) * H * Pm * N);
+        piece(st.k + S * H * N, sizeof(float) * H * N);
+        piece(st.v + S * H * Pm, sizeof(float) * H * Pm);
+      } else {
+        const lx_m17_cache& c = m.caches[li];
+        const size_t blocks = static_cast<size_t>(std::min(length / c.ratio, c.cap));
+        piece(static_cast<uint16_t*>(c.window) + S * 128 * 256, sizeof(uint16_t) * 128 * 256);
+        piece(c.raw + S * static_cast<size_t>(c.ring) * c.raw_width, sizeof(float) * c.ring * c.raw_width);
+        if (blocks > 0) piece(static_cast<uint16_t*>(c.blocks) + S * c.cap * 256, sizeof(uint16_t) * blocks * 256);
+        if (c.index && blocks > 0) piece(static_cast<uint16_t*>(c.index) + S * c.cap * 64, sizeof(uint16_t) * blocks * 64);
+        if (c.entry) piece(c.entry + S * 1040, sizeof(float) * 1040);
+      }
+    }
+}
+
+}  // namespace
+
+size_t Metis17Model::slot_state_bytes(int length) const {
+  size_t total = 0;
+  each_piece17(*impl_, 0, length, [&total](const void*, size_t bytes) { total += bytes; });
+  return total;
+}
+
+void Metis17Model::save_slot(int slot, void* dst, int length, void* stream) {
+  const Impl& m = *impl_;
+  if (slot < 0 || slot >= m.max_slots || length < 0 || length > m.kv_capacity)
+    throw std::runtime_error("save_slot: slot or length out of range");
+  if (slot_len_.at(static_cast<size_t>(slot)) != length)
+    throw std::runtime_error("save_slot: a Metis-1.7 slot is saved at the length it holds");
+  char* out = static_cast<char*>(dst);
+  size_t off = 0;
+  each_piece17(m, slot, length, [&](const void* src, size_t bytes) {
+    check(lx_rt_copy(out + off, src, static_cast<int64_t>(bytes), LX_COPY_DEFAULT, stream), "slot state copy");
+    off += bytes;
+  });
+}
+
+void Metis17Model::restore_slot(int slot, const void* src, int length, const int32_t* tokens, void* stream) {
+  Impl& m = *impl_;
+  if (slot < 0 || slot >= m.max_slots || length < 0 || length > m.kv_capacity)
+    throw std::runtime_error("restore_slot: slot or length out of range");
+  if (length > 0 && tokens == nullptr) throw std::runtime_error("restore_slot: Metis-1.7 needs the prefix's tokens");
+  const char* in = static_cast<const char*>(src);
+  size_t off = 0;
+  each_piece17(m, slot, length, [&](const void* dst, size_t bytes) {
+    check(lx_rt_copy(const_cast<void*>(dst), in + off, static_cast<int64_t>(bytes), LX_COPY_DEFAULT, stream),
+          "slot state copy");
+    off += bytes;
+  });
+  slot_len_.at(static_cast<size_t>(slot)) = length;
+  // The n-gram keys of the next token read the canonical ids of the last history() tokens.
+  std::vector<uint32_t>& h = history_.at(static_cast<size_t>(slot));
+  h.clear();
+  for (int t = std::max(0, length - m.ngram->history()); t < length; ++t)
+    h.push_back(m.ngram->canonical(tokens[static_cast<size_t>(t)]));
+}
+
+std::string Metis17Model::state_layout() const {
+  const Impl& m = *impl_;
+  std::string out = "metis17/1 passes=" + std::to_string(m.P) + " layers=" + std::to_string(m.L) + " mamba=" +
+                    std::to_string(m.H) + "," + std::to_string(m.R) + "," + std::to_string(m.Pm) + "," +
+                    std::to_string(m.N) + " ngram=" + std::to_string(m.ngram->history());
+  for (int pass = 0; pass < m.P; ++pass)
+    for (int l = 0; l < m.L; ++l) {
+      const size_t li = static_cast<size_t>(pass * m.L + l);
+      if (m.layers[static_cast<size_t>(l)].mixer[pass].kind == Metis17Spec::kMamba3) {
+        out += " m";
+      } else {
+        const lx_m17_cache& c = m.caches[li];
+        out += " a" + std::to_string(c.ratio) + "," + std::to_string(c.ring) + "," + std::to_string(c.raw_width) +
+               (c.index ? ",i" : "") + (c.entry ? ",e" : "");
+      }
+    }
+  return out;
 }
 
 // ---- traffic -------------------------------------------------------------------------------

@@ -39,10 +39,21 @@ class Model {
   virtual int slot_length(int slot) const = 0;
 
   // A slot's complete state after its first `length` tokens, for the prefix cache: the bytes, a copy out and a copy
-  // back. `dst` and `src` are device or pinned host memory; the copies run on `stream` in order with the steps.
+  // back. `dst` and `src` are device or pinned host memory; the copies run on `stream` in order with the steps. A
+  // restore also gets the prefix's tokens (at least `length` of them): what a model keeps on the host about the text
+  // so far (Metis-1.7's n-gram history) comes from them, so a snapshot holds device state alone.
   virtual size_t slot_state_bytes(int length) const = 0;
   virtual void save_slot(int slot, void* dst, int length, void* stream) = 0;
-  virtual void restore_slot(int slot, const void* src, int length, void* stream) = 0;
+  virtual void restore_slot(int slot, const void* src, int length, const int32_t* tokens, void* stream) = 0;
+  // Whether save_slot can take the slot as it stands: Metis-1.6 cannot while a speculative step's positions are
+  // pending.
+  virtual bool slot_saveable(int slot) const {
+    (void)slot;
+    return true;
+  }
+  // What a snapshot's bytes mean, for a store that outlives the process: the model's architecture and every
+  // dimension that shapes its state. Two engines whose layouts differ never read each other's snapshots.
+  virtual std::string state_layout() const = 0;
 
   // Runs one step. Writes f32 logits to `logits` (device): every token's row [T, V] when all_rows, otherwise each
   // sequence's last row [n_seq, V].

@@ -29,7 +29,9 @@ SchedPlan plan_step(const std::vector<SchedSeq>& seqs, int budget, int prefill_c
     if (seqs[i].decode_ready || seqs[i].prompt_left <= 0) continue;
     int take = std::min(chunk, seqs[i].prompt_left);
     if (grid > 0) {
-      take = std::min(take, grid - seqs[i].prompt_pos % grid);  // stop at the next grid line
+      const int to_cut = seqs[i].next_cut > seqs[i].prompt_pos ? seqs[i].next_cut - seqs[i].prompt_pos
+                                                               : grid - seqs[i].prompt_pos % grid;
+      take = std::min(take, to_cut);  // stop at the next cut (a grid line when no cut is given)
       if (take > left) continue;                                 // the whole piece must fit
     } else {
       take = std::min(take, left);

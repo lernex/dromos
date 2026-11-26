@@ -84,7 +84,9 @@ class MetisModel : public Model {
   // device or pinned host memory; the copies run on `stream` in order with the model's steps.
   size_t slot_state_bytes(int length) const override;
   void save_slot(int slot, void* dst, int length, void* stream) override;
-  void restore_slot(int slot, const void* src, int length, void* stream) override;  // the slot now holds `length`
+  void restore_slot(int slot, const void* src, int length, const int32_t* tokens, void* stream) override;  // now `length`
+  bool slot_saveable(int slot) const override { return pending_.at(static_cast<size_t>(slot)) == 0; }
+  std::string state_layout() const override;
 
   // Runs one step. Writes f32 logits to `logits` (device): every token's row [T, V] when
   // all_rows, otherwise each sequence's last row [n_seq, V]. A slot with pending positions folds

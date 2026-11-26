@@ -94,3 +94,16 @@ TEST_CASE("an empty batch or a zero budget plans nothing") {
   CHECK(plan_step({}, 64, 512, cursor).entries.empty());
   CHECK(plan_step({decoding()}, 0, 512, cursor).entries.empty());
 }
+
+TEST_CASE("with a grid, a prompt chunk stops at the sequence's next cut, or the next grid line without one") {
+  unsigned cursor = 0;
+  SchedSeq turn{2000, false, 1300, 1420};  // read up to 1,300; a turn ends at 1,420
+  SchedPlan p = plan_step({turn}, 4096, 512, cursor, 512);
+  CHECK(tokens_for(p, 0) == 120);
+  SchedSeq plain{2000, false, 1300, 0};  // no cut given: the grid line at 1,536
+  p = plan_step({plain}, 4096, 512, cursor, 512);
+  CHECK(tokens_for(p, 0) == 236);
+  SchedSeq far{2000, false, 1300, 1900};  // a cut past the chunk: the chunk's own size bounds it
+  p = plan_step({far}, 4096, 512, cursor, 512);
+  CHECK(tokens_for(p, 0) == 512);
+}

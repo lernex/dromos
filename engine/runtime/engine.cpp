@@ -9,6 +9,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <filesystem>
+#include <fstream>
 #include <mutex>
 #include <set>
 #include <stdexcept>
@@ -22,7 +24,9 @@
 #include "model/metis.h"
 #include "model/model.h"
 #include "runtime/offload_model.h"
+#include "lx_version.h"
 #include "runtime/prefix_cache.h"
+#include "runtime/prefix_store.h"
 #include "runtime/scheduler.h"
 #include "runtime/speculative.h"
 #include "runtime/json_grammar.h"
@@ -75,6 +79,28 @@ size_t held_suffix(const std::string& text, const std::vector<std::string>& stri
   return hold;
 }
 
+// What identifies a model folder's weights without reading them: config.json's text, and each weight file's name, size
+// and modification time.
+std::string folder_identity(const std::string& dir) {
+  namespace fs = std::filesystem;
+  std::string out;
+  std::ifstream config(fs::path(dir) / "config.json", std::ios::binary);
+  out.assign(std::istreambuf_iterator<char>(config), std::istreambuf_iterator<char>());
+  std::vector<std::string> files;
+  std::error_code ec;
+  for (const fs::directory_entry& de : fs::directory_iterator(dir, ec)) {
+    const std::string name = de.path().filename().string();
+    if (de.path().extension() != ".safetensors" && name != "NGRAM_CANONICAL_IDS.uint32") continue;
+    std::error_code e2;
+    const auto size = de.file_size(e2);
+    const auto when = std::chrono::duration_cast<std::chrono::seconds>(de.last_write_time(e2).time_since_epoch()).count();
+    files.push_back(name + ":" + std::to_string(size) + ":" + std::to_string(when));
+  }
+  std::sort(files.begin(), files.end());
+  for (const std::string& f : files) out += "\n" + f;
+  return out;
+}
+
 }  // namespace
 
 // The offload runtime's options for a plan: its formats and budgets, the CPU lane's share as the plan placed it,
@@ -111,6 +137,10 @@ struct Sequence {
   int slot = -1;
   int prompt_fed = 0;
   int cached = 0;                       // prompt tokens restored from the cache, not fed
+  int target = 0;                       // prompt tokens to read: all of them, or a prefill-only request's last cut
+  std::vector<Cut> cuts;                // where the prompt's reading stops between steps (prefix_cache.h)
+  size_t next_cut = 0;                  // the first cut past prompt_fed
+  std::vector<SnapshotPoint> keep;      // where its state is kept
   int generated = 0;
   int spec_steps = 0, spec_drafted = 0, spec_accepted = 0;  // prompt-lookup verify steps, drafts, accepted drafts
   bool has_pending = false;  // a sampled token waits to be fed
@@ -166,6 +196,35 @@ struct Engine::Impl {
 #else
     (void)options.prefix_cache;
 #endif
+    // A chat prompt is cut where its turns end: the tokenizer's end ids close every turn of the templates Metis ships.
+    rule.grid = grid;
+    if (tokenizer) rule.turn_ends = tokenizer->stop_ids();
+    if (cache && !options.prefix_dir.empty() && options.prefix_disk_bytes > 0) {
+      // Everything that shapes a snapshot's bits: the model's state layout and weights, the plan's formats and maths,
+      // the device, this build, how prompts are cut, and the knobs that change the maths.
+      const lx::ModelFormats f = plan.formats();
+      std::string layout = model->state_layout();
+      layout += "|weights=" + format_name(plan.weights) + " dense=" + std::to_string(f.dense) + " experts=" +
+                std::to_string(f.experts) + " latent_up=" + std::to_string(f.latent_up) + " prefill=" +
+                std::to_string(f.prefill_math) + " batch=" + std::to_string(plan.batch_math) + " expert_math=" +
+                std::to_string(f.expert_math) + " bf16x=" + std::to_string(f.bf16x_decode) + " offload=" +
+                std::to_string(plan.offload.enabled);
+      for (const std::string& u : f.bf16x_dropped) layout += " -" + u;
+      layout += "|device=" + query_device(0).slug();
+      layout += "|build=" LX_VERSION_STRING " " LX_GIT_SHA_STRING;
+      layout += "|grid=" + std::to_string(rule.grid) + " gap=" + std::to_string(rule.min_gap) + " ends=";
+      for (int32_t id : rule.turn_ends) layout += std::to_string(id) + ",";
+      for (const char* knob : {"LX_BATCH_INVARIANT", "LX_PREFILL", "LX_NO_W8", "LX_W8_KEEP", "LX_FAST_MATH"}) {
+        const char* v = std::getenv(knob);
+        if (v && *v) layout += std::string("|") + knob + "=" + v;
+      }
+      layout += "|model=" + folder_identity(dir);
+      try {
+        disk = std::make_unique<PrefixStore>(options.prefix_dir, layout, options.prefix_disk_bytes);
+      } catch (const std::exception& e) {
+        std::fprintf(stderr, "dromos: prompts already read are kept in memory only: %s\n", e.what());
+      }
+    }
 
     const size_t slots = static_cast<size_t>(max_slots);
     logits = DeviceBuffer(sizeof(float) * slots * V);
@@ -240,7 +299,17 @@ struct Engine::Impl {
   void fail_all(const std::string& reason);
   void publish_stats();
   void restore_prefix(const std::shared_ptr<Sequence>& s);
-  void snapshot(const std::shared_ptr<Sequence>& s, int length, const std::vector<int32_t>& tokens);
+  void snapshot(const std::shared_ptr<Sequence>& s, int length, const std::vector<int32_t>& tokens,
+                PrefixCache::Kind kind);
+  void plan_cuts(const std::shared_ptr<Sequence>& s);
+  void advance_cut(const std::shared_ptr<Sequence>& s);
+  bool adopt(const std::shared_ptr<Sequence>& s);
+  bool covered(const std::shared_ptr<Sequence>& s) const;
+  bool yield_slot();
+  void finish_prefill(const std::shared_ptr<Sequence>& s);
+  bool flush_due() const;
+  void flush_one();
+  void flush_all();
 
   lx::MetisConfig config;
   std::unique_ptr<lx::ModelWeights> weights;               // resident plans
@@ -250,6 +319,9 @@ struct Engine::Impl {
   std::string placement;                                   // where the offloaded experts live, or ""
   std::string speculation_note;                            // why speculation is off, or what it does (speculation_note())
   std::unique_ptr<PrefixCache> cache;  // null when prefix reuse is off or the model lacks slot state
+  std::unique_ptr<PrefixStore> disk;   // snapshots on disk, or null (EngineOptions::prefix_dir)
+  CutRule rule;                        // where prompts are cut, and so where their state can be kept
+  Clock::time_point last_work = Clock::now();
   std::vector<std::string> token_texts;  // every token's text, for the tool grammar's masks
   std::unique_ptr<VocabIndex> vocab_index;  // every token's raw bytes as a trie, for the JSON grammar
   std::mutex json_mu;                       // json_programs: filled by submit on the caller's thread
@@ -433,15 +505,41 @@ void Engine::Impl::loop() {
     std::set<uint64_t> cancels;
     {
       std::unique_lock<std::mutex> lock(mu);
-      cv.wait(lock, [this] {
+      const auto work = [this] {
         return stopping || !incoming.empty() || !cancel_ids.empty() || !running.empty() || !waiting.empty();
-      });
+      };
+      // Idle, with snapshots worth keeping that are not on disk yet: once the engine has been quiet a moment (a
+      // conversation's next request usually comes sooner), they go to the store one at a time, each between requests.
+      if (flush_due()) {
+        if (!cv.wait_until(lock, last_work + std::chrono::seconds(2), work)) {
+          lock.unlock();
+          try {
+            flush_one();
+          } catch (const std::exception& e) {
+            std::fprintf(stderr, "dromos: a prefix snapshot was not written: %s\n", e.what());
+          }
+          continue;
+        }
+      } else {
+        cv.wait(lock, work);
+      }
       if (stopping) break;
       arrived.swap(incoming);
       cancels.swap(cancel_ids);
     }
+    last_work = Clock::now();
     try {
-      for (auto& s : arrived) waiting.push_back(std::move(s));
+      for (auto& s : arrived) {
+        // A request that answers goes ahead of the prefill-only reads still waiting: those only save a later request
+        // time.
+        if (s->request.prefill_only) {
+          waiting.push_back(std::move(s));
+        } else {
+          const auto first_prefill =
+              std::find_if(waiting.begin(), waiting.end(), [](const auto& w) { return w->request.prefill_only; });
+          waiting.insert(first_prefill, std::move(s));
+        }
+      }
       for (uint64_t id : cancels) {
         auto w = std::find_if(waiting.begin(), waiting.end(), [id](const auto& s) { return s->id == id; });
         if (w != waiting.end()) {
@@ -472,6 +570,12 @@ void Engine::Impl::loop() {
     publish_stats();
   }
   fail_all("the engine is shutting down");
+  // What is worth keeping and not on disk yet goes now (the store finishes writing it as it is destroyed).
+  try {
+    flush_all();
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "dromos: the last prefix snapshots were not written: %s\n", e.what());
+  }
 }
 
 void Engine::Impl::publish_stats() {
@@ -482,22 +586,48 @@ void Engine::Impl::publish_stats() {
     stats.prefix_device_bytes = cache->device_used();
     stats.prefix_host_bytes = cache->host_used();
   }
+  if (disk) {
+    stats.prefix_disk_bytes = disk->bytes_on_disk();
+    stats.prefix_disk_entries = disk->entries();
+  }
 }
 
 void Engine::Impl::admit() {
-  while (!free_slots.empty() && !waiting.empty()) {
+  while (!waiting.empty()) {
     auto s = waiting.front();
+    plan_cuts(s);
+    if (s->request.prefill_only && (!cache || covered(s))) {
+      // Nothing would be kept, or the same prefix is being read already: this one has nothing to add.
+      waiting.pop_front();
+      {
+        std::lock_guard<std::mutex> lock(mu);
+        queued -= 1;
+      }
+      end(s, FinishReason::Prefilled, "", false);
+      continue;
+    }
+    // A prefill-only request already reading this prompt's start hands its slot over, mid-read.
+    const bool adopted = !s->request.prefill_only && adopt(s);
+    if (!adopted && free_slots.empty() && (s->request.prefill_only || !yield_slot())) break;
     waiting.pop_front();
     {
       std::lock_guard<std::mutex> lock(mu);
       queued -= 1;
     }
-    s->slot = free_slots.back();
-    free_slots.pop_back();
-    model->reset_slot(s->slot);
     s->history = s->request.prompt;
-    restore_prefix(s);
+    if (!adopted) {
+      s->slot = free_slots.back();
+      free_slots.pop_back();
+      model->reset_slot(s->slot);
+      restore_prefix(s);
+    }
+    advance_cut(s);
     report_prefill(s);  // where the reading starts: after what the cache already holds
+    if (s->request.prefill_only && s->prompt_fed >= s->target) {
+      // Everything it would read is held already.
+      finish_prefill(s);
+      continue;
+    }
     check(lx_sampler_reset(static_cast<int32_t*>(seen.data()), static_cast<int32_t*>(out_counts.data()), s->slot,
                            V, stream),
           "lx_sampler_reset");
@@ -518,9 +648,10 @@ void Engine::Impl::step() {
   if (running.size() == 1 && spec_eligible(running[0]) && spec_step(running[0])) return;
   std::vector<SchedSeq> view;
   view.reserve(running.size());
-  for (const auto& s : running)
-    view.push_back(SchedSeq{static_cast<int>(s->request.prompt.size()) - s->prompt_fed, s->has_pending,
-                            s->prompt_fed});
+  for (const auto& s : running) {
+    const int cut = s->next_cut < s->cuts.size() ? s->cuts[s->next_cut].at : 0;
+    view.push_back(SchedSeq{s->target - s->prompt_fed, s->has_pending, s->prompt_fed, cut});
+  }
   const SchedPlan plan = plan_step(view, max_step_tokens, prefill_chunk, cursor, grid);
   if (plan.entries.empty()) return;
 
@@ -547,7 +678,8 @@ void Engine::Impl::step() {
       s->prompt_fed += n;
       prompt_tokens += static_cast<uint64_t>(n);
       prompt_moved.push_back(s);
-      if (s->prompt_fed == static_cast<int>(prompt.size())) {
+      advance_cut(s);
+      if (s->prompt_fed == static_cast<int>(prompt.size()) && !s->request.prefill_only) {
         rows.push_back(static_cast<int>(e));
         sampled.push_back(s);
       }
@@ -560,14 +692,21 @@ void Engine::Impl::step() {
   // The next chunk of each prompt still being read: whatever the model reads from host memory for it (Metis-1.7's
   // n-gram rows) starts coming in now, while the device works through this step.
   for (const auto& s : prompt_moved) {
-    const int total = static_cast<int>(s->request.prompt.size());
-    if (s->prompt_fed < total)
-      model->read_ahead(s->request.prompt, s->prompt_fed, std::min(total, s->prompt_fed + prefill_chunk));
+    if (s->prompt_fed >= s->target) continue;
+    // As far as the scheduler reads next: a chunk, and never past the next cut.
+    int end = std::min(s->target, s->prompt_fed + prefill_chunk);
+    if (s->next_cut < s->cuts.size()) end = std::min(end, s->cuts[s->next_cut].at);
+    model->read_ahead(s->request.prompt, s->prompt_fed, end);
   }
   if (cache && grid > 0)
     for (const auto& s : prompt_moved)
-      if (snapshot_wanted(s->prompt_fed, static_cast<int>(s->request.prompt.size()), grid))
-        snapshot(s, s->prompt_fed, s->request.prompt);  // queued before the next step
+      for (const SnapshotPoint& k : s->keep)
+        if (k.at == s->prompt_fed) {
+          PrefixCache::Kind kind;
+          kind.persist = k.persist;
+          kind.opening = k.opening;
+          snapshot(s, s->prompt_fed, s->request.prompt, kind);  // queued before the next step
+        }
   // How far each prompt has read, said only once the step's work is done, so a reader never runs ahead of the device.
   // The sync is paid only when a request asked to hear (RequestCallbacks::on_prefill).
   bool told = false;
@@ -576,6 +715,9 @@ void Engine::Impl::step() {
     check(lx_rt_stream_sync(stream), "waiting for the prompt's step");
     for (const auto& s : prompt_moved) report_prefill(s);
   }
+  // A prefill-only request is done once it holds its last cut.
+  for (const auto& s : prompt_moved)
+    if (s->request.prefill_only && s->prompt_fed >= s->target) finish_prefill(s);
   {
     std::lock_guard<std::mutex> lock(mu);
     stats.steps += 1;
@@ -973,6 +1115,8 @@ void Engine::Impl::end(const std::shared_ptr<Sequence>& s, FinishReason reason, 
   result.reason = reason;
   result.error = error;
   result.prompt_tokens = static_cast<int>(s->request.prompt.size());
+  result.cached_tokens = s->cached;
+  if (reason == FinishReason::Prefilled) result.prefilled_tokens = s->prompt_fed;
   result.completion_tokens = s->generated;
   result.first_token_at = s->first_token_at;
   result.finished_at = now();
@@ -989,33 +1133,150 @@ void Engine::Impl::end(const std::shared_ptr<Sequence>& s, FinishReason reason, 
   }
 }
 
-// A new sequence starts from the longest cached prefix of its prompt that leaves at least one prompt
-// token to feed (that step produces the logits the first token is sampled from).
+// Where the prompt's reading stops between steps, where its state is kept, and how far it is read.
+void Engine::Impl::plan_cuts(const std::shared_ptr<Sequence>& s) {
+  if (!s->cuts.empty() || s->target > 0) return;  // planned already (a request that waited for a slot)
+  const int n = static_cast<int>(s->request.prompt.size());
+  s->cuts = prompt_cuts(s->request.prompt, rule);
+  s->keep = snapshot_points(s->cuts, rule.grid);
+  s->target = n;
+  if (s->request.prefill_only) {
+    // The prompt's last cut: the end of the conversation before its final (empty) message.
+    s->target = s->cuts.empty() ? 0 : s->cuts.back().at;
+    // Kept on disk too, as any prompt's last cut is: where the request that follows starts.
+    for (SnapshotPoint& k : s->keep)
+      if (k.at == s->target) k.persist = true;
+  }
+}
+
+void Engine::Impl::advance_cut(const std::shared_ptr<Sequence>& s) {
+  while (s->next_cut < s->cuts.size() && s->cuts[s->next_cut].at <= s->prompt_fed) s->next_cut += 1;
+}
+
+// What a prefill-only request would read is being read already: by a prefill of the same conversation that goes as
+// far, or by a request whose prompt carries it (the conversation's next request came first).
+bool Engine::Impl::covered(const std::shared_ptr<Sequence>& s) const {
+  for (const auto& w : running) {
+    if (w->ended) continue;
+    const int reach = w->request.prefill_only ? w->target : static_cast<int>(w->request.prompt.size());
+    if (reach < s->target) continue;
+    if (std::equal(s->request.prompt.begin(), s->request.prompt.begin() + s->target, w->request.prompt.begin()))
+      return true;
+  }
+  return false;
+}
+
+// A request that answers takes a prefill-only read's slot when none is free: the read was only saving a later request
+// time, and what it read is kept at the cuts it passed.
+bool Engine::Impl::yield_slot() {
+  for (auto it = running.rbegin(); it != running.rend(); ++it) {
+    const std::shared_ptr<Sequence> w = *it;
+    if (!w->request.prefill_only || w->ended) continue;
+    end(w, FinishReason::Prefilled, "", false);
+    retire(w);
+    std::lock_guard<std::mutex> lock(mu);
+    stats.prefix_yielded += 1;
+    return true;
+  }
+  return false;
+}
+
+// A request that arrives while a prefill-only request is reading its start takes that slot as it stands: what the
+// prefill has read so far ends on one of its cuts, which is a cut of this prompt too (a cut depends only on the tokens
+// before it), so the request goes on from there exactly as a cold read would. Only when that is further than the cache
+// would take it.
+bool Engine::Impl::adopt(const std::shared_ptr<Sequence>& s) {
+  const auto& prompt = s->request.prompt;
+  for (auto it = running.begin(); it != running.end(); ++it) {
+    const std::shared_ptr<Sequence> w = *it;
+    if (!w->request.prefill_only || w->prompt_fed <= 0 || w->ended) continue;
+    if (w->prompt_fed >= static_cast<int>(prompt.size())) continue;  // the request must read at least one token
+    if (!std::equal(w->request.prompt.begin(), w->request.prompt.begin() + w->prompt_fed, prompt.begin())) continue;
+    if (cache) {
+      PrefixCache::Hit hit;
+      if (cache->find(prompt, static_cast<int>(prompt.size()) - 1, hit) && hit.length >= w->prompt_fed) continue;
+    }
+    s->slot = w->slot;
+    s->prompt_fed = w->prompt_fed;
+    s->cached = w->prompt_fed;
+    w->slot = -1;  // the slot is the request's now
+    running.erase(it);
+    end(w, FinishReason::Prefilled, "", false);
+    {
+      std::lock_guard<std::mutex> lock(mu);
+      stats.prefix_adopted += 1;
+      stats.prefix_hits += 1;
+      stats.prefix_tokens_reused += static_cast<uint64_t>(s->cached);
+    }
+    return true;
+  }
+  return false;
+}
+
+void Engine::Impl::finish_prefill(const std::shared_ptr<Sequence>& s) {
+  {
+    std::lock_guard<std::mutex> lock(mu);
+    stats.prefix_warm += 1;
+  }
+  end(s, FinishReason::Prefilled, "", false);
+  retire(s);  // out of the running list, if it got there, and its slot back
+}
+
+// A new sequence starts from the longest cached prefix of its prompt that leaves at least one prompt token to feed
+// (that step produces the logits the first token is sampled from), from memory, or from the store on disk when that
+// holds a longer one. A prefill-only request needs nothing past its target.
 void Engine::Impl::restore_prefix(const std::shared_ptr<Sequence>& s) {
   s->cached = 0;
   s->prompt_fed = 0;
 #ifdef LX_SLOT_STATE
   if (!cache) return;
+  const std::vector<int32_t>& prompt = s->request.prompt;
+  const int limit = s->request.prefill_only ? s->target : static_cast<int>(prompt.size()) - 1;
+  if (limit <= 0) return;
   PrefixCache::Hit hit;
-  const int limit = static_cast<int>(s->request.prompt.size()) - 1;
-  if (cache->find(s->request.prompt, limit, grid, hit)) {
-    model->restore_slot(s->slot, hit.data, hit.length, stream);
+  bool found = cache->find(prompt, limit, hit);
+  bool from_disk = false;
+  std::unique_ptr<char[]> loaded;
+  PrefixStore::Found f;
+  if (disk && disk->find(prompt, limit, f) && (!found || f.length > hit.length)) {
+    loaded.reset(new (std::nothrow) char[f.bytes]);
+    if (loaded && disk->read(f, loaded.get())) {
+      const char* src = loaded.get();
+      // Into memory, as any snapshot: the next request of the conversation finds it there.
+      cache->store(prompt, f.length, f.bytes, [&](void* dst) {
+        check(lx_rt_copy(dst, src, static_cast<int64_t>(f.bytes), LX_COPY_DEFAULT, stream), "copy of a stored snapshot");
+      });
+      if (cache->find(prompt, f.length, hit) && hit.length == f.length) {
+        loaded.reset();
+      } else {
+        hit.length = f.length;
+        hit.data = loaded.get();
+      }
+      found = true;
+      from_disk = true;
+    }
+  }
+  if (found) {
+    model->restore_slot(s->slot, hit.data, hit.length, prompt.data(), stream);
     check(lx_rt_stream_sync(stream), "waiting for the prefix restore");  // the snapshot may be evicted next
     s->cached = hit.length;
     s->prompt_fed = hit.length;
     std::lock_guard<std::mutex> lock(mu);
     stats.prefix_hits += 1;
     stats.prefix_tokens_reused += static_cast<uint64_t>(hit.length);
+    if (from_disk) stats.prefix_disk_hits += 1;
   }
 #endif
 }
 
-void Engine::Impl::snapshot(const std::shared_ptr<Sequence>& s, int length, const std::vector<int32_t>& tokens) {
+void Engine::Impl::snapshot(const std::shared_ptr<Sequence>& s, int length, const std::vector<int32_t>& tokens,
+                            PrefixCache::Kind kind) {
 #ifdef LX_SLOT_STATE
+  if (!model->slot_saveable(s->slot)) return;
   const size_t bytes = model->slot_state_bytes(length);
   const bool kept = cache->store(tokens, length, bytes, [&](void* dst) {
     model->save_slot(s->slot, dst, length, stream);
-  });
+  }, kind);
   if (kept) {
     std::lock_guard<std::mutex> lock(mu);
     stats.prefix_snapshots += 1;
@@ -1024,7 +1285,49 @@ void Engine::Impl::snapshot(const std::shared_ptr<Sequence>& s, int length, cons
   (void)s;
   (void)length;
   (void)tokens;
+  (void)kind;
 #endif
+}
+
+// A snapshot worth keeping is waiting for the store.
+bool Engine::Impl::flush_due() const {
+  if (!disk || !cache) return false;
+  PrefixCache::Unsaved u;
+  return cache->next_unsaved(u);
+}
+
+// One snapshot to the store: a host copy of its state, which the store's thread writes out.
+void Engine::Impl::flush_one() {
+  PrefixCache::Unsaved u;
+  if (!disk || !cache || !cache->next_unsaved(u)) return;
+  // The store's thread is behind: at most this much waits in host copies (on a Mac, the same memory the model uses).
+  if (disk->pending_bytes() >= (512u << 20)) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    return;
+  }
+  const int length = static_cast<int>(u.tokens->size());
+  const uint64_t id = u.id;
+  if (disk->has(*u.tokens, length)) {
+    cache->mark_saved(id);
+    return;
+  }
+  std::shared_ptr<void> host(std::malloc(u.bytes), std::free);
+  if (!host) {
+    cache->mark_saved(id);  // no room for the copy: memory only
+    return;
+  }
+  check(lx_rt_copy(host.get(), u.data, static_cast<int64_t>(u.bytes), LX_COPY_DEFAULT, stream), "copy of a snapshot to disk");
+  check(lx_rt_stream_sync(stream), "copy of a snapshot to disk");
+  disk->write(*u.tokens, length, std::move(host), u.bytes, /*supersede=*/!u.opening);
+  cache->mark_saved(id);
+  std::lock_guard<std::mutex> lock(mu);
+  stats.prefix_disk_writes += 1;
+}
+
+void Engine::Impl::flush_all() {
+  // At shutdown: a bounded number, and a bounded wait for the store to catch up (a stopping engine has seconds).
+  const auto until = Clock::now() + std::chrono::seconds(1);
+  for (int i = 0; i < 64 && flush_due() && Clock::now() < until; ++i) flush_one();
 }
 
 void Engine::Impl::retire(const std::shared_ptr<Sequence>& s) {

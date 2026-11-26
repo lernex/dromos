@@ -73,5 +73,28 @@ llama.cpp's server says it: chunks with empty `choices` and `"prompt_progress": 
 of `total - cache`. One comes as the request starts, one after each step that read part of the prompt (once the device
 has finished it), and the last says `processed == total`. Only such a request pays a device sync per prefill step.
 
+### Prompts already read
+
+A conversation's next request reads only what is new. Metis keeps a recurrent state that cannot be cut back, so the
+engine keeps whole snapshots of it at a prompt's cuts: every 512 tokens, and wherever a chat turn ends (the end of the
+system turn with its tools, the end of each message). Every cut depends only on the tokens before it, so a request that
+starts from a snapshot computes exactly what a cold read computes, bit for bit (`dromos_prefix_check`). Snapshots live
+in GPU memory, spill to host memory, and the ones a conversation picks up from are written to disk while the server is
+idle (`--prefix-dir DIR`, by default the cache's `prefix/` folder, `--prefix-disk GB`, 4 by default,
+`--no-prefix-disk`), so a server stopped after a quiet spell, or started tomorrow, picks the conversation up where it
+was and a new conversation with the same instructions and tools reads none of them again. A file is read only by an
+engine of the same model, format, device and build.
+
+When a chat reply ends, the server reads the conversation its next request will carry, up to the reply's end (the
+reply as the client sends it back, then a tool result or the learner's next message), while the client runs its tools
+or the learner reads (`--no-prepare-next` turns that off). Usage says what was restored:
+`usage.prompt_tokens_details.cached_tokens`.
+
+A client can ask for the same read itself: `/v1/chat/completions` with `"prefill_only": true` and the next request's
+messages, its final message empty. The answer is `{"object": "prefill", "prompt_tokens", "cached_tokens",
+"read_tokens", "held_tokens", "time_ms"}` once the conversation before that message is held. A request that arrives
+while the read is still going, and shares it, takes it over mid-read; one that shares nothing and finds no slot free
+takes its slot, so a read ahead never makes a request that answers wait.
+
 `LX_ARCH_OVERRIDE=80|86|89|90` (or `--lx-arch=N` on the kernel tests) makes a newer card run the code paths
 of an older architecture, so the fallbacks are tested on one GPU.

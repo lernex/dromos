@@ -59,6 +59,13 @@ struct GenerateRequest {
   // response_format json_object or json_schema: the reply is a JSON value of that shape (see json_grammar.h).
   // Its thinking flag is the request's. Needs a tokenizer.
   std::optional<JsonFormat> json;
+  // Read the prompt up to its last cut (prefix_cache.h: the last turn boundary, or grid line, before its end), keep the
+  // state there, and generate nothing: the request ends as Prefilled. A client sends the next request's conversation
+  // with an empty final message while the learner writes it, so the request that follows reads only the new message.
+  // A request that arrives while this one is still reading, and shares what it has read, takes its place mid-read; one
+  // that shares nothing and finds no slot free takes its slot (it only saves a later request time, so it never makes
+  // a request that answers wait). One for a prefix already read, or already being read, ends at once.
+  bool prefill_only = false;
 };
 
 // What one generated token brings to the caller. Text is what is now safe to show: the
@@ -74,12 +81,14 @@ struct TokenDelta {
   std::vector<std::pair<int32_t, float>> top;  // the most likely tokens, when logprobs are wanted
 };
 
-enum class FinishReason { Stop, Length, Cancelled, Error };
+enum class FinishReason { Stop, Length, Cancelled, Error, Prefilled };
 
 struct RequestResult {
   FinishReason reason = FinishReason::Stop;
   std::string error;                 // when Error
   int prompt_tokens = 0;
+  int cached_tokens = 0;     // of prompt_tokens, those the prefix cache restored (from memory or disk), not read
+  int prefilled_tokens = 0;  // a prefill-only request: the prompt's tokens now held, read or restored
   int completion_tokens = 0;
   double time_to_first_token = 0.0;  // seconds from submit to the first sampled token (0 if none)
   double seconds = 0.0;              // seconds from submit to the finish
@@ -114,12 +123,16 @@ struct EngineOptions {
   size_t max_queue = 4096;   // waiting requests beyond this are refused
   bool load_tokenizer = true;
   // Reuse the state of prompts already run: a new request starts from the longest cached prefix of
-  // its tokens that ends on the prefill grid. Needs the model's slot state (LX_SLOT_STATE).
+  // its tokens that ends on one of its cuts. Needs the model's slot state (LX_SLOT_STATE).
   bool prefix_cache = true;
-  // Prompts are fed in pieces that end on multiples of this (absolute positions), and the state is
-  // kept at those points. A request that starts from a snapshot then computes exactly what a cold
-  // run computes. 0 feeds prompts in whole chunks, with no snapshots.
+  // Prompts are fed in pieces that end on their cuts (prefix_cache.h: multiples of this, in absolute positions, and
+  // where a chat turn ends), and the state is kept at some of them. A request that starts from a snapshot then
+  // computes exactly what a cold read computes. 0 feeds prompts in whole chunks, with no snapshots.
   int prefill_grid = 512;
+  // The store on disk (prefix_store.h): where snapshots worth keeping go when the engine is idle, and where a request
+  // the memory does not cover looks next. Empty: memory only. The budget bounds the folder, every model's together.
+  std::string prefix_dir;
+  uint64_t prefix_disk_bytes = 4ull << 30;
   // Prompt-lookup speculation for a lone decoding stream: its next tokens are drafted from its own text and checked
   // in one verify step (speculative.h, SpecDecoder::verify). Exact: greedy output is the plain output, and sampling
   // keeps the target's distribution. Off for offloaded plans. Several streams decode plainly.
@@ -139,6 +152,13 @@ struct EngineStats {
   uint64_t prefix_snapshots = 0;      // state snapshots taken
   uint64_t prefix_device_bytes = 0;   // snapshot bytes held now, in device memory and pinned host memory
   uint64_t prefix_host_bytes = 0;
+  uint64_t prefix_disk_hits = 0;      // requests whose prefix came from the store on disk
+  uint64_t prefix_disk_writes = 0;    // snapshots handed to it
+  uint64_t prefix_disk_bytes = 0;     // what this model's snapshots hold there now
+  uint64_t prefix_disk_entries = 0;
+  uint64_t prefix_warm = 0;           // prefill-only requests
+  uint64_t prefix_adopted = 0;        // requests that took over a prefill-only request mid-read
+  uint64_t prefix_yielded = 0;        // prefill-only requests that gave their slot to a request that answers
   uint64_t constrained_steps = 0;     // sampling steps that had a JSON-constrained row
   uint64_t constrained_rows = 0;      // JSON-constrained rows sampled
   uint64_t constrained_sole = 0;      // rows where exactly one non-stop token was allowed (a jump could have fed it)

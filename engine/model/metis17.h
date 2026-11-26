@@ -35,7 +35,8 @@ class Metis17Model : public Model {
   int slot_length(int slot) const override { return slot_len_[slot]; }
   size_t slot_state_bytes(int length) const override;
   void save_slot(int slot, void* dst, int length, void* stream) override;
-  void restore_slot(int slot, const void* src, int length, void* stream) override;
+  void restore_slot(int slot, const void* src, int length, const int32_t* tokens, void* stream) override;
+  std::string state_layout() const override;
   void forward(const StepBatch& batch, float* logits, bool all_rows, void* stream) override;
   void read_ahead(const std::vector<int32_t>& tokens, int from, int end) override;
   int max_verify_tokens() const override { return 1; }

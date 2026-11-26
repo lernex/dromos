@@ -39,14 +39,13 @@ PrefixCache::~PrefixCache() {
     if (e.host) lx_rt_host_free(e.host);
 }
 
-bool PrefixCache::find(const std::vector<int32_t>& tokens, int limit, int multiple, Hit& hit) {
+bool PrefixCache::find(const std::vector<int32_t>& tokens, int limit, Hit& hit) {
   if (entries_.empty() || tokens.empty()) return false;
   const std::vector<uint64_t> hashes = prefix_hashes(tokens, limit);
   auto best = entries_.end();
   for (auto it = entries_.begin(); it != entries_.end(); ++it) {
     const size_t len = it->tokens.size();
     if (len == 0 || len >= hashes.size()) continue;  // must fit under the limit and the query
-    if (multiple > 1 && len % static_cast<size_t>(multiple) != 0) continue;
     if (best != entries_.end() && len <= best->tokens.size()) continue;
     if (it->hash != hashes[len]) continue;
     if (!std::equal(it->tokens.begin(), it->tokens.end(), tokens.begin())) continue;  // exact check
@@ -61,22 +60,30 @@ bool PrefixCache::find(const std::vector<int32_t>& tokens, int limit, int multip
 }
 
 bool PrefixCache::store(const std::vector<int32_t>& tokens, int length, size_t bytes,
-                        const std::function<void(void* dst)>& fill) {
+                        const std::function<void(void* dst)>& fill, Kind kind) {
   if (length <= 0 || static_cast<size_t>(length) > tokens.size()) return false;
   const std::vector<uint64_t> hashes = prefix_hashes(tokens, length);
   const uint64_t h = hashes[static_cast<size_t>(length)];
   for (auto it = entries_.begin(); it != entries_.end(); ++it) {
     if (it->tokens.size() == static_cast<size_t>(length) && it->hash == h &&
         std::equal(it->tokens.begin(), it->tokens.end(), tokens.begin())) {
+      if ((kind.persist && !it->kind.persist) || (kind.opening && !it->kind.opening)) {
+        it->kind.persist = it->kind.persist || kind.persist;
+        it->kind.opening = it->kind.opening || kind.opening;
+        it->saved = false;
+      }
       entries_.splice(entries_.begin(), entries_, it);
       return true;
     }
   }
 
   Entry e;
+  e.id = next_id_++;
   e.tokens.assign(tokens.begin(), tokens.begin() + length);
   e.hash = h;
   e.bytes = bytes;
+  e.kind = kind;
+  e.saved = !kind.persist;
   if (bytes <= device_budget_) {
     make_room(bytes, true);
     // A snapshot is an optimisation: when the memory for it is not there, the prompt is simply not kept.
@@ -99,6 +106,25 @@ bool PrefixCache::store(const std::vector<int32_t>& tokens, int length, size_t b
   else device_used_ += bytes;
   entries_.push_front(std::move(e));
   return true;
+}
+
+bool PrefixCache::next_unsaved(Unsaved& out) const {
+  for (const Entry& e : entries_) {
+    if (e.saved) continue;
+    out.id = e.id;
+    out.tokens = &e.tokens;
+    out.data = e.on_host() ? e.host : e.device.data();
+    out.on_host = e.on_host();
+    out.opening = e.kind.opening;
+    out.bytes = e.bytes;
+    return true;
+  }
+  return false;
+}
+
+void PrefixCache::mark_saved(uint64_t id) {
+  for (Entry& e : entries_)
+    if (e.id == id) e.saved = true;
 }
 
 // Frees room for `bytes` in the device budget (or the host one) by spilling or dropping the least
@@ -149,6 +175,62 @@ void PrefixCache::drop(std::list<Entry>::iterator it) {
   else device_used_ -= it->bytes;
   if (it->host) lx_rt_host_free(it->host);
   entries_.erase(it);
+}
+
+// ---- cuts and snapshot points ---------------------------------------------------------------------------
+
+std::vector<Cut> prompt_cuts(const std::vector<int32_t>& tokens, const CutRule& rule) {
+  std::vector<Cut> cuts;
+  if (rule.grid <= 0) return cuts;
+  const int n = static_cast<int>(tokens.size());
+  bool any_boundary = false;
+  int last = 0;
+  for (int p = 1; p < n; ++p) {
+    const int32_t before = tokens[static_cast<size_t>(p) - 1];
+    const bool ends_turn = std::find(rule.turn_ends.begin(), rule.turn_ends.end(), before) != rule.turn_ends.end();
+    const bool on_grid = p % rule.grid == 0;
+    const bool boundary = ends_turn && (!any_boundary || p - last >= rule.min_gap);
+    if (!on_grid && !boundary) continue;
+    if (boundary) any_boundary = true;
+    cuts.push_back(Cut{p, boundary});
+    last = p;
+  }
+  return cuts;
+}
+
+std::vector<SnapshotPoint> snapshot_points(const std::vector<Cut>& cuts, int grid) {
+  std::vector<SnapshotPoint> out;
+  if (cuts.empty() || grid <= 0) return out;
+  std::vector<int> boundaries;
+  for (const Cut& c : cuts)
+    if (c.boundary) boundaries.push_back(c.at);
+  auto keep = [&out](int at, bool persist, bool opening = false) {
+    for (SnapshotPoint& s : out)
+      if (s.at == at) {
+        s.persist = s.persist || persist;
+        s.opening = s.opening || opening;
+        return;
+      }
+    out.push_back(SnapshotPoint{at, persist, opening});
+  };
+  const int first = boundaries.empty() ? 0 : boundaries.front();
+  int opening = 0;
+  for (const Cut& c : cuts) {
+    if (c.boundary || c.at % grid != 0) continue;
+    const int k = c.at / grid;
+    if ((k & (k - 1)) != 0) continue;  // the grid times a power of two
+    if (!boundaries.empty() && (c.at >= first || opening >= kOpeningGridPoints)) continue;
+    keep(c.at, false);
+    opening += 1;
+  }
+  if (!boundaries.empty()) {
+    keep(first, true, true);
+    if (boundaries.size() >= 2) keep(boundaries[boundaries.size() - 2], false);
+    keep(boundaries.back(), false);
+  }
+  keep(cuts.back().at, true);
+  std::sort(out.begin(), out.end(), [](const SnapshotPoint& a, const SnapshotPoint& b) { return a.at < b.at; });
+  return out;
 }
 
 }  // namespace lx::runtime

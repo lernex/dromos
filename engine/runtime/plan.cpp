@@ -59,6 +59,24 @@ constexpr int kGemvRows = 8;
 
 size_t aligned(size_t n) { return (n + kAlign - 1) / kAlign * kAlign; }
 
+// The prefix cache's shares beside a plan that leaves `planned` of `budget`: on a discrete GPU the spare VRAM up to a cap
+// and pinned host memory behind it, on unified memory a quarter of what is spare and no second tier. An offloaded plan
+// gives every spare byte of VRAM to its expert cache, so its snapshots live in pinned host memory alone, a smaller
+// share since its experts already hold much of the host's.
+void set_prefix_budget(Plan& p, const DeviceInfo& d, size_t budget, size_t planned, bool offloaded) {
+  const size_t spare = budget > planned + kStartupMarginBytes ? budget - planned - kStartupMarginBytes : 0;
+  if (d.unified) {
+    p.prefix_device_bytes = std::min(spare / 4, offloaded ? kPrefixUnifiedCap / 2 : kPrefixUnifiedCap);
+    p.prefix_host_bytes = 0;
+  } else if (offloaded) {
+    p.prefix_device_bytes = 0;
+    p.prefix_host_bytes = kPrefixHostBytes / 2;
+  } else {
+    p.prefix_device_bytes = std::min(spare, kPrefixDeviceCap);
+    p.prefix_host_bytes = kPrefixHostBytes;
+  }
+}
+
 std::string gb(size_t bytes) {
   char buf[32];
   std::snprintf(buf, sizeof buf, "%.2f GB", static_cast<double>(bytes) / 1e9);
@@ -921,8 +939,7 @@ Plan make_offload_plan_metis17(const DeviceInfo& d, const MetisConfig& c, const 
   p.kv_bytes = position17(c) * static_cast<size_t>(context) * static_cast<size_t>(slots);
   p.scratch_bytes = scratch17(c, step, slots, formats, context);
   p.budget_bytes = budget;
-  p.prefix_device_bytes = 0;
-  p.prefix_host_bytes = 0;
+  set_prefix_budget(p, d, budget, budget, true);
   p.reason = req.weights < 0 ? std::string("the format the file stores") : std::string("as asked");
   Plan::Offload& o = p.offload;
   o.enabled = true;
@@ -1037,9 +1054,7 @@ Plan make_plan_metis17(const DeviceInfo& d, const MetisConfig& c, const Checkpoi
   p.budget_bytes = budget;
   p.offload.vram_budget = req.vram_budget;
   p.offload.ram_budget = req.ram_budget;
-  // Prefix snapshots of a Metis-1.7 slot are not built yet: no room is set aside for them.
-  p.prefix_device_bytes = 0;
-  p.prefix_host_bytes = 0;
+  set_prefix_budget(p, d, budget, p.weight_bytes + p.state_bytes + p.kv_bytes + p.scratch_bytes, false);
   // One stream's decode: the weights it reads, and its state read and written.
   const double active = chosen.decode_weights + 2.0 * static_cast<double>(state17(c)) +
                         static_cast<double>(position17(c)) * kUsefulContext;
@@ -1219,6 +1234,7 @@ Plan make_plan(const DeviceInfo& d, const MetisConfig& c, const CheckpointInfo& 
         Plan p = make_offload_plan(d, c, ck, same);
         p.stored = stored;
         p.options = options;
+        set_prefix_budget(p, d, p.budget_bytes, p.budget_bytes, true);
         const FormatOption* self = nullptr;
         for (const FormatOption& o : options)
           if (o.format == target) self = &o;
@@ -1359,12 +1375,7 @@ Plan make_plan(const DeviceInfo& d, const MetisConfig& c, const CheckpointInfo& 
   p.scratch_bytes = scratch_bytes(c, chosen.step, slots, chosen.formats) + history;
   p.prefill_chunk = std::max(1, chosen.step - slots);
   p.budget_bytes = budget;
-  {
-    const size_t planned_bytes = p.weight_bytes + p.state_bytes + p.kv_bytes + p.scratch_bytes;
-    const size_t spare = budget > planned_bytes + kStartupMarginBytes ? budget - planned_bytes - kStartupMarginBytes : 0;
-    p.prefix_device_bytes = d.unified ? std::min(spare / 4, kPrefixUnifiedCap) : std::min(spare, kPrefixDeviceCap);
-    p.prefix_host_bytes = d.unified ? 0 : kPrefixHostBytes;
-  }
+  set_prefix_budget(p, d, budget, p.weight_bytes + p.state_bytes + p.kv_bytes + p.scratch_bytes, false);
   const double active = decode_bytes_per_token(c, target, p.bf16x_decode, p.kv_capacity, &p.bf16x_dropped);
   if (d.bandwidth_gbs > 0 && active > 0)
     p.decode_ceiling_tps = d.bandwidth_gbs * 1e9 * decode_efficiency(d, target, p.bf16x_decode) / active;
