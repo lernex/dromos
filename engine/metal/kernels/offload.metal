@@ -407,6 +407,12 @@ kernel void ox_plan(constant OxCacheArgs& a [[buffer(0)]], uint lane [[thread_in
   int hits = 0, prefetch_hits = 0;
   for (int p = int(lane); p < P; p += 32) {
     const int e = a.ids[p];
+    if (e < 0) {  // a null slot (routing id -1): neither a hit nor a miss, so it stamps, claims and counts nothing
+      pair_miss[p] = -1;
+      a.src[p] = OxRef{0, 0, 0, 0};
+      a.fill[p] = OxRef{0, 0, 0, 0};
+      continue;
+    }
     const int s = c.vram_slot[base + e];
     pair_miss[p] = s >= 0 ? -1 : 0;
     if (s >= 0) {
@@ -591,6 +597,7 @@ kernel void ox_prefetch(constant OxCacheArgs& a [[buffer(0)]], uint lane [[threa
   // and the next plan of this layer sees the prefetched slots as used now, so it keeps them.
   const uint now = atomic_load_explicit(c.clock, memory_order_relaxed) + 1u;
   for (int j = int(lane); j < a.n; j += 32) {  // protect what is already resident among the predictions
+    if (a.ids[j] < 0) continue;                // a null prediction
     const int s = c.vram_slot[base + a.ids[j]];
     if (s >= 0 && c.slot_stamp[s] < now) c.slot_stamp[s] = now;
   }
@@ -598,6 +605,7 @@ kernel void ox_prefetch(constant OxCacheArgs& a [[buffer(0)]], uint lane [[threa
   int count = 0;
   for (int j = 0; j < a.n; ++j) {
     const int e = a.ids[j];
+    if (e < 0) continue;  // a null prediction claims nothing
     if (c.vram_slot[base + e] >= 0) continue;  // resident, or claimed by an earlier prediction
     const int h = c.host_slot[base + e];
     if (h < 0) continue;

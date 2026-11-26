@@ -44,7 +44,7 @@ namespace {
 
 constexpr int kThreads = 256;  // expert kernels: 8 simdgroups, a row each
 constexpr int kSimds = kThreads / 32;
-constexpr int kMaxTopK = 8;
+constexpr int kMaxTopK = 16;  // Metis-1.7 routes 16 slots, some of them null
 constexpr int kCopyParts = 24;  // threadgroups per copied expert
 
 std::string gate_up_name(int f) { return "ox_gate_up_" + std::to_string(f); }
