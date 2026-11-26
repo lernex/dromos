@@ -409,19 +409,222 @@ __global__ void final_kernel(const float* __restrict__ streams, const float* __r
 
 constexpr int kMambaThreads = 256;  // thread (p, q): state row p = tid / 4, columns [32 q, 32 q + 32)
 
-// One block per (head, sequence), walking the sequence's tokens in order with the head's state in registers.
+// The scan stages a sequence's tokens through shared memory kScanQ at a time, in three stages that overlap. While the
+// 256 state threads walk chunk c, prep warp 0 turns chunk c + 1's angles and rotates its B and C, and prep warps 1 to 3
+// finish chunk c - 1 (the head's norm and gate) and load chunk c + 2 (B and C normed, dt and the decays, x). The walk
+// reads nothing but shared memory and its own registers, and one block barrier per chunk orders the stages. Every
+// value is the decode kernel's expression, evaluated in its order, so the scan is the decode step token after token,
+// to the bit, however a sequence's tokens are split into steps.
+constexpr int kScanQ = 8;
+constexpr int kScanThreads = kMambaThreads + 128;
+constexpr int kScanMin = 8;  // the scan takes the sequences of at least this many tokens, mamba3_serial_kernel the rest
+
+struct ScanChunk {
+  float k[kScanQ][kN];  // B and C, normed and rotated, in the state threads' column order (scan_col)
+  float q[kScanQ][kN];
+  float v[kScanQ][kP];
+  float u[kScanQ][kR];  // tanh(angles) pi
+  float4 sc[kScanQ];    // dt, decay, beta, gamma
+};
+struct ScanSmem {
+  ScanChunk c[3];
+  float y[2][kScanQ][kP];  // the walk's outputs, before the norm
+};
+
+// Where column n of B or C sits in a chunk's row: the four threads of a state row hold columns [32 q, 32 q + 32),
+// and their float4s interleave, so the four a warp reads at each step fall in different banks.
+__device__ __forceinline__ int scan_col(int n) { return ((n & 31) >> 2) * 16 + (n >> 5) * 4 + (n & 3); }
+
+// One block per (head, sequence).
 template <typename OT>
-__global__ void __launch_bounds__(kMambaThreads) mamba3_kernel(const float* __restrict__ zx, int ld_zx,
-                                                               const float* __restrict__ ctrl, int ld_ctrl,
-                                                               lx_m17_mamba prm, float* __restrict__ angle_st,
-                                                               float* __restrict__ ssm_st, float* __restrict__ k_st,
-                                                               float* __restrict__ v_st, lx_m17_step step,
-                                                               void* out, int H, float eps) {
+__global__ void __launch_bounds__(kScanThreads, 1) mamba3_kernel(const float* __restrict__ zx, int ld_zx,
+                                                                 const float* __restrict__ ctrl, int ld_ctrl,
+                                                                 lx_m17_mamba prm, float* __restrict__ angle_st,
+                                                                 float* __restrict__ ssm_st, float* __restrict__ k_st,
+                                                                 float* __restrict__ v_st, lx_m17_step step,
+                                                                 void* out, int H, float eps) {
+  __shared__ ScanSmem sm;
+  lx::pdl_trigger();
+  const int h = blockIdx.x, seq = blockIdx.y, tid = threadIdx.x, lane = tid & 31;
+  const bool walker = tid < kMambaThreads;
+  const int pw = (tid - kMambaThreads) >> 5;  // the prep warp, for tid >= kMambaThreads
+  const int HP = H * kP;
+  // the parameters: the prep lanes' norms and biases (B for j < 4, C after) and gate weights
+  const float Dh = prm.D[h], dt_bias = prm.dt_bias[h];
+  float nb[8], bb[8];
+#pragma unroll
+  for (int j = 0; j < 8; ++j) {
+    const int n = 32 * (j & 3) + lane;
+    nb[j] = j < 4 ? ld_bf16(prm.B_norm, n) : ld_bf16(prm.C_norm, n);
+    bb[j] = j < 4 ? prm.B_bias[h * kN + n] : prm.C_bias[h * kN + n];
+  }
+  const float gw0 = ld_bf16(prm.gate_w, h * kP + lane), gw1 = ld_bf16(prm.gate_w, h * kP + lane + 32);
+
+  lx::pdl_wait();
+  const int t0 = step.cu[seq], t1 = step.cu[seq + 1];
+  // a short sequence is mamba3_serial_kernel's (every block waits before it exits, so the launch after this one can
+  // rely on what this one waited for)
+  if (t1 - t0 < kScanMin) return;
+  const int64_t slot = step.slots[seq];
+  const bool fresh = step.has_state[seq] == 0;
+  const int n_tok = t1 - t0, n_chunks = (n_tok + kScanQ - 1) / kScanQ;
+  const int pp = tid >> 2, q = tid & 3;
+  float* ang_g = angle_st + (slot * H + h) * kR;
+  float* k_g = k_st + (slot * H + h) * kN;
+  float* v_g = v_st + (slot * H + h) * kP;
+
+  // a state thread's row of the state, and its columns of the previous token's k and its row's v; prep warp 0's angle
+  float s[32], kp[32], vprev = 0.0f, th = 0.0f;
+  if (walker) {
+    const float* ssm = ssm_st + (slot * H + h) * kP * kN + pp * kN + q * 32;
+#pragma unroll
+    for (int i = 0; i < 32; i += 4) {
+      const float4 w = fresh ? make_float4(0.0f, 0.0f, 0.0f, 0.0f) : *reinterpret_cast<const float4*>(ssm + i);
+      const float4 kv = fresh ? make_float4(0.0f, 0.0f, 0.0f, 0.0f) : *reinterpret_cast<const float4*>(k_g + q * 32 + i);
+      s[i] = w.x, s[i + 1] = w.y, s[i + 2] = w.z, s[i + 3] = w.w;
+      kp[i] = kv.x, kp[i + 1] = kv.y, kp[i + 2] = kv.z, kp[i + 3] = kv.w;
+    }
+    vprev = fresh ? 0.0f : v_g[pp];
+  } else if (pw == 0) {
+    th = fresh ? 0.0f : ang_g[lane];
+  }
+
+  for (int c = -2; c <= n_chunks; ++c) {
+    if (walker) {
+      if (c >= 0 && c < n_chunks) {
+        const ScanChunk& ch = sm.c[c % 3];
+        float* yb = sm.y[c & 1][0];
+        const int n = min(kScanQ, n_tok - c * kScanQ);
+#pragma unroll 2
+        for (int i = 0; i < n; ++i) {
+          const float4 sc = ch.sc[i];
+          const float decay = sc.y, beta = sc.z, gamma = sc.w;
+          const float vt = ch.v[i][pp];
+          const float vp = vprev * beta, vc = vt * gamma;
+          const float4* kr = reinterpret_cast<const float4*>(ch.k[i]) + q;
+          const float4* qr = reinterpret_cast<const float4*>(ch.q[i]) + q;
+          float acc = 0.0f;
+#pragma unroll
+          for (int f = 0; f < 8; ++f) {
+            const float4 k4 = kr[4 * f], q4 = qr[4 * f];
+            const float kk[4] = {k4.x, k4.y, k4.z, k4.w}, qq[4] = {q4.x, q4.y, q4.z, q4.w};
+#pragma unroll
+            for (int w = 0; w < 4; ++w) {
+              const int e = 4 * f + w;
+              s[e] = fmaf(decay, s[e], fmaf(vp, kp[e], vc * kk[w]));
+              acc = fmaf(s[e], qq[w], acc);
+              kp[e] = kk[w];
+            }
+          }
+          acc += lx_shfl_xor_sync(0xffffffffu, acc, 1);
+          acc += lx_shfl_xor_sync(0xffffffffu, acc, 2);
+          if (q == 0) yb[i * kP + pp] = fmaf(Dh, vt, acc);
+          vprev = vt;
+        }
+      }
+    } else if (pw == 0) {
+      // chunk c + 1: lane j turns angle j token by token and rotates pair j of the token's B and C
+      const int cc = c + 1;
+      if (cc >= 0 && cc < n_chunks) {
+        ScanChunk& ch = sm.c[cc % 3];
+        const int n = min(kScanQ, n_tok - cc * kScanQ);
+        const int col = scan_col(2 * lane);
+        for (int i = 0; i < n; ++i) {
+          th = th + ch.u[i][lane] * ch.sc[i].x;
+          th = th - 2.0f * kPi * floorf(th / (2.0f * kPi));
+          float sn, cs;
+          sincosf(th, &sn, &cs);
+          float2* xk = reinterpret_cast<float2*>(&ch.k[i][col]);
+          float2* xq = reinterpret_cast<float2*>(&ch.q[i][col]);
+          const float2 a = *xk, b = *xq;
+          *xk = make_float2(a.x * cs - a.y * sn, a.x * sn + a.y * cs);
+          *xq = make_float2(b.x * cs - b.y * sn, b.x * sn + b.y * cs);
+        }
+      }
+    } else {
+      // chunk c - 1: the head's norm over P and the gate
+      const int cf = c - 1;
+      if (cf >= 0) {
+        const float* yb = sm.y[cf & 1][0];
+        const int n = min(kScanQ, n_tok - cf * kScanQ);
+        for (int i = pw - 1; i < n; i += 3) {
+          const int64_t t = t0 + cf * kScanQ + i;
+          const float z0 = zx[t * ld_zx + h * kP + lane], z1 = zx[t * ld_zx + h * kP + lane + 32];
+          const float y0 = yb[i * kP + lane], y1 = yb[i * kP + lane + 32];
+          const float s2 = lx::warp_sum(y0 * y0 + y1 * y1);
+          const float r = rsqrtf(s2 / kP + eps);
+          st<OT>(out, t * HP + h * kP + lane, y0 * r * gw0 * silu_(z0));
+          st<OT>(out, t * HP + h * kP + lane + 32, y1 * r * gw1 * silu_(z1));
+        }
+      }
+      // chunk c + 2: B and C normed, tanh(angles) pi, x, and the token's dt and decays
+      const int cl = c + 2;
+      if (cl < n_chunks) {
+        ScanChunk& ch = sm.c[cl % 3];
+        const int n = min(kScanQ, n_tok - cl * kScanQ);
+        for (int i = pw - 1; i < n; i += 3) {
+          const int64_t t = t0 + cl * kScanQ + i;
+          const float* cr = ctrl + t * ld_ctrl;
+          float b[8];
+#pragma unroll
+          for (int j = 0; j < 8; ++j) b[j] = cr[32 * j + lane];
+          const float ain = cr[2 * kN + 3 * H + lane];
+          const float x0 = zx[t * ld_zx + HP + h * kP + lane], x1 = zx[t * ld_zx + HP + h * kP + lane + 32];
+          float sq[8];
+#pragma unroll
+          for (int j = 0; j < 8; ++j) sq[j] = lx::warp_sum(b[j] * b[j]);
+          const float rb = rsqrtf((sq[0] + sq[1] + sq[2] + sq[3]) / kN + eps);
+          const float rc = rsqrtf((sq[4] + sq[5] + sq[6] + sq[7]) / kN + eps);
+#pragma unroll
+          for (int j = 0; j < 4; ++j) {
+            ch.k[i][scan_col(32 * j + lane)] = b[j] * rb * nb[j] + bb[j];
+            ch.q[i][scan_col(32 * j + lane)] = b[j + 4] * rc * nb[j + 4] + bb[j + 4];
+          }
+          ch.u[i][lane] = tanhf(ain) * kPi;
+          ch.v[i][lane] = x0;
+          ch.v[i][lane + 32] = x1;
+          if (lane == 0) {
+            const float dd_dt = cr[2 * kN + h], dd_a = cr[2 * kN + H + h], tr = cr[2 * kN + 2 * H + h];
+            const float dt = softplus_(dd_dt + dt_bias);
+            const float neg = fminf(dd_a, 0.0f), pos = fmaxf(dd_a, 0.0f);
+            const float a = -fmaxf(pos + 1.0f / (1.0f - neg), 1e-4f);
+            const float decay = expf(a * dt);
+            const float sg = sigmoidf_(tr);
+            ch.sc[i] = make_float4(dt, decay, decay * (dt * (1.0f - sg)), dt * sg);
+          }
+        }
+      }
+    }
+    __syncthreads();
+  }
+
+  if (walker) {
+    float* ssm = ssm_st + (slot * H + h) * kP * kN + pp * kN + q * 32;
+#pragma unroll
+    for (int i = 0; i < 32; i += 4) {
+      *reinterpret_cast<float4*>(ssm + i) = make_float4(s[i], s[i + 1], s[i + 2], s[i + 3]);
+      if (pp == 0) *reinterpret_cast<float4*>(k_g + q * 32 + i) = make_float4(kp[i], kp[i + 1], kp[i + 2], kp[i + 3]);
+    }
+    if (q == 0) v_g[pp] = vprev;
+  } else if (pw == 0) {
+    ang_g[lane] = th;
+  }
+}
+
+// The serial form of the scan, for the sequences of a step with fewer than kScanMin tokens (a decode token beside a
+// prefill chunk): one block per (head, sequence) walking the tokens in order with the head's state in registers. It is
+// light enough for several blocks per SM, which a step of many short sequences needs; the pipelined scan above holds an
+// SM per block. The two take disjoint sequences and compute the same bits.
+template <typename OT>
+__global__ void __launch_bounds__(kMambaThreads) mamba3_serial_kernel(const float* __restrict__ zx, int ld_zx,
+    const float* __restrict__ ctrl, int ld_ctrl, lx_m17_mamba prm, float* __restrict__ angle_st,
+    float* __restrict__ ssm_st, float* __restrict__ k_st, float* __restrict__ v_st, lx_m17_step step, void* out, int H,
+    float eps) {
   lx::pdl_trigger();
   lx::pdl_wait();
   const int h = blockIdx.x, seq = blockIdx.y, tid = threadIdx.x;
   const int t0 = step.cu[seq], t1 = step.cu[seq + 1];
-  if (t0 == t1) return;
+  if (t0 == t1 || t1 - t0 >= kScanMin) return;
   const int64_t slot = step.slots[seq];
   const bool fresh = step.has_state[seq] == 0;
   const int pp = tid >> 2, q = tid & 3;
@@ -1431,12 +1634,14 @@ extern "C" int lx_m17_mamba3(const float* zx, int ld_zx, const float* ctrl, int 
       ld_ctrl < 2 * kN + 3 * H + kR || ld_zx < 2 * H * kP)
     return static_cast<int>(hipErrorInvalidValue);
   auto s = static_cast<hipStream_t>(stream);
-  if (out_dtype == LX_BF16)
-    lx::launch_pdl(mamba3_kernel<bf16>, dim3(H, n_seq), dim3(kMambaThreads), 0, s, zx, ld_zx, ctrl, ld_ctrl, *params,
-                   angle, ssm, k, v, *step, out, H, eps);
-  else
-    lx::launch_pdl(mamba3_kernel<float>, dim3(H, n_seq), dim3(kMambaThreads), 0, s, zx, ld_zx, ctrl, ld_ctrl, *params,
-                   angle, ssm, k, v, *step, out, H, eps);
+  // The pipelined scan takes the sequences of kScanMin tokens or more and the serial kernel the others; the second waits
+  // for the first (every block of both waits before it exits), so the launch after them sees both.
+  const auto scan = out_dtype == LX_BF16 ? mamba3_kernel<bf16> : mamba3_kernel<float>;
+  const auto serial = out_dtype == LX_BF16 ? mamba3_serial_kernel<bf16> : mamba3_serial_kernel<float>;
+  lx::launch_pdl(scan, dim3(H, n_seq), dim3(kScanThreads), 0, s, zx, ld_zx, ctrl, ld_ctrl, *params, angle, ssm, k, v,
+                 *step, out, H, eps);
+  lx::launch_pdl(serial, dim3(H, n_seq), dim3(kMambaThreads), 0, s, zx, ld_zx, ctrl, ld_ctrl, *params, angle, ssm, k, v,
+                 *step, out, H, eps);
   return status();
 }
 

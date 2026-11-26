@@ -387,6 +387,43 @@ def test_mamba3_decode(lx):
 
 
 
+def test_mamba3_scan_is_decode(lx):
+    """The scan over whole sequences against the decode kernel stepping them a token at a time: the same outputs and
+    state, bit for bit, across the scan's chunks and partial chunks, fresh sequences beside continuing ones."""
+    if not hasattr(lx.lib, "lx_m17_mamba3_decode"):
+        pytest.skip("the decode Mamba-3 kernel is CUDA's alone")
+    g = torch.Generator(DEVICE).manual_seed(23)
+    ctrl_w = 2 * N + 3 * H + R
+    prm = mamba_params(g)
+    m = Mamba(**{k: ptr(v) for k, v in prm.items()})
+    slots = 5
+    a = [torch.randn(slots, H, R, device=DEVICE, generator=g), torch.randn(slots, H, P, N, device=DEVICE, generator=g),
+         torch.randn(slots, H, N, device=DEVICE, generator=g), torch.randn(slots, H, P, device=DEVICE, generator=g)]
+    b = [t.clone() for t in a]
+    seqs = [(3, 0, 37), (1, 6, 1), (4, 11, 20), (0, 0, 9), (2, 2, 16)]  # (slot, start, tokens)
+    step = StepMeta(seqs)
+    zx = torch.randn(step.T, 2 * H * P, device=DEVICE, generator=g)
+    ctrl = torch.randn(step.T, ctrl_w, device=DEVICE, generator=g)
+    oa = torch.empty(step.T, H * P, device=DEVICE)
+    lx("m17_mamba3", zx, 2 * H * P, ctrl, ctrl_w, ctypes.byref(m), *a, ctypes.byref(step.s), len(seqs), oa, F32, H,
+       1e-5)
+    cu = [0]
+    for _, _, n in seqs:
+        cu.append(cu[-1] + n)
+    ob = torch.empty_like(oa)
+    for k in range(max(n for _, _, n in seqs)):
+        live = [i for i, (_, _, n) in enumerate(seqs) if n > k]
+        rows = torch.tensor([cu[i] + k for i in live], device=DEVICE)
+        one = StepMeta([(seqs[i][0], seqs[i][1] + k, 1) for i in live])
+        o = torch.empty(len(live), H * P, device=DEVICE)
+        lx("m17_mamba3_decode", zx[rows].contiguous(), 2 * H * P, ctrl[rows].contiguous(), ctrl_w, ctypes.byref(m), *b,
+           ctypes.byref(one.s), len(live), o, F32, H, 1e-5)
+        ob[rows] = o
+    assert torch.equal(oa, ob), f"the outputs differ: {(oa - ob).abs().max().item()}"
+    for x, y in zip(a, b):
+        assert torch.equal(x, y), f"the state differs: {(x - y).abs().max().item()}"
+
+
 # ---- attention ---------------------------------------------------------------------------------
 
 
