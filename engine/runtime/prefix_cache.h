@@ -2,7 +2,9 @@
 // Metis keeps a recurrent Mamba state, which cannot be cut back to an earlier length, so a prefix
 // is reusable only as a whole snapshot taken at exactly that length. The cache keeps snapshots in
 // device memory up to a byte budget, spilling the least recently used to pinned host memory up to
-// a second budget, and dropping them past that. Used on the engine thread only.
+// a second budget, and dropping them past that. The ends of system turns go last: a conversation
+// moves past its own opening at once and never uses it again, but every new conversation with the
+// same instructions and tools starts there. Used on the engine thread only.
 //
 // Where the snapshots are taken is decided per prompt (prompt_cuts, snapshot_points): a prompt is read in steps that
 // end on its cuts, and every cut depends only on the tokens before it, so a snapshot at a cut is exactly what a cold
@@ -67,6 +69,9 @@ class PrefixCache {
   };
   bool next_unsaved(Unsaved& out) const;
   void mark_saved(uint64_t id);
+  // Called with a snapshot that wants a place on disk and has none yet, just before the budget drops it: requests that
+  // come back to back leave the engine no idle moment to write it, and it would be gone.
+  void on_drop(std::function<void(const Unsaved&)> save) { on_drop_ = std::move(save); }
 
   size_t device_used() const { return device_used_; }
   size_t host_used() const { return host_used_; }
@@ -90,6 +95,7 @@ class PrefixCache {
   void drop(std::list<Entry>::iterator it);
   void free_host(void* p);
 
+  std::function<void(const Unsaved&)> on_drop_;
   size_t device_budget_, host_budget_;
   size_t device_used_ = 0, host_used_ = 0;
   void* stream_;

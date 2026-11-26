@@ -212,6 +212,36 @@ TEST_CASE("the cache says which snapshots want the disk") {
   CHECK(u.tokens->size() == 700);
 }
 
+TEST_CASE("an opening turn is dropped last, and a snapshot meant for disk is handed over before it is dropped") {
+  if (!have_backend()) {
+    MESSAGE("no backend to allocate from: skipped");
+    return;
+  }
+  PrefixCache cache(3 * 1024, 0, nullptr);  // room for three, no host memory to spill to
+  const std::vector<int32_t> t = prompt(4096);
+  const auto fill = [](void*) {};
+  std::vector<size_t> handed;
+  cache.on_drop([&](const PrefixCache::Unsaved& u) { handed.push_back(u.tokens->size()); });
+  PrefixCache::Kind opening;
+  opening.persist = true;
+  opening.opening = true;
+  PrefixCache::Kind pickup;
+  pickup.persist = true;
+  CHECK(cache.store(t, 1000, 1024, fill, opening));  // the oldest, and never used again
+  CHECK(cache.store(t, 2000, 1024, fill, pickup));
+  CHECK(cache.store(t, 3000, 1024, fill));           // memory only
+  CHECK(cache.store(t, 3500, 1024, fill, pickup));   // drops 2000, not the opening
+  PrefixCache::Hit hit;
+  CHECK(cache.find(t, 1500, hit));
+  CHECK(hit.length == 1000);
+  REQUIRE(cache.find(t, 2500, hit));
+  CHECK(hit.length == 1000);  // 2000 is gone
+  REQUIRE(handed.size() == 1);
+  CHECK(handed[0] == 2000);                          // unsaved and meant for disk: handed over first
+  CHECK(cache.store(t, 3600, 1024, fill));           // drops 3000, which wanted no disk
+  CHECK(handed.size() == 1);
+}
+
 TEST_CASE("the store on disk keeps snapshots across instances, by layout, and finds the longest prefix") {
   const auto dir = fresh_dir("store");
   const std::vector<int32_t> t = prompt(3000);

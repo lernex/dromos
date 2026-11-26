@@ -134,14 +134,16 @@ void PrefixCache::make_room(size_t bytes, bool for_device) {
     const size_t used = for_device ? device_used_ : host_used_;
     const size_t budget = for_device ? device_budget_ : host_budget_;
     if (used + bytes <= budget) return;
+    // The least recently used of this memory's entries, an opening turn only when nothing else is left.
     auto victim = entries_.end();
-    for (auto it = entries_.end(); it != entries_.begin();) {
-      --it;
-      if (it->on_host() == !for_device) {  // device entries when freeing the device budget
+    for (int pass = 0; pass < 2 && victim == entries_.end(); ++pass)
+      for (auto it = entries_.end(); it != entries_.begin();) {
+        --it;
+        if (it->on_host() != !for_device) continue;  // device entries when freeing the device budget
+        if (pass == 0 && it->kind.opening) continue;
         victim = it;
         break;
       }
-    }
     if (victim == entries_.end()) return;  // nothing left to give up; the caller checks the budget
     if (for_device) spill_or_drop(victim);
     else drop(victim);
@@ -171,6 +173,20 @@ void PrefixCache::spill_or_drop(std::list<Entry>::iterator it) {
 }
 
 void PrefixCache::drop(std::list<Entry>::iterator it) {
+  if (!it->saved && on_drop_) {
+    Unsaved u;
+    u.id = it->id;
+    u.tokens = &it->tokens;
+    u.data = it->on_host() ? it->host : it->device.data();
+    u.on_host = it->on_host();
+    u.opening = it->kind.opening;
+    u.bytes = it->bytes;
+    try {
+      on_drop_(u);
+    } catch (const std::exception&) {
+      // kept in memory only, as it would have been without a store
+    }
+  }
   if (it->on_host()) host_used_ -= it->bytes;
   else device_used_ -= it->bytes;
   if (it->host) lx_rt_host_free(it->host);

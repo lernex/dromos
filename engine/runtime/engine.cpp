@@ -224,6 +224,8 @@ struct Engine::Impl {
       } catch (const std::exception& e) {
         std::fprintf(stderr, "dromos: prompts already read are kept in memory only: %s\n", e.what());
       }
+      // A snapshot the budget drops before an idle moment wrote it goes to disk on its way out.
+      if (disk) cache->on_drop([this](const PrefixCache::Unsaved& u) { save_to_disk(u); });
     }
 
     const size_t slots = static_cast<size_t>(max_slots);
@@ -309,6 +311,7 @@ struct Engine::Impl {
   void finish_prefill(const std::shared_ptr<Sequence>& s);
   bool flush_due() const;
   void flush_one();
+  void save_to_disk(const PrefixCache::Unsaved& u);
   void flush_all();
 
   lx::MetisConfig config;
@@ -1305,21 +1308,19 @@ void Engine::Impl::flush_one() {
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
     return;
   }
+  save_to_disk(u);
+  cache->mark_saved(u.id);
+}
+
+// A host copy of a snapshot's state, which the store's thread writes out.
+void Engine::Impl::save_to_disk(const PrefixCache::Unsaved& u) {
   const int length = static_cast<int>(u.tokens->size());
-  const uint64_t id = u.id;
-  if (disk->has(*u.tokens, length)) {
-    cache->mark_saved(id);
-    return;
-  }
+  if (disk->has(*u.tokens, length)) return;
   std::shared_ptr<void> host(std::malloc(u.bytes), std::free);
-  if (!host) {
-    cache->mark_saved(id);  // no room for the copy: memory only
-    return;
-  }
+  if (!host) return;  // no room for the copy: memory only
   check(lx_rt_copy(host.get(), u.data, static_cast<int64_t>(u.bytes), LX_COPY_DEFAULT, stream), "copy of a snapshot to disk");
   check(lx_rt_stream_sync(stream), "copy of a snapshot to disk");
   disk->write(*u.tokens, length, std::move(host), u.bytes, /*supersede=*/!u.opening);
-  cache->mark_saved(id);
   std::lock_guard<std::mutex> lock(mu);
   stats.prefix_disk_writes += 1;
 }
