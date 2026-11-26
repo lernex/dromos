@@ -299,18 +299,24 @@ LX_API int lx_m17_mamba3(const float* zx, int ld_zx, const float* ctrl, int ld_c
 
 // Compressed attention (HCA: one key per 128 tokens; CSA: one per 4, two series, and the indexer's keys).
 // The projections of a token sit in one f32 row of `proj` [T, ld]: q_down [0, 512) | window_kv [512, 768) |
-// compress [768, 768 + C) | (CSA) indexer_kv [768 + C, 768 + C + 256), with C = 512 (HCA) or 1024 (CSA).
+// compress [768, 768 + C) | (CSA) indexer_kv [768 + C, 768 + C + 256), with C = 512 (HCA) or 1024 (CSA); a CSA row
+// that selects past the base context goes on with the indexer's query: indexer_q_proj(q_lat) [2048, 3072) (16 heads
+// of 64) and indexer_head_weights(x) [3072, 3088) (16 logits), both as the products give them (f32; the kernels round
+// them to bf16, as the reference's bf16 projections do).
 //
 // lx_m17_attn_prep: q_lat[t] = rmsnorm(q_down) * q_norm (bf16 [T, 512]); key[t] = rmsnorm(window_kv) * kv_norm
 // (bf16 [T, 256], unroped).
 LX_API int lx_m17_attn_prep(const float* proj, int ld, const void* q_norm, const void* kv_norm, float eps,
                             void* q_lat, void* key, int T, void* stream);
 
-// The cache of one attention layer and pass, per slot (all bf16 but the raw rows):
+// The cache of one attention layer and pass, per slot (all bf16 but the raw rows and the entry):
 //   window [slots, 128, 256]  the last 128 positions' normalized unroped keys, at position % 128
 //   raw    [slots, ring, RW]  the last `ring` positions' compress (and indexer) rows, f32, at position % ring
 //   blocks [slots, cap, 256]  every completed block's normalized unroped key
 //   index  [slots, cap, 64]   CSA: every completed block's normalized unroped indexer key (or null)
+//   entry  [slots, 1040]      CSA past the base context: the indexer query row (proj columns [2048, 3088), f32) of
+//                             the slot's last selection group's first token, which a later step's first tokens
+//                             select with (or null: nothing selects)
 typedef struct {
   void* window;
   float* raw;
@@ -322,6 +328,7 @@ typedef struct {
   const void* kv_norm;     // bf16 [256]
   const void* idx_bias;    // CSA: bf16 [2, 4, 64]
   const void* idx_norm;    // CSA: bf16 [64]
+  float* entry;            // CSA: f32 [slots, 1040], or null
 } lx_m17_cache;
 
 // Pools every block a sequence completes in this step into cache->blocks (and ->index), from the step's compress rows
@@ -329,6 +336,26 @@ typedef struct {
 // (T / ratio + 1 always does).
 LX_API int lx_m17_attn_pool(const float* proj, int ld, const lx_m17_cache* cache, const lx_m17_step* step, int n_seq,
                             int max_blocks, float eps, void* stream);
+
+// CSA's block selection past the base context (docs/METIS17.md, "Past the base context"). For a sequence whose end
+// in this step is past 4096 positions, the step's tokens go in selection groups of 16 positions; a group's first
+// position e (its entry, a multiple of 16, in this step or an earlier one) sees the blocks b < e / 4. When there are
+// at most top_k of them, its row is 0, 1, .. then -1; else the top_k blocks of the highest indexer score, a tie going
+// to the later block, in ascending order:
+//   score(b) = sum over the 16 heads h of relu((q_h . k_b) * softplus(w_h) / 8)
+//   q_h  = the entry's indexer query head h (bf16), roped over its 64 dims at e with YaRN for the step's end, cos and
+//          sin rounded to bf16, the result rounded to bf16; w_h its head-weight logit (bf16)
+//   k_b  = index[b] roped over its 64 dims at b with YaRN for ceil(end / 4) blocks, in bf16 arithmetic (cos, sin,
+//          every product and sum rounded to bf16), as the reference ropes it
+// The entry's row is proj's (columns [2048, 3088)) when it is in this step, else cache->entry's. Every token of the
+// group in this step gets the group's row of selected (int32 [T, top_k]); rows of tokens whose sequence ends at or
+// before 4096 positions are left as they are (the attention does not read them). Each output is one thread's, and a
+// row depends only on its own sequence. scores is scratch, f32 [(T / 16 + 2 * n_seq) * cap]: group j of sequence s
+// scores into row sum_{s' < s} G(s') + j, G(s) = (end_s - 1) / 16 - start_s / 16 + 1 (as many as a group with more
+// than top_k blocks has; tests read them). top_k <= 2048.
+LX_API int lx_m17_index_select(const float* proj, int ld, const lx_m17_cache* cache, const float* rope, int top_k,
+                               const lx_m17_step* step, int n_seq, int32_t* selected, float* scores, int T,
+                               void* stream);
 
 // Attention of every token over its window (positions p - 127 .. p, the step's own keys and the window ring), the
 // compressed blocks it may see, and a learned sink logit per head, in one softmax per head (keys are the values):
@@ -345,7 +372,8 @@ LX_API int lx_m17_attention(const float* qfull, const void* q_head_norm, float e
                             void* stream);
 
 // After the attention: each sequence's last 128 keys into the window ring and its last `ring` compress rows into the
-// raw ring.
+// raw ring; with cache->entry, the indexer query row of the sequence's last selection group's first token (position
+// 16 * ((end - 1) / 16)) when this step has it.
 LX_API int lx_m17_attn_store(const float* proj, int ld, const void* key, const lx_m17_cache* cache,
                              const lx_m17_step* step, int T, void* stream);
 

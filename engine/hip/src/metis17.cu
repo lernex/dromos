@@ -9,6 +9,7 @@
 // asks of every decode kernel.
 #include "lx_hip.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 
@@ -606,7 +607,8 @@ __global__ void __launch_bounds__(kAttnThreads) attention_kernel(const float* __
 }
 
 // The rings after the step: a token among its sequence's last 128 writes its key to the window ring, and one among the
-// last `ring` writes its compress row to the raw ring.
+// last `ring` writes its compress row to the raw ring. The first token of the sequence's last selection group writes
+// its indexer query row to the entry.
 __global__ void attn_store_kernel(const float* __restrict__ proj, int ld, const bf16* __restrict__ key, lx_m17_cache c,
                                   lx_m17_step step) {
   lx::pdl_trigger();
@@ -621,6 +623,226 @@ __global__ void attn_store_kernel(const float* __restrict__ proj, int ld, const 
     float* dst = c.raw + (slot * c.ring + p % c.ring) * c.raw_width;
     const float* src = proj + static_cast<int64_t>(t) * ld + 768;
     for (int i = tid; i < c.raw_width; i += blockDim.x) dst[i] = src[i];
+  }
+  if (c.entry && p == (end - 1) / 16 * 16) {
+    float* dst = c.entry + slot * 1040;
+    const float* src = proj + static_cast<int64_t>(t) * ld + 2048;
+    for (int i = tid; i < 1040; i += blockDim.x) dst[i] = src[i];
+  }
+}
+
+// ---- CSA's indexer ---------------------------------------------------------------------------------------------------
+
+constexpr int kStride = 16;      // tokens of a selection group
+constexpr int kIdxQ = 2048;      // the indexer query's columns in a projection row: 16 heads of 64, then 16 logits
+constexpr int kEntry = 1040;
+constexpr int kScoreThreads = 256;
+constexpr int kPickThreads = 1024;
+constexpr int kMaxTopK = 2048;
+
+// Selection group `row` of the step: its sequence and its first position, or seq = -1 past the last group. A sequence
+// of n tokens from `start` has the groups start / 16 .. (start + n - 1) / 16, in order, after those of the sequences
+// before it.
+__device__ __forceinline__ void index_group(const lx_m17_step& step, int n_seq, int row, int& seq, int& entry) {
+  seq = -1;
+  entry = 0;
+  int base = 0;
+  for (int s = 0; s < n_seq; ++s) {
+    const int n = step.cu[s + 1] - step.cu[s];
+    if (n <= 0) continue;
+    const int st = step.start[s];
+    const int g = (st + n - 1) / kStride - st / kStride + 1;
+    if (row < base + g) {
+      seq = s;
+      entry = (st / kStride + row - base) * kStride;
+      return;
+    }
+    base += g;
+  }
+}
+
+// Scores of every block a group may select from, one thread per block: the group's roped query in shared memory, each
+// thread ropes its block's key as the reference does (bf16 arithmetic) and sums the 16 heads' ReLUs in order.
+__global__ void __launch_bounds__(kScoreThreads) index_score_kernel(const float* __restrict__ proj, int ld,
+                                                                    lx_m17_cache c, const float* __restrict__ rope,
+                                                                    int top_k, lx_m17_step step, int n_seq,
+                                                                    float* __restrict__ scores) {
+  lx::pdl_trigger();
+  lx::pdl_wait();
+  int seq, entry;
+  index_group(step, n_seq, blockIdx.x, seq, entry);
+  if (seq < 0) return;
+  const int st = step.start[seq], t0 = step.cu[seq], end = st + (step.cu[seq + 1] - t0);
+  const int nb = min(entry / 4, c.cap);
+  if (end <= kBase || nb <= top_k) return;
+  __shared__ __align__(16) float q[16 * 64];
+  __shared__ float w[16], fk[32], msk;
+  const int64_t slot = step.slots[seq];
+  const float* src = entry >= st ? proj + static_cast<int64_t>(t0 + entry - st) * ld + kIdxQ : c.entry + slot * kEntry;
+  for (int idx = threadIdx.x; idx < 16 * 32; idx += blockDim.x) {
+    const int h = idx >> 5, i = idx & 31;
+    float f, ms, sn, cs;
+    yarn(rope, end, i, f, ms);
+    sincosf(static_cast<float>(entry) * f, &sn, &cs);
+    cs = round_bf16(cs * ms);
+    sn = round_bf16(sn * ms);
+    const float x1 = round_bf16(src[h * 64 + i]), x2 = round_bf16(src[h * 64 + 32 + i]);
+    q[h * 64 + i] = round_bf16(x1 * cs - x2 * sn);
+    q[h * 64 + 32 + i] = round_bf16(x2 * cs + x1 * sn);
+  }
+  if (threadIdx.x < 16) w[threadIdx.x] = softplus_(round_bf16(src[1024 + threadIdx.x])) * 0.125f;
+  if (threadIdx.x < 32) {
+    float f, ms;
+    yarn(rope, (end + 3) / 4, threadIdx.x, f, ms);
+    fk[threadIdx.x] = f;
+    if (threadIdx.x == 0) msk = ms;
+  }
+  __syncthreads();
+  float* out = scores + static_cast<int64_t>(blockIdx.x) * c.cap;
+  const bf16* keys = static_cast<const bf16*>(c.index) + slot * c.cap * 64;
+  for (int b = blockIdx.y * blockDim.x + threadIdx.x; b < nb; b += gridDim.y * blockDim.x) {
+    float k[64];
+    const uint4* kp = reinterpret_cast<const uint4*>(keys + static_cast<int64_t>(b) * 64);
+#pragma unroll
+    for (int v = 0; v < 8; ++v) {
+      const uint4 u = kp[v];
+      const uint32_t words[4] = {u.x, u.y, u.z, u.w};
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        k[8 * v + 2 * j] = __uint_as_float(words[j] << 16);
+        k[8 * v + 2 * j + 1] = __uint_as_float(words[j] & 0xffff0000u);
+      }
+    }
+#pragma unroll
+    for (int i = 0; i < 32; ++i) {
+      float sn, cs;
+      sincosf(static_cast<float>(b) * fk[i], &sn, &cs);
+      cs = round_bf16(cs * msk);
+      sn = round_bf16(sn * msk);
+      const float x1 = k[i], x2 = k[32 + i];
+      k[i] = round_bf16(round_bf16(x1 * cs) - round_bf16(x2 * sn));
+      k[32 + i] = round_bf16(round_bf16(x2 * cs) + round_bf16(x1 * sn));
+    }
+    float s = 0.0f;
+#pragma unroll
+    for (int h = 0; h < 16; ++h) {
+      float d = 0.0f;
+#pragma unroll
+      for (int i = 0; i < 64; i += 4) {
+        const float4 qv = *reinterpret_cast<const float4*>(&q[h * 64 + i]);
+        d = fmaf(qv.x, k[i], d);
+        d = fmaf(qv.y, k[i + 1], d);
+        d = fmaf(qv.z, k[i + 2], d);
+        d = fmaf(qv.w, k[i + 3], d);
+      }
+      const float v = d * w[h];
+      s += v > 0.0f ? v : 0.0f;
+    }
+    out[b] = s;
+  }
+}
+
+// Inclusive prefix sum of v over the block (whole warps), and the block's total.
+__device__ __forceinline__ int block_scan(int v, int* warp_tot, int& total) {
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, nwarps = blockDim.x >> 5;
+  int x = v;
+#pragma unroll
+  for (int o = 1; o < 32; o <<= 1) {
+    const int y = lx_shfl_up_sync(0xffffffffu, x, o);
+    if (lane >= o) x += y;
+  }
+  if (lane == 31) warp_tot[warp] = x;
+  __syncthreads();
+  if (warp == 0) {
+    int y0 = lane < nwarps ? warp_tot[lane] : 0;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+      const int y = lx_shfl_up_sync(0xffffffffu, y0, o);
+      if (lane >= o) y0 += y;
+    }
+    warp_tot[lane] = y0;
+  }
+  __syncthreads();
+  const int before = warp > 0 ? warp_tot[warp - 1] : 0;
+  total = warp_tot[nwarps - 1];
+  __syncthreads();
+  return before + x;
+}
+
+// A group's selection, one block per group: the top_k by a radix select on the scores' bits (non-negative floats order
+// as their bits do), the threshold's ties taken from the latest blocks, then the blocks in ascending order, written to
+// every token of the group in the step.
+__global__ void __launch_bounds__(kPickThreads) index_pick_kernel(lx_m17_cache c, int top_k, lx_m17_step step, int n_seq,
+                                                                  const float* __restrict__ scores,
+                                                                  int32_t* __restrict__ selected) {
+  lx::pdl_trigger();
+  lx::pdl_wait();
+  __shared__ int list[kMaxTopK];
+  __shared__ unsigned hist[256];
+  __shared__ int warp_tot[32];
+  __shared__ unsigned s_digit, s_above, s_count;
+  int seq, entry;
+  index_group(step, n_seq, blockIdx.x, seq, entry);
+  if (seq < 0) return;
+  const int st = step.start[seq], t0 = step.cu[seq], end = st + (step.cu[seq + 1] - t0);
+  if (end <= kBase) return;
+  const int nb = min(entry / 4, c.cap);
+  const int tid = threadIdx.x;
+  if (nb <= top_k) {
+    for (int i = tid; i < top_k; i += blockDim.x) list[i] = i < nb ? i : -1;
+  } else {
+    const unsigned* bits = reinterpret_cast<const unsigned*>(scores + static_cast<int64_t>(blockIdx.x) * c.cap);
+    unsigned prefix = 0, mask = 0, ties = 0;
+    int need = top_k;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+      for (int i = tid; i < 256; i += blockDim.x) hist[i] = 0;
+      __syncthreads();
+      for (int b = tid; b < nb; b += blockDim.x) {
+        const unsigned u = bits[b];
+        if ((u & mask) == prefix) atomicAdd(&hist[(u >> shift) & 255u], 1u);
+      }
+      __syncthreads();
+      if (tid == 0) {
+        unsigned cum = 0;
+        for (int d = 255; d >= 0; --d) {
+          const unsigned n = hist[d];
+          if (cum + n >= static_cast<unsigned>(need)) {
+            s_digit = static_cast<unsigned>(d);
+            s_above = cum;
+            s_count = n;
+            break;
+          }
+          cum += n;
+        }
+      }
+      __syncthreads();
+      need -= static_cast<int>(s_above);
+      prefix |= s_digit << shift;
+      mask |= 255u << shift;
+      ties = s_count;
+      __syncthreads();
+    }
+    // `prefix` is the top_k-th score; `need` of its `ties` blocks are taken, the latest ones.
+    const int skip = static_cast<int>(ties) - need;
+    int taken = 0, ties_seen = 0;
+    for (int base = 0; base < nb; base += blockDim.x) {
+      const int b = base + tid;
+      const unsigned u = b < nb ? bits[b] : 0u;
+      const bool tie = b < nb && u == prefix;
+      int tie_total, sel_total;
+      const int tie_incl = block_scan(tie ? 1 : 0, warp_tot, tie_total);
+      const bool sel = (b < nb && u > prefix) || (tie && ties_seen + tie_incl > skip);
+      const int sel_incl = block_scan(sel ? 1 : 0, warp_tot, sel_total);
+      if (sel) list[taken + sel_incl - 1] = b;
+      taken += sel_total;
+      ties_seen += tie_total;
+    }
+  }
+  __syncthreads();
+  const int p_hi = min(entry + kStride, end);
+  for (int p = max(entry, st); p < p_hi; ++p) {
+    int32_t* row = selected + static_cast<int64_t>(t0 + p - st) * top_k;
+    for (int i = tid; i < top_k; i += blockDim.x) row[i] = list[i];
   }
 }
 
@@ -832,6 +1054,32 @@ extern "C" int lx_m17_attn_store(const float* proj, int ld, const void* key, con
   if (!proj || !key || !cache || !step) return static_cast<int>(hipErrorInvalidValue);
   lx::launch_pdl(attn_store_kernel, dim3(T), dim3(256), 0, static_cast<hipStream_t>(stream), proj, ld,
                  static_cast<const bf16*>(key), *cache, *step);
+  return status();
+}
+
+extern "C" int lx_m17_index_select(const float* proj, int ld, const lx_m17_cache* cache, const float* rope, int top_k,
+                                   const lx_m17_step* step, int n_seq, int32_t* selected, float* scores, int T,
+                                   void* stream) {
+  if (T <= 0 || n_seq <= 0) return 0;
+  if (!proj || ld < kIdxQ + kEntry || !cache || cache->ratio != 4 || !cache->index || !cache->entry || !rope || !step ||
+      !selected || !scores || top_k < 1 || top_k > kMaxTopK)
+    return static_cast<int>(hipErrorInvalidValue);
+  static int sms = 0;
+  if (sms == 0) {
+    int dev = 0;
+    hipGetDevice(&dev);
+    if (hipDeviceGetAttribute(&sms, hipDeviceAttributeMultiprocessorCount, dev) != hipSuccess || sms <= 0) sms = 64;
+  }
+  auto s = static_cast<hipStream_t>(stream);
+  // Groups of a step: T / 16 + 2 per sequence bounds them. The blocks of a group are scored by `ys` blocks, enough
+  // together to fill the GPU when the step has few groups (decode).
+  const int rows = T / kStride + 2 * n_seq;
+  const int chunks = (cache->cap + kScoreThreads - 1) / kScoreThreads;
+  const int ys = std::max(1, std::min(chunks, (4 * sms + rows - 1) / rows));
+  lx::launch_pdl(index_score_kernel, dim3(rows, ys), dim3(kScoreThreads), 0, s, proj, ld, *cache, rope, top_k, *step,
+                 n_seq, scores);
+  lx::launch_pdl(index_pick_kernel, dim3(rows), dim3(kPickThreads), 0, s, *cache, top_k, *step, n_seq,
+                 static_cast<const float*>(scores), selected);
   return status();
 }
 
