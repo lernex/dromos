@@ -4,6 +4,7 @@
 // The weights load in the folder's format or the one --weights names (cli/common.h, load_weights).
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <nlohmann/json.hpp>
 #include <stdexcept>
@@ -40,10 +41,15 @@ int cmd_prefill(int argc, char** argv) {
     for (int i = 0; i < T; ++i) tokens[i] = text[i % text.size()];
 
     const lx::MetisConfig config = lx::load_config(dir);
+    // The prompt goes through in steps as the engine's plan takes it: one step on Metis-1.6, steps of 512 tokens on
+    // Metis-1.7 (its plan's step, which pass 0's saved streams size). LX_PREFILL_CHUNK sets another.
+    int chunk = config.metis17 ? 512 : T;
+    if (const char* e = std::getenv("LX_PREFILL_CHUNK"); e && *e) chunk = std::max(1, std::atoi(e));
+    chunk = std::min(chunk, T);
     const lx::cli::LoadedWeights loaded = lx::cli::load_weights(dir, config, format);
     std::fprintf(stderr, "%s\n", loaded.description.c_str());
     const std::unique_ptr<lx::Model> owned =
-        lx::make_model(dir, config, *loaded.weights, loaded.formats, 1, std::max(4096, T), T, nullptr, false);
+        lx::make_model(dir, config, *loaded.weights, loaded.formats, 1, std::max(4096, T), chunk, nullptr, false);
     lx::Model& model = *owned;
     float* d_logits = nullptr;
     const int64_t logit_bytes = static_cast<int64_t>(sizeof(float) * config.vocab_size);
@@ -58,9 +64,12 @@ int cmd_prefill(int argc, char** argv) {
     std::vector<float> ms;
     for (int r = 0; r <= runs; ++r) {
       model.reset_slot(0);
-      lx::StepBatch step{tokens, {0, T}, {0}};
       lx_rt_event_record(e0, stream);
-      model.forward(step, d_logits, false, stream);
+      for (int at = 0; at < T; at += chunk) {
+        const int n = std::min(chunk, T - at);
+        lx::StepBatch step{std::vector<int32_t>(tokens.begin() + at, tokens.begin() + at + n), {0, n}, {0}};
+        model.forward(step, d_logits, false, stream);
+      }
       lx_rt_event_record(e1, stream);
       lx_rt_event_sync(e1);
       float t = 0;
@@ -71,7 +80,8 @@ int cmd_prefill(int argc, char** argv) {
       throw std::runtime_error(std::string(lx_rt_error_string(err)) + " during the run");
     std::sort(ms.begin(), ms.end());
     const float med = ms[ms.size() / 2];
-    std::printf("prefill %d tokens: %.1f ms median of %d (min %.1f), %.0f tok/s\n", T, med, runs, ms.front(), T / (med / 1e3));
+    std::printf("prefill %d tokens in steps of %d: %.1f ms median of %d (min %.1f), %.0f tok/s\n", T, chunk, med, runs,
+                ms.front(), T / (med / 1e3));
     lx_rt_free(d_logits);
   } catch (const std::exception& e) {
     std::fprintf(stderr, "error: %s\n", e.what());
