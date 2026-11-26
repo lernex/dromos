@@ -355,9 +355,10 @@ LX_API int lx_m17_attn_store(const float* proj, int ld, const void* key, const l
 //   slots > top_k (null slots): ids = the top `slots` by score; a slot is real when score - sigmoid(null logit) >
 //   null_bias; weights = sig * real / (sum(sig * real) + (slots - n_real) * sigmoid(null logit)); a null slot's id
 //   is -1 (its expert is skipped) and its weight 0.
-// ids int32 [T, slots]; weights f32 [T, slots]. slots <= 16.
+// ids int32 [T, width]; weights f32 [T, width]; slots <= width <= 16. Columns from `slots` on are null slots too (-1, 0):
+// the offload runtime reads both passes 16 wide.
 LX_API int lx_m17_route(const float* logits, int ld, const float* bias, int32_t* ids, float* weights, int T, int E,
-                        int slots, int top_k, float null_bias, void* stream);
+                        int slots, int top_k, int width, float null_bias, void* stream);
 
 // The n-gram memory's gate, in place on the mixer input h (h_dtype [T, D]); kv f32 [T, ld_kv], k = [0, D), v = [D, 2D):
 //   h += sigmoid(dot(rmsnorm(h) * qw, rmsnorm(k) * kw) / sqrt(D)) * v

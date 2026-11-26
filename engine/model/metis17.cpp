@@ -256,7 +256,7 @@ Proj from_weight(Impl& m, const lx_weight& w, const std::string& unit, int64_t N
   p.N = static_cast<int>(N);
   p.K = static_cast<int>(K);
   if (bf16x_copy_made(m.formats, unit) && w.type == LX_W_BF16 && bf16x_smaller(K)) p.x16 = encode_bf16x(m, w.data, N, K);
-  if (w.type == LX_W_BF16X) m.unpack_bytes = std::max(m.unpack_bytes, static_cast<size_t>(N) * K * 2);
+  if (w.type == LX_W_BF16X) m.unpack_bytes = std::max(m.unpack_bytes, static_cast<size_t>(N * K * 2));
   m.cast_capacity = std::max(m.cast_capacity, static_cast<size_t>(K));
   return p;
 }

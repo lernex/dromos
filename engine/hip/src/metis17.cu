@@ -633,7 +633,7 @@ constexpr int kPerLane = 16;  // E <= 512
 // One warp per token.
 __global__ void route_kernel(const float* __restrict__ logits, int ld, const float* __restrict__ bias,
                              int32_t* __restrict__ ids, float* __restrict__ weights, int T, int E, int slots,
-                             int top_k, float null_bias) {
+                             int top_k, int width, float null_bias) {
   lx::pdl_trigger();
   lx::pdl_wait();
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -700,8 +700,12 @@ __global__ void route_kernel(const float* __restrict__ logits, int ld, const flo
     if (has_null) sum += static_cast<float>(slots - n_real) * null_sig;
     sum = fmaxf(sum, 1e-9f);
     for (int k = 0; k < slots; ++k) {
-      ids[static_cast<int64_t>(t) * slots + k] = real[k] ? pick[k] : -1;
-      weights[static_cast<int64_t>(t) * slots + k] = real[k] ? pick_sig[k] / sum : 0.0f;
+      ids[static_cast<int64_t>(t) * width + k] = real[k] ? pick[k] : -1;
+      weights[static_cast<int64_t>(t) * width + k] = real[k] ? pick_sig[k] / sum : 0.0f;
+    }
+    for (int k = slots; k < width; ++k) {
+      ids[static_cast<int64_t>(t) * width + k] = -1;
+      weights[static_cast<int64_t>(t) * width + k] = 0.0f;
     }
   }
 }
@@ -832,13 +836,13 @@ extern "C" int lx_m17_attn_store(const float* proj, int ld, const void* key, con
 }
 
 extern "C" int lx_m17_route(const float* logits, int ld, const float* bias, int32_t* ids, float* weights, int T, int E,
-                            int slots, int top_k, float null_bias, void* stream) {
+                            int slots, int top_k, int width, float null_bias, void* stream) {
   if (T <= 0) return 0;
-  if (!logits || !bias || !ids || !weights || E <= 0 || E > 32 * kPerLane || slots < top_k || slots > kMaxSlots ||
-      top_k < 1 || ld < E + (slots > top_k ? 1 : 0))
+  if (!logits || !bias || !ids || !weights || E <= 0 || E > 32 * kPerLane || slots < top_k || width < slots ||
+      width > kMaxSlots || top_k < 1 || ld < E + (slots > top_k ? 1 : 0))
     return static_cast<int>(hipErrorInvalidValue);
   lx::launch_pdl(route_kernel, dim3((T + kRouteWarps - 1) / kRouteWarps), dim3(kRouteWarps * 32), 0,
-                 static_cast<hipStream_t>(stream), logits, ld, bias, ids, weights, T, E, slots, top_k, null_bias);
+                 static_cast<hipStream_t>(stream), logits, ld, bias, ids, weights, T, E, slots, top_k, width, null_bias);
   return status();
 }
 
