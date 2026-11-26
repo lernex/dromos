@@ -178,6 +178,62 @@ __global__ void __launch_bounds__(kThreads) moe_gate_up_kernel(const bf16* __res
   }
 }
 
+// Stage 1 with R rows per warp, for rows of at most C steps: warp w of block b holds rows
+// (b % blocks_per_pair) * kWarps * R + r * kWarps + w (r < R) of pair b / blocks_per_pair. Each row is
+// moe_gate_up_kernel's arithmetic, its steps consumed in order into the same two sums, so the outputs keep their bits;
+// every row's words are requested before the first row is consumed. At a few tokens the warp-per-row kernel was bound
+// by how fast its blocks launched (each did one load per lane), not by memory: R rows per warp is R times fewer blocks
+// and R times the loads in flight per warp.
+template <int F, int R, int C>
+__global__ void __launch_bounds__(kThreads) moe_gate_up_rows_kernel(const bf16* __restrict__ latent,
+                                                                   const int32_t* __restrict__ ids,
+                                                                   const lx_weight gate_up, bf16* __restrict__ inter,
+                                                                   int L, int I, int top_k, int blocks_per_pair) {
+  constexpr int kV = kVal<F>;
+  lx::pdl_wait();
+  lx::pdl_trigger();
+  const int p = blockIdx.x / blocks_per_pair;
+  const int i0 = (blockIdx.x % blocks_per_pair) * kWarps * R + (threadIdx.x >> 5);
+  if (i0 >= I) return;  // whole warps
+  const int lane = threadIdx.x & 31;
+  const int e = ids[p];
+  if (e < 0) return;
+  const lx_weight w = lx::expert_slice(gate_up, e, 2 * I, L);
+  const bf16* x = latent + static_cast<int64_t>(p / top_k) * L;
+  const int64_t lane_k = static_cast<int64_t>(lane) * kV, stride = 32 * kV;
+  const int count = lane_k < L ? static_cast<int>((L - lane_k + stride - 1) / stride) : 0;  // <= C
+  GateUpStep<F> ring[R][C];
+  float sg[R], su[R];
+  static_for<R>([&](auto r) {
+    const int64_t i = i0 + r * kWarps;
+    sg[r] = su[r] = 0.0f;
+    if (i < I) {
+      sg[r] = lx::WordFormat<F>::row_factor(w, i);
+      su[r] = lx::WordFormat<F>::row_factor(w, static_cast<int64_t>(I) + i);
+      static_for<C>([&](auto c) {
+        if (c < count) issue_gate_up<F>(w, i, I, L, x, lane_k + c * stride, ring[r][c]);
+      });
+    }
+  });
+  static_for<R>([&](auto r) {
+    const int64_t i = i0 + r * kWarps;
+    if (i < I) {
+      float g = 0.0f, u = 0.0f;
+      static_for<C>([&](auto c) {
+        if (c < count) {
+          float xf[kV];
+          unpack_x<kV>(ring[r][c].x, xf);
+          g += dot_word<F>(ring[r][c].g, xf);
+          u += dot_word<F>(ring[r][c].u, xf);
+        }
+      });
+      g = lx::warp_sum(g);
+      u = lx::warp_sum(u);
+      if (lane == 0) inter[static_cast<int64_t>(p) * I + i] = lx::from_f32<bf16>(lx::silu(sg[r] * g) * (su[r] * u));
+    }
+  });
+}
+
 // ---- stage 2: down -----------------------------------------------------------------------------------
 
 // One item of a warp's down sequence, the weight half: the word of the down row, and the product's factor
@@ -350,6 +406,78 @@ __global__ void LX_DOWN_CAPPED_BOUNDS moe_down_capped_kernel(const bf16* __restr
   if (lane == 0) out[static_cast<int64_t>(t) * L + l] = acc;
 }
 
+// The down stage with one warp per slot and RL output rows per block: moe_down_kernel's arithmetic, bit for bit, with
+// its sequence over the slots spread across a block's warps. Warp k of the block for (token t, rows l0 .. l0 + RL)
+// forms the lane partials of slot k's RL rows (each row's steps in order, all of their weight words requested at once,
+// before the wait on the gate/up stage, and the slot's intermediate read once for all of them), and warp r sums row
+// r's partials over k in moe_down_kernel's order, lane by lane, before the same warp reduction. One warp per row walked
+// its slots' steps one load at a time, which at one token kept a few hundred loads in flight for the whole GPU; here
+// every row of every slot is in flight at once, in RL times fewer blocks.
+// S bounds the steps of a down row (I <= S * 32 * the format's values per word); the launch picks the smallest that
+// fits, so the words held in registers are the ones the row has. RL <= top_k: a warp per row sums.
+template <int F, int S, int RL>
+__global__ void __launch_bounds__(32 * kMaxTopK) moe_down_split_kernel(const bf16* __restrict__ inter,
+                                                                      const int32_t* __restrict__ ids,
+                                                                      const float* __restrict__ weights,
+                                                                      const lx_weight down, float* __restrict__ out,
+                                                                      int T, int L, int I, int top_k) {
+  constexpr int kV = kVal<F>;
+  __shared__ float part[kMaxTopK][RL][32];
+  __shared__ float factor[kMaxTopK][RL];
+  const int t = blockIdx.x % T, l0 = (blockIdx.x / T) * RL;
+  const int k = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const int64_t lane_k = static_cast<int64_t>(lane) * kV, stride = 32 * kV;
+  const int64_t p = static_cast<int64_t>(t) * top_k + k;
+  // The weight words and factors depend on the routing only, which finished before the gate/up stage began.
+  const int e = ids[p];
+  Lane w[RL][S];
+  float ck[RL];
+#pragma unroll
+  for (int r = 0; r < RL; ++r) ck[r] = 0.0f;
+  if (e >= 0) {
+    const lx_weight ws = lx::expert_slice(down, e, L, I);
+#pragma unroll
+    for (int r = 0; r < RL; ++r)
+      if (l0 + r < L) {
+        ck[r] = weights[p] * lx::WordFormat<F>::row_factor(ws, l0 + r);
+#pragma unroll
+        for (int s = 0; s < S; ++s) w[r][s] = load_word<F>(ws, l0 + r, lane_k + s * stride, I);
+      }
+  }
+  // The gate/up stage's intermediates are read from here on.
+  lx::pdl_wait();
+  float dot[RL];
+#pragma unroll
+  for (int r = 0; r < RL; ++r) dot[r] = 0.0f;
+  if (e >= 0) {
+    uint2 x[S][kV / 4];
+#pragma unroll
+    for (int s = 0; s < S; ++s)
+      if (lane_k + s * stride < I) load_x<kV>(inter + p * I + lane_k + s * stride, x[s]);
+#pragma unroll
+    for (int s = 0; s < S; ++s)
+      if (lane_k + s * stride < I) {
+        float xf[kV];
+        unpack_x<kV>(x[s], xf);
+#pragma unroll
+        for (int r = 0; r < RL; ++r)
+          if (l0 + r < L) dot[r] += dot_word<F>(w[r][s], xf);
+      }
+  }
+#pragma unroll
+  for (int r = 0; r < RL; ++r) {
+    part[k][r][lane] = dot[r];
+    if (lane == r) factor[k][r] = ck[r];
+  }
+  __syncthreads();
+  if (k < RL && l0 + k < L) {
+    float acc = 0.0f;
+    for (int j = 0; j < top_k; ++j) acc = fmaf(factor[j][k], part[j][k][lane], acc);
+    acc = lx::warp_sum(acc);
+    if (lane == 0) out[static_cast<int64_t>(t) * L + l0 + k] = acc;
+  }
+}
+
 // ---- launches ----------------------------------------------------------------------------------------
 
 // The down stage, launched programmatically on the gate/up stage (below sm_90 an ordinary launch, in stream
@@ -368,9 +496,27 @@ hipError_t launch_down(const bf16* inter, const int32_t* ids, const float* weigh
   cfg.stream = s;
   cfg.attrs = &attr;
   cfg.numAttrs = lx::pdl_old_on() ? 1 : 0;
-  // Steps of one token launch the original kernel. Several tokens take the capped copy, which keeps five
-  // blocks resident per SM.
-  if (T > 1) {
+  // A warp per (row, slot) where the row's steps fit the split kernel (the same bits; LX_MOE_DOWN_SPLIT=0 keeps the
+  // warp per row). Otherwise steps of one token launch the original kernel, and several tokens the capped copy, which
+  // keeps five blocks resident per SM.
+  const int64_t steps = (static_cast<int64_t>(I) + 32 * kVal<F> - 1) / (32 * kVal<F>);
+  static const bool split_on = !lx::pdl_env_off("LX_MOE_DOWN_SPLIT");
+  if (split_on && steps <= 8) {
+    // four rows per block where the slots' warps can sum them (top_k >= 4) and the words fit (steps <= 4)
+    const bool four = top_k >= 4 && steps <= 4;
+    cfg.gridDim = dim3(static_cast<unsigned int>(T * ((L + (four ? 3 : 0)) / (four ? 4 : 1))));
+    cfg.blockDim = dim3(static_cast<unsigned int>(32 * top_k));
+    if (four && steps <= 2)
+      lx_launch_kernel_ex(&cfg, moe_down_split_kernel<F, 2, 4>, inter, ids, weights, w, out, T, L, I, top_k);
+    else if (four)
+      lx_launch_kernel_ex(&cfg, moe_down_split_kernel<F, 4, 4>, inter, ids, weights, w, out, T, L, I, top_k);
+    else if (steps <= 2)
+      lx_launch_kernel_ex(&cfg, moe_down_split_kernel<F, 2, 1>, inter, ids, weights, w, out, T, L, I, top_k);
+    else if (steps <= 4)
+      lx_launch_kernel_ex(&cfg, moe_down_split_kernel<F, 4, 1>, inter, ids, weights, w, out, T, L, I, top_k);
+    else
+      lx_launch_kernel_ex(&cfg, moe_down_split_kernel<F, 8, 1>, inter, ids, weights, w, out, T, L, I, top_k);
+  } else if (T > 1) {
     lx_launch_kernel_ex(&cfg, moe_down_capped_kernel<F>, inter, ids, weights, w, out, T, L, I, top_k);
   } else {
     lx_launch_kernel_ex(&cfg, moe_down_kernel<F>, inter, ids, weights, w, out, T, L, I, top_k);
@@ -378,10 +524,30 @@ hipError_t launch_down(const bf16* inter, const int32_t* ids, const float* weigh
   return hipGetLastError();
 }
 
-// The stage 1 kernel for a format, as a launch.
+// The stage 1 kernel for a format, as a launch: R rows per warp where a row's steps fit C (LX_MOE_GATE_ROWS=0 keeps
+// the warp per row; the same bits either way).
+template <int F, int R, int C>
+void launch_gate_up_rows(const bf16* latent, const int32_t* ids, const lx_weight& w, bf16* inter, int L, int I,
+                         int top_k, int P, hipStream_t s) {
+  const int blocks_per_pair = (I + kWarps * R - 1) / (kWarps * R);
+  lx::launch_pdl(moe_gate_up_rows_kernel<F, R, C>, static_cast<unsigned int>(P * blocks_per_pair), kThreads, 0, s, latent,
+                 ids, w, inter, L, I, top_k, blocks_per_pair);
+}
+
 template <int F>
 hipError_t launch_gate_up(const bf16* latent, const int32_t* ids, const lx_weight& w, bf16* inter, int L, int I,
                            int top_k, int P, hipStream_t s) {
+  const int64_t steps = (static_cast<int64_t>(L) + 32 * kVal<F> - 1) / (32 * kVal<F>);
+  static const bool rows_on = !lx::pdl_env_off("LX_MOE_GATE_ROWS");
+  if (rows_on && steps <= 4) {
+    if (steps == 1)
+      launch_gate_up_rows<F, 4, 1>(latent, ids, w, inter, L, I, top_k, P, s);
+    else if (steps == 2)
+      launch_gate_up_rows<F, 4, 2>(latent, ids, w, inter, L, I, top_k, P, s);
+    else
+      launch_gate_up_rows<F, 2, 4>(latent, ids, w, inter, L, I, top_k, P, s);
+    return hipGetLastError();
+  }
   const int rows_per_pair = (I + kWarps - 1) / kWarps;
   lx::launch_pdl(moe_gate_up_kernel<F>, static_cast<unsigned int>(P * rows_per_pair), kThreads, 0, s, latent, ids, w, inter, L,
                                                                                          I, top_k, rows_per_pair);

@@ -237,3 +237,28 @@ def test_rows_do_not_depend_on_the_batch(lx, fmt):
         out = run_decode(lx, latent[:T], ids[:T], weights[:T], gu, dn, I, top_k)
         for t in range(T):
             assert torch.equal(out[t], alone[t]), f"token {t} of a T={T} batch differs from the token alone"
+
+
+@pytest.mark.parametrize("fmt", list(FORMATS))
+def test_shared_experts_keep_their_bits(lx, fmt):
+    # Every token on the same ten experts, sixteen slots with null ones among them (Metis-1.7's second pass): the
+    # gate/up stage reads a shared expert's rows once for all its pairs, and each token's row is still the bits of
+    # the token alone.
+    L, I, top_k = 512, 896, 16  # Metis-1.7
+    E = 64
+    gu = stack_weight(FORMATS[fmt], E, 2 * I, L, seed=61, reference=False)
+    dn = stack_weight(FORMATS[fmt], E, L, I, seed=62, reference=False)
+    torch.manual_seed(63)
+    pool = torch.randperm(E, device="cuda")[:10]
+    latent = torch.randn(8, L, device="cuda").to(torch.bfloat16).contiguous()
+    ids = torch.full((8, top_k), -1, dtype=torch.int32, device="cuda")
+    for t in range(8):
+        n = 6 + t % 5
+        ids[t, :n] = pool[torch.randperm(10, device="cuda")[:n]].to(torch.int32)
+    weights = torch.softmax(torch.randn(8, top_k, device="cuda"), -1).contiguous()
+    alone = torch.cat(
+        [run_decode(lx, latent[t : t + 1], ids[t : t + 1], weights[t : t + 1], gu, dn, I, top_k) for t in range(8)]
+    )
+    out = run_decode(lx, latent, ids, weights, gu, dn, I, top_k)
+    for t in range(8):
+        assert torch.equal(out[t], alone[t]), f"token {t} differs from the token alone"
