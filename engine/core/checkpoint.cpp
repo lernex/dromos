@@ -145,7 +145,7 @@ bool mixer17(std::string_view key, std::string_view part) {
 // The 1.7 recipes. The routed experts take the target in every one; the small control projections (the Mamba-3
 // dt_proj with its B, C, dt, A, trapezoid and angle rows, and the indexer's head weights) and the n-gram memory's
 // projections stay BF16; FP8 quantizes the large dense projections too and keeps the head BF16, as 1.6's FP8 folder
-// does; NVFP4 holds the dense projections and the head in FP8 and latent_up in BF16, as 1.6's NVFP4 folder does.
+// does; NVFP4 is the published NVFP4 folder's recipe (below).
 bool is_expert(std::string_view key);
 
 lx_wtype recipe17(lx_wtype target, std::string_view key) {
@@ -159,9 +159,15 @@ lx_wtype recipe17(lx_wtype target, std::string_view key) {
     case LX_W_BF16X: return LX_W_BF16X;
     case LX_W_FP8: return key == "lm_head" ? LX_W_BF16 : LX_W_FP8;
     case LX_W_NVFP4:
+      // As the NVFP4 folder holds it: experts NVFP4; the wide dense products and the head FP8; the Mamba output,
+      // the latent projections and the attention's per-head factors BF16. (The folder holds the attention layers'
+      // out_proj in FP8; an NVFP4 load keeps every tensor as stored, so only the plan's byte count sees this.)
       if (expert) return LX_W_NVFP4;
-      if (ends_with_part(key, "moe.latent_up")) return LX_W_BF16;
-      return LX_W_FP8;
+      if (key == "lm_head" || mixer17(key, "zx_proj") || mixer17(key, "q_down") || mixer17(key, "window_kv") ||
+          mixer17(key, "compress_proj") || ends_with_part(key, "moe.shared_expert.gate_up") ||
+          ends_with_part(key, "moe.shared_expert.down"))
+        return LX_W_FP8;
+      return LX_W_BF16;
     default: return LX_W_BF16;
   }
 }
@@ -257,7 +263,8 @@ std::string nvfp4_refusal(lx_wtype stored, const MetisConfig& config) {
 lx_wtype stored_format_of(const SafetensorsSet& set) {
   bool fp8 = false;
   for (const auto& [name, t] : set.tensors()) {
-    if (t.dtype == DType::U8 && ends_with_part(name, "weight")) return LX_W_NVFP4;
+    // Metis-1.7's expert stacks have no ".weight" suffix
+    if (t.dtype == DType::U8 && (ends_with_part(name, "weight") || contains(name, "local_experts."))) return LX_W_NVFP4;
     if (t.dtype == DType::F8_E4M3) fp8 = true;
   }
   return fp8 ? LX_W_FP8 : LX_W_BF16;

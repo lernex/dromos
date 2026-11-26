@@ -79,7 +79,7 @@ off::OffloadLoadOptions options_from_env() {
 
 struct Loaded {
   std::unique_ptr<off::OffloadedModel> weights;
-  std::unique_ptr<lx::MetisModel> model;
+  std::unique_ptr<lx::Model> model;
 };
 
 Loaded load(const std::string& dir, int max_tokens) {
@@ -91,8 +91,7 @@ Loaded load(const std::string& dir, int max_tokens) {
   lx::ModelFormats formats = lx::runtime::model_formats(l.weights->weights().format(), lx::runtime::query_device(0), false,
                                                       g_format.fast_math);
   formats.expert_math = LX_MATH_BF16;
-  l.model = std::make_unique<lx::MetisModel>(config, l.weights->weights(), formats, 1, 4096, max_tokens,
-                                             &l.weights->experts());
+  l.model = lx::make_model(dir, config, l.weights->weights(), formats, 1, 4096, max_tokens, &l.weights->experts(), false);
   l.weights->finalize();
   std::printf("loaded in %.1f s\n%s", seconds_since(t0), l.weights->describe().c_str());
   return l;
