@@ -23,6 +23,10 @@ constexpr int kMaxStreams = 8;
 // same constants for its own decode kernels.
 constexpr int kDecodeTokens = 8;
 
+// The mhc kernels spread a row over blocks up to this many tokens. Eight stopped at the 8-stream decode, so a 32-stream
+// step ran one block per token (the serial row walk the spread kernels exist to avoid): 14 us per write, 9 us per read.
+constexpr int kMhcSpreadTokens = 64;
+
 // A decode token's row is split over a cluster of this many blocks, one column slice each. Eight is
 // the largest portable cluster size.
 constexpr int kCluster = 8;
@@ -40,6 +44,8 @@ inline int slice_width(int dim) { return (dim + kCluster - 1) / kCluster; }
 // streams[t, s, :] = table[ids[t], :] + stream_emb[s, :]
 __global__ void embed_kernel(const __hip_bfloat16* table, const int32_t* ids, const __hip_bfloat16* stream_emb,
                              float* streams, int S, int D) {
+  lx::pdl_trigger();
+  lx::pdl_wait();
   const int t = blockIdx.x;
   const __hip_bfloat16* row = table + static_cast<int64_t>(ids[t]) * D;
   float* out = streams + static_cast<int64_t>(t) * S * D;
@@ -51,6 +57,8 @@ __global__ void embed_kernel(const __hip_bfloat16* table, const int32_t* ids, co
 
 // mean[t, d] = (1 / S) sum_s streams[t, s, d]. One thread per output; tokens go over blockIdx.y.
 __global__ void stream_mean_kernel(const float* streams, float* mean, int T, int S, int D) {
+  lx::pdl_trigger();
+  lx::pdl_wait();
   const int d = blockIdx.x * blockDim.x + threadIdx.x;
   if (d >= D) return;
   for (int t = blockIdx.y; t < T; t += gridDim.y) {
@@ -67,6 +75,8 @@ __global__ void stream_mean_kernel(const float* streams, float* mean, int T, int
 __global__ void mhc_read_kernel(const float* streams, const float* matrix, const float* read_weights,
                                 const __hip_bfloat16* norm_w, float eps, float* mixed, __hip_bfloat16* h,
                                 int S, int D) {
+  lx::pdl_trigger();
+  lx::pdl_wait();
   extern __shared__ float smem[];
   float* sm_matrix = smem;             // [S, S]
   float* sm_read = sm_matrix + S * S;  // [S]
@@ -118,6 +128,7 @@ __global__ void __launch_bounds__(kClusterThreads) LX_CLUSTER_DIMS(kCluster)
 mhc_read_cluster_kernel(const float* streams, const float* matrix, const float* read_weights,
                         const __hip_bfloat16* norm_w, float eps, float* mixed, __hip_bfloat16* h, int S, int D,
                         int W) {
+  lx::pdl_trigger();
   __shared__ float sm_matrix[kMaxStreams * kMaxStreams];
   __shared__ float sm_read[kMaxStreams];
   __shared__ float parts[kCluster];    // the cluster's sums of squares, by rank, filled by the peers
@@ -130,15 +141,18 @@ mhc_read_cluster_kernel(const float* streams, const float* matrix, const float* 
   const float* in = streams + static_cast<int64_t>(t) * S * D;
   float* mix = mixed + static_cast<int64_t>(t) * S * D;
 
-  // The column loads go out first; the per-pass constants are staged in shared memory while they fly.
-  // Padding threads read a valid column (dc) and never write it.
+  // The per-pass constants and the norm weight are model parameters no kernel writes, so they load before the
+  // predecessor finishes; the column loads depend on it and go after the wait. Padding threads read a valid column
+  // (dc) and never write it.
+  for (int k = threadIdx.x; k < S * S; k += blockDim.x) sm_matrix[k] = matrix[k];
+  for (int k = threadIdx.x; k < S; k += blockDim.x) sm_read[k] = read_weights[k];
+  const float nw = own ? __bfloat162float(norm_w[d]) : 0.0f;
   const int dc = min(d, D - 1);
+  __syncthreads();
+  lx::pdl_wait();
   float x[kMaxStreams];
 #pragma unroll
   for (int i = 0; i < kMaxStreams; ++i) x[i] = (i < S) ? in[i * D + dc] : 0.0f;
-  for (int k = threadIdx.x; k < S * S; k += blockDim.x) sm_matrix[k] = matrix[k];
-  for (int k = threadIdx.x; k < S; k += blockDim.x) sm_read[k] = read_weights[k];
-  __syncthreads();
 
   float src = 0.0f;
 #pragma unroll
@@ -169,7 +183,87 @@ mhc_read_cluster_kernel(const float* streams, const float* matrix, const float* 
   if (own) {
     const float scale = rsqrtf(total / D + eps);
     h[static_cast<int64_t>(t) * D + d] =
-        lx::from_f32<__hip_bfloat16>(src * scale * __bfloat162float(norm_w[d]));
+        lx::from_f32<__hip_bfloat16>(src * scale * nw);
+  }
+}
+
+// The decode mhc_write and the read that follows it, in one cluster. The write is column-local (streams[s, d] takes
+// mixed[s, d] and update[d]), and so are the read's mix and source, so a block forms its own columns of the streams,
+// stores them, and takes the read from those registers. Only the RMSNorm sum crosses blocks, through the exchange
+// mhc_read_cluster_kernel uses. Each element is read by the thread that then writes it, so mixed is updated in place:
+// its old value is the write's input and its new value is the read's mix.
+__global__ void __launch_bounds__(kClusterThreads) LX_CLUSTER_DIMS(kCluster)
+mhc_write_read_cluster_kernel(float* mixed, const float* write_weights, const float* update, float* streams,
+                              const float* matrix, const float* read_weights, const __hip_bfloat16* norm_w, float eps,
+                              __hip_bfloat16* h, int S, int D, int W) {
+  lx::pdl_trigger();
+  __shared__ float sm_matrix[kMaxStreams * kMaxStreams];
+  __shared__ float sm_read[kMaxStreams];
+  __shared__ float sm_write[kMaxStreams];
+  __shared__ float parts[kCluster];
+  __shared__ float scratch[32];
+
+  const int rank = static_cast<int>(lx::cluster_block_rank());
+  const int t = blockIdx.x / kCluster;
+  const int d = rank * W + threadIdx.x;
+  const bool own = threadIdx.x < W && d < D;
+  const int dc = min(d, D - 1);  // padding threads read a valid column and never store
+  const int64_t base = static_cast<int64_t>(t) * S * D;
+  float* mix = mixed + base;
+
+  // The matrix, the weights and the norm weight are model parameters no kernel writes, so they load before the
+  // predecessor finishes; mixed and update depend on it and go after the wait.
+  for (int k = threadIdx.x; k < S * S; k += blockDim.x) sm_matrix[k] = matrix[k];
+  for (int k = threadIdx.x; k < S; k += blockDim.x) {
+    sm_read[k] = read_weights[k];
+    sm_write[k] = write_weights[k];
+  }
+  const float nw = own ? __bfloat162float(norm_w[d]) : 0.0f;
+  __syncthreads();
+  lx::pdl_wait();
+
+  float old[kMaxStreams];
+#pragma unroll
+  for (int i = 0; i < kMaxStreams; ++i) old[i] = (i < S) ? mix[i * D + dc] : 0.0f;
+  const float u = update[static_cast<int64_t>(t) * D + dc];
+
+  // The write, as mhc_write_columns_kernel: streams[s, d] = mixed[s, d] + write[s] * update[d].
+  float x[kMaxStreams];
+#pragma unroll
+  for (int i = 0; i < kMaxStreams; ++i) x[i] = (i < S) ? old[i] + sm_write[i] * u : 0.0f;
+  if (own) {
+#pragma unroll
+    for (int i = 0; i < kMaxStreams; ++i)
+      if (i < S) streams[base + i * D + d] = x[i];
+  }
+
+  // The read, as mhc_read_cluster_kernel, from the values just written.
+  float src = 0.0f;
+#pragma unroll
+  for (int i = 0; i < kMaxStreams; ++i)
+    if (i < S) src += sm_read[i] * x[i];
+  if (own) {
+#pragma unroll
+    for (int o = 0; o < kMaxStreams; ++o) {
+      if (o < S) {
+        float acc = 0.0f;
+#pragma unroll
+        for (int i = 0; i < kMaxStreams; ++i)
+          if (i < S) acc += sm_matrix[o * S + i] * x[i];
+        mix[o * D + d] = acc;
+      }
+    }
+  }
+
+  const float block_sq = lx::block_sum(own ? src * src : 0.0f, scratch);
+  if (threadIdx.x < kCluster) *lx::cluster_peer(&parts[rank], threadIdx.x) = block_sq;
+  lx::cluster_sync();
+
+  float total = 0.0f;
+  for (int k = 0; k < kCluster; ++k) total += parts[k];
+  if (own) {
+    const float scale = rsqrtf(total / D + eps);
+    h[static_cast<int64_t>(t) * D + d] = lx::from_f32<__hip_bfloat16>(src * scale * nw);
   }
 }
 
@@ -177,6 +271,8 @@ mhc_read_cluster_kernel(const float* streams, const float* matrix, const float* 
 // buffer: each element is read by the thread that then writes it, so no other thread sees a change.
 __global__ void mhc_write_kernel(const float* mixed, const float* write_weights, const float* update,
                                  float* streams, int S, int D) {
+  lx::pdl_trigger();
+  lx::pdl_wait();
   const int t = blockIdx.x;
   const int64_t base = static_cast<int64_t>(t) * S * D;
   const float* up = update + static_cast<int64_t>(t) * D;
@@ -190,6 +286,8 @@ __global__ void mhc_write_kernel(const float* mixed, const float* write_weights,
 // covers many SMs. Each element is still read and written by the same thread, so aliasing holds.
 __global__ void mhc_write_columns_kernel(const float* mixed, const float* write_weights, const float* update,
                                          float* streams, int S, int D) {
+  lx::pdl_trigger();
+  lx::pdl_wait();
   const int t = blockIdx.y;
   const int d = blockIdx.x * blockDim.x + threadIdx.x;
   if (d >= D) return;
@@ -203,8 +301,7 @@ __global__ void mhc_write_columns_kernel(const float* mixed, const float* write_
 extern "C" int lx_embed_streams(const void* table, const int32_t* ids, const void* stream_emb, float* streams,
                                 int T, int S, int D, void* stream) {
   if (T <= 0 || S <= 0 || D <= 0) return 0;
-  embed_kernel<<<T, row_threads(D), 0, static_cast<hipStream_t>(stream)>>>(
-      static_cast<const __hip_bfloat16*>(table), ids, static_cast<const __hip_bfloat16*>(stream_emb), streams,
+  lx::launch_pdl(embed_kernel, T, row_threads(D), 0, static_cast<hipStream_t>(stream), static_cast<const __hip_bfloat16*>(table), ids, static_cast<const __hip_bfloat16*>(stream_emb), streams,
       S, D);
   return lx::launch_status();
 }
@@ -212,7 +309,7 @@ extern "C" int lx_embed_streams(const void* table, const int32_t* ids, const voi
 extern "C" int lx_stream_mean(const float* streams, float* mean, int T, int S, int D, void* stream) {
   if (T <= 0 || S <= 0 || D <= 0) return 0;
   const dim3 grid(static_cast<unsigned>((D + 255) / 256), static_cast<unsigned>(std::min(T, 65535)));
-  stream_mean_kernel<<<grid, 256, 0, static_cast<hipStream_t>(stream)>>>(streams, mean, T, S, D);
+  lx::launch_pdl(stream_mean_kernel, grid, 256, 0, static_cast<hipStream_t>(stream), streams, mean, T, S, D);
   return lx::launch_status();
 }
 
@@ -224,7 +321,7 @@ namespace {
 // Whether the decode token's cluster path can run: a short decode step, a slice that fits the block,
 // and a device with clusters.
 bool mhc_cluster_ok(int T, int D) {
-  return T <= kDecodeTokens && slice_width(D) <= kClusterThreads && lx_arch() >= lx::kNoClusterArch;
+  return T <= kMhcSpreadTokens && slice_width(D) <= kClusterThreads && lx_arch() >= lx::kNoClusterArch;
 }
 
 int launch_mhc_read(bool cluster, const float* streams, const float* matrix, const float* read, const void* norm_w,
@@ -232,7 +329,7 @@ int launch_mhc_read(bool cluster, const float* streams, const float* matrix, con
   if (cluster) {
     const int W = slice_width(D);
     const int threads = (W + 31) / 32 * 32;  // one thread per owned column
-    mhc_read_cluster_kernel<<<T * kCluster, threads, 0, s>>>(streams, matrix, read,
+    lx::launch_pdl(mhc_read_cluster_kernel, T * kCluster, threads, 0, s, streams, matrix, read,
                                                              static_cast<const __hip_bfloat16*>(norm_w), eps, mixed,
                                                              static_cast<__hip_bfloat16*>(h), S, D, W);
     return lx::launch_status();
@@ -241,7 +338,7 @@ int launch_mhc_read(bool cluster, const float* streams, const float* matrix, con
   // 48 KB per block for every width this engine uses (Praxis 2048, Logos 2560).
   const size_t smem = (static_cast<size_t>(S) * S + S + D) * sizeof(float);
   if (smem > 48 * 1024) return static_cast<int>(hipErrorInvalidValue);
-  mhc_read_kernel<<<T, row_threads(D), smem, s>>>(streams, matrix, read,
+  lx::launch_pdl(mhc_read_kernel, T, row_threads(D), smem, s, streams, matrix, read,
                                                   static_cast<const __hip_bfloat16*>(norm_w), eps, mixed,
                                                   static_cast<__hip_bfloat16*>(h), S, D);
   return lx::launch_status();
@@ -319,21 +416,40 @@ const lx::TunableRegistration reg_mhc_read("mhc_read", {"block", "cluster8"}, &t
 extern "C" int lx_mhc_write(const float* mixed, const float* write, const float* update, float* streams, int T,
                             int S, int D, void* stream) {
   if (T <= 0 || S <= 0 || D <= 0) return 0;
-  if (T <= kDecodeTokens) {
+  if (T <= kMhcSpreadTokens) {
     const dim3 grid(static_cast<unsigned>((D + 255) / 256), static_cast<unsigned>(T));
-    mhc_write_columns_kernel<<<grid, 256, 0, static_cast<hipStream_t>(stream)>>>(
-        mixed, write, update, streams, S, D);
+    lx::launch_pdl(mhc_write_columns_kernel, grid, 256, 0, static_cast<hipStream_t>(stream), mixed, write, update, streams, S, D);
     return lx::launch_status();
   }
-  mhc_write_kernel<<<T, row_threads(D), 0, static_cast<hipStream_t>(stream)>>>(
-      mixed, write, update, streams, S, D);
+  lx::launch_pdl(mhc_write_kernel, T, row_threads(D), 0, static_cast<hipStream_t>(stream), mixed, write, update, streams, S, D);
   return lx::launch_status();
 }
 
-// Composite on HIP: the write and the read as two launches (the fused kernel is CUDA's).
+namespace {
+
+int launch_mhc_write_read(float* mixed, const float* write, const float* update, float* streams, const float* matrix,
+                          const float* read, const void* norm_w, float eps, void* h, int T, int S, int D,
+                          hipStream_t s) {
+  const int W = slice_width(D);
+  const int threads = (W + 31) / 32 * 32;  // one thread per owned column
+  lx::launch_pdl(mhc_write_read_cluster_kernel, T * kCluster, threads, 0, s, mixed, write, update, streams, matrix,
+                 read, static_cast<const __hip_bfloat16*>(norm_w), eps, static_cast<__hip_bfloat16*>(h), S, D, W);
+  return lx::launch_status();
+}
+
+}  // namespace
+
+// mhc_write then mhc_read on the same streams, as one kernel where clusters run. Bit-identical to the two calls: the same
+// arithmetic in the same order, with the streams that the write stores held in registers for the read.
 extern "C" int lx_mhc_write_read(float* mixed, const float* write, const float* update, float* streams,
                                  const float* matrix, const float* read, const void* norm_w, float eps, void* h, int T,
                                  int S, int D, void* stream) {
+  if (T <= 0 || S <= 0 || D <= 0) return 0;
+  if (S > kMaxStreams) return static_cast<int>(hipErrorInvalidValue);
+  const int tuned = lx_tune_get("mhc_read", T, D, S);
+  if (mhc_cluster_ok(T, D) && (tuned < 0 || tuned == kMhcCluster))
+    return launch_mhc_write_read(mixed, write, update, streams, matrix, read, norm_w, eps, h, T, S, D,
+                                 static_cast<hipStream_t>(stream));
   const int status = lx_mhc_write(mixed, write, update, streams, T, S, D, stream);
   if (status != 0) return status;
   return lx_mhc_read(streams, matrix, read, norm_w, eps, mixed, h, T, S, D, stream);

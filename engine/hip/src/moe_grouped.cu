@@ -29,6 +29,7 @@
 #include "moe_grouped.cuh"
 #include "tunable.h"
 
+#include "common.cuh"
 namespace {
 
 using namespace lx::tc;
@@ -109,11 +110,16 @@ Layout layout(int T, int L, int I, int E, int top_k, lx_math math, bool ordered)
 
 __global__ void __launch_bounds__(kRouteThreads) route_count(const int32_t* __restrict__ ids, int P, int E, int chunk,
                                                              int32_t* __restrict__ counts) {
+  lx::pdl_trigger();
+  lx::pdl_wait();
   extern __shared__ int hist[];
   for (int e = threadIdx.x; e < E; e += blockDim.x) hist[e] = 0;
   __syncthreads();
   const int p0 = blockIdx.x * chunk, p1 = min(P, p0 + chunk);
-  for (int p = p0 + threadIdx.x; p < p1; p += blockDim.x) atomicAdd(&hist[ids[p]], 1);
+  for (int p = p0 + threadIdx.x; p < p1; p += blockDim.x) {
+    const int e = ids[p];
+    if (e >= 0) atomicAdd(&hist[e], 1);  // a null slot (id < 0) has no expert
+  }
   __syncthreads();
   for (int e = threadIdx.x; e < E; e += blockDim.x) counts[static_cast<int64_t>(blockIdx.x) * E + e] = hist[e];
 }
@@ -155,6 +161,8 @@ struct TablesOut {
 // end, so a stale workspace never leaks into the GEMMs).
 __global__ void __launch_bounds__(1024) route_scan(int32_t* __restrict__ counts, int chunks, int E,
                                                    int32_t* __restrict__ offsets, TablesOut out) {
+  lx::pdl_trigger();
+  lx::pdl_wait();
   __shared__ int warp_sums[32];
   __shared__ int off[kMaxE + 1];
   __shared__ int ts[kMaxE + 1];
@@ -208,6 +216,8 @@ __global__ void __launch_bounds__(kRouteThreads) route_scatter(const int32_t* __
                                                                int chunk, const int32_t* __restrict__ counts,
                                                                const int32_t* __restrict__ offsets,
                                                                int32_t* __restrict__ sorted) {
+  lx::pdl_trigger();
+  lx::pdl_wait();
   constexpr int kWarps = kRouteThreads / 32;
   extern __shared__ int sh[];
   int* base = sh;                // [E]
@@ -222,8 +232,8 @@ __global__ void __launch_bounds__(kRouteThreads) route_scatter(const int32_t* __
   const int p0 = blockIdx.x * chunk, p1 = min(P, p0 + chunk);
   for (int r0 = p0; r0 < p1; r0 += kRouteThreads) {
     const int p = r0 + tid;
-    const bool valid = p < p1;
-    const int e = valid ? ids[p] : -1;
+    const int e = p < p1 ? ids[p] : -1;
+    const bool valid = e >= 0;  // past the chunk, or a null slot
     const unsigned same = lx_match_any_sync(0xffffffffu, e);
     const int rank = __popc(same & ((1u << lane) - 1u));
     if (valid && rank == 0) wcnt[warp * E + e] = __popc(same);
@@ -261,13 +271,22 @@ __device__ __forceinline__ void add_to(V& s, const V& v) {
   }
 }
 template <class V>
-__global__ void ordered_sum_kernel(const V* __restrict__ sums, int top_k, int Lv, int64_t n, V* __restrict__ out) {
+__global__ void ordered_sum_kernel(const V* __restrict__ sums, const int32_t* __restrict__ ids, int top_k, int Lv,
+                                   int64_t n, V* __restrict__ out) {
+  lx::pdl_trigger();
+  lx::pdl_wait();
   for (int64_t i = blockIdx.x * static_cast<int64_t>(blockDim.x) + threadIdx.x; i < n;
        i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
     const int64_t t = i / Lv, c = i % Lv;
     const V* row = sums + t * top_k * Lv + c;
-    V s = row[0];
-    for (int k = 1; k < top_k; ++k) add_to(s, row[k * Lv]);
+    const int32_t* id = ids + t * top_k;
+    // The first real slot starts the sum (a null slot's row was never written), the rest add in slot order.
+    int k = 0;
+    while (k < top_k && id[k] < 0) ++k;
+    V s{};
+    if (k < top_k) s = row[k * Lv];
+    for (++k; k < top_k; ++k)
+      if (id[k] >= 0) add_to(s, row[k * Lv]);
     out[i] = s;
   }
 }
@@ -311,8 +330,14 @@ const Variant& pick(int P, int E, int N, int K) {
   if (i < 0 || i >= n) {
     const int rows = std::max(1, P / E);
     i = 0;
-    for (int j = 0; j < n; ++j)
-      if (v[j].bm <= rows) i = j;
+    for (int j = 0; j < n; ++j) {
+      if (v[j].max_pairs > 0) {
+        // A variant measured for a band of batch sizes (bit-identical to the others, see its registration).
+        if (P >= v[j].min_pairs && P <= v[j].max_pairs) i = j;
+      } else if (v[j].bm <= rows) {
+        i = j;
+      }
+    }
   }
   return v[i];
 }
@@ -402,7 +427,7 @@ extern "C" int lx_moe_experts_grouped(const void* latent, const int32_t* ids, co
   auto* pairs = reinterpret_cast<int32_t*>(ws + l.pairs);
 
   // 1. route
-  route_count<<<l.chunks, kRouteThreads, sizeof(int) * E, s>>>(ids, P, E, l.chunk, counts);
+  lx::launch_pdl(route_count, l.chunks, kRouteThreads, sizeof(int) * E, s, ids, P, E, l.chunk, counts);
   TablesOut to{};
   TileTables tt{};
   for (int b = 0; b < kTileBMs; ++b) {
@@ -411,8 +436,8 @@ extern "C" int lx_moe_experts_grouped(const void* latent, const int32_t* ids, co
     tt.table[b] = to.table[b];
     tt.capacity[b] = l.capacity[b];
   }
-  route_scan<<<1, 1024, 0, s>>>(counts, l.chunks, E, offsets, to);
-  route_scatter<<<l.chunks, kRouteThreads, sizeof(int) * E * (1 + kRouteThreads / 32), s>>>(ids, P, E, l.chunk, counts,
+  lx::launch_pdl(route_scan, 1, 1024, 0, s, counts, l.chunks, E, offsets, to);
+  lx::launch_pdl(route_scatter, l.chunks, kRouteThreads, sizeof(int) * E * (1 + kRouteThreads / 32), s, ids, P, E, l.chunk, counts,
                                                                                           offsets, pairs);
   if (int e = lx::launch_status()) return e;
 
@@ -493,10 +518,10 @@ extern "C" int lx_moe_experts_grouped(const void* latent, const int32_t* ids, co
     const int64_t n = static_cast<int64_t>(T) * Lv;
     const int blocks = static_cast<int>(std::min<int64_t>((n + 255) / 256, 4096));
     if (v4)
-      ordered_sum_kernel<float4><<<blocks, 256, 0, s>>>(reinterpret_cast<const float4*>(ws + l.sums), top_k, Lv, n,
+      lx::launch_pdl(ordered_sum_kernel<float4>, blocks, 256, 0, s, reinterpret_cast<const float4*>(ws + l.sums), ids, top_k, Lv, n,
                                                         reinterpret_cast<float4*>(out));
     else
-      ordered_sum_kernel<float><<<blocks, 256, 0, s>>>(reinterpret_cast<const float*>(ws + l.sums), top_k, Lv, n, out);
+      lx::launch_pdl(ordered_sum_kernel<float>, blocks, 256, 0, s, reinterpret_cast<const float*>(ws + l.sums), ids, top_k, Lv, n, out);
     if (int e = lx::launch_status()) return e;
   }
   return 0;

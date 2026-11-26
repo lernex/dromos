@@ -1,8 +1,8 @@
 --- a/gemm_w.cu
 +++ b/gemm_w.cu
-@@ -142,7 +142,8 @@
- // the RTX 5070 Ti, int8, fp8 and fp4, M 16 to 96, N 1024 to 4096, K 1024 to 8192). A split also makes a
- // row's bits depend on M (kernels.h), so it is used only where it pays.
+@@ -146,7 +146,8 @@
+ // the RTX 5070 Ti, int8, fp8 and fp4, M 16 to 96, N 1024 to 4096, K 1024 to 8192). A split is a rank-ordered
+ // sum over the cluster (gemm_tc.cuh); batch-invariant, run_family chooses it once per shape, so it keeps invariance.
  int split_for(int kind, int tiles, int k_tiles, int arch) {
 -  if (arch < 90) return 1;
 +  // The K split runs on thread-block clusters. HIP has none (common.cuh: kNoClusterArch), so no device here splits.
@@ -10,14 +10,14 @@
    const bool mixed = kind == kW8I8 || kind == kW8F8 || kind == kW4A16 || kind == kW4A8;
    if (mixed) {
      if (tiles <= 17 && k_tiles >= 8) return 4;
-@@ -160,11 +161,19 @@
-   const Variant* v = Family<kKind, kArch>::variants(n);
+@@ -167,11 +168,19 @@
    const int arch = lx_arch();
-   int pick = lx_tune_get(Family<kKind, kArch>::name(), pp.M, pp.N, pp.K);
+   const int rows = lx::batch_invariant() ? kPinRows : pp.M;
+   int pick = lx_tune_get(Family<kKind, kArch>::name(), rows, pp.N, pp.K);
 -  if (pick < 0 || pick >= n || v[pick].min_arch > arch) {
 +  const int lds = lx_lds_limit();
 +  if (pick < 0 || pick >= n || v[pick].min_arch > arch || v[pick].smem > lds) {
-     const char* want = default_tile(kKind, pp.M, pp.N);
+     const char* want = default_tile(kKind, rows, pp.N);
      pick = 0;
      for (int i = 0; i < n; ++i)
        if (!std::strcmp(v[i].name, want)) pick = i;
@@ -29,5 +29,5 @@
 +          break;
 +        }
      const int k_tile = lx::tc::Config<kKind, kArch, 32, 128, 1, 4, 4, (kKind == kF4 ? 64 : 128)>::kKTile;
-     const int tiles = ((pp.M + 31) / 32) * ((pp.N + 127) / 128);
+     const int tiles = ((rows + 31) / 32) * ((pp.N + 127) / 128);
      const int split = v[pick].bm == 32 ? split_for(kKind, tiles, (pp.K + k_tile - 1) / k_tile, arch) : 1;

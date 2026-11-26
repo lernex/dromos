@@ -46,17 +46,19 @@ __global__ void spec_conv_out_kernel(const float* __restrict__ x, int ld_x, cons
                                      const __hip_bfloat16* __restrict__ bias, const float* __restrict__ state,
                                      const float* __restrict__ hist, const int32_t* __restrict__ slot_ids,
                                      const int32_t* __restrict__ hist_ids, const int32_t* __restrict__ has_state,
-                                     const int32_t* __restrict__ fold, const int32_t* __restrict__ keep,
-                                     const int32_t* __restrict__ cu, float* __restrict__ out, int C, int W) {
+                                     const int32_t* __restrict__ fold,
+                                     const int32_t* __restrict__ keep, const int32_t* __restrict__ cu,
+                                     float* __restrict__ out, int C, int W) {
+  lx::pdl_trigger();
+  lx::pdl_wait();
   const int s = blockIdx.y;
   const int c = blockIdx.x * blockDim.x + threadIdx.x;
   if (c >= C) return;
   const int start = cu[s], len = cu[s + 1] - start;
   const bool has = has_state[s] != 0;
   const int64_t slot = slot_ids[s];
-  const int64_t hidx = hist_ids ? hist_ids[s] : 0;
   const float* st = state + slot * (W - 1) * C;
-  const float* hs = hist + hidx * kMaxPending * C;
+  const float* hs = hist + (hist_ids ? hist_ids[s] : 0) * kMaxPending * C;
   const int pending = fold[s] + keep[s];
 
   float wk[8];
@@ -88,17 +90,19 @@ __global__ void spec_conv_out_kernel(const float* __restrict__ x, int ld_x, cons
 __global__ void spec_conv_state_kernel(const float* __restrict__ x, int ld_x, float* __restrict__ state,
                                        float* __restrict__ hist, const int32_t* __restrict__ slot_ids,
                                        const int32_t* __restrict__ hist_ids, const int32_t* __restrict__ has_state,
-                                       const int32_t* __restrict__ fold, const int32_t* __restrict__ keep,
-                                       const int32_t* __restrict__ cu, int C, int W) {
+                                       const int32_t* __restrict__ fold,
+                                       const int32_t* __restrict__ keep, const int32_t* __restrict__ cu, int C,
+                                       int W) {
+  lx::pdl_trigger();
+  lx::pdl_wait();
   const int s = blockIdx.y;
   const int c = blockIdx.x * blockDim.x + threadIdx.x;
   if (c >= C) return;
   const int start = cu[s], len = cu[s + 1] - start;
   const bool has = has_state[s] != 0;
   const int64_t slot = slot_ids[s];
-  const int64_t hidx = hist_ids ? hist_ids[s] : 0;
   float* st = state + slot * (W - 1) * C;
-  float* hs = hist + hidx * kMaxPending * C;
+  float* hs = hist + (hist_ids ? hist_ids[s] : 0) * kMaxPending * C;
   const int f = fold[s], kp = keep[s];
   if (f > 0) {
     float nv[7];
@@ -171,6 +175,8 @@ struct SpecScanArgs {
 
 template <int NI>
 __global__ void __launch_bounds__(256) spec_scan_kernel(const SpecScanArgs a) {
+  lx::pdl_trigger();
+  lx::pdl_wait();
   constexpr int BW = 16 * NI;
   __shared__ __align__(16) float stage[2][kChunk * kRowMax];
   __shared__ float dts[2][kChunk], decays[2][kChunk];
@@ -190,8 +196,8 @@ __global__ void __launch_bounds__(256) spec_scan_kernel(const SpecScanArgs a) {
   const int start = a.cu[s], len = a.cu[s + 1] - start;
   const int nchunks = (len + kChunk - 1) / kChunk;
   const int64_t slot = a.slot_ids[s];
-  const int64_t hidx = a.hist_ids ? a.hist_ids[s] : 0;
   float* st = a.state + (slot * a.H + h) * P * N;
+  const int64_t hidx = a.hist_ids ? a.hist_ids[s] : 0;
   float* hs = a.hist + (hidx * a.H + h) * kMaxPending * HS;
   const bool has = a.has_state[s] != 0;
   const int fold = a.fold[s], keep = a.keep[s];
@@ -324,7 +330,7 @@ __global__ void __launch_bounds__(256) spec_scan_kernel(const SpecScanArgs a) {
 
 template <int NI>
 int launch_spec_scan(const SpecScanArgs& args, int n_seq, int threads, hipStream_t s) {
-  spec_scan_kernel<NI><<<dim3(args.H, n_seq), threads, 0, s>>>(args);
+  lx::launch_pdl(spec_scan_kernel<NI>, dim3(args.H, n_seq), threads, 0, s, args);
   return lx::launch_status();
 }
 
@@ -333,38 +339,32 @@ int launch_spec_scan(const SpecScanArgs& args, int n_seq, int threads, hipStream
 constexpr int kGemvThreads = 256;
 constexpr int kGemvRows = 8;
 
-// One block per output column n. Thread t takes k = t, t + 256, ... in order with one sum per input
-// row; the warps' sums are then added in warp order. No step of that order depends on M.
+// One block per (output column n, input row m). Thread t takes k = t, t + 256, ... in order with one sum for its row;
+// the warps' sums are then added in warp order. No step of that order depends on M, so each row's bits are the same
+// whether it runs alone or beside seven others. (One block per column read every row of x in the same block; one
+// block per row and column gives the GPU eight times the blocks for the same arithmetic.)
 __global__ void __launch_bounds__(kGemvThreads) gemv_f32_kernel(const float* __restrict__ x, int ld_x,
                                                                const float* __restrict__ w,
                                                                const float* __restrict__ bias, float* __restrict__ y,
                                                                int ld_y, int M, int K) {
-  __shared__ float part[kGemvThreads / 32][kGemvRows];
-  const int n = blockIdx.x;
+  lx::pdl_trigger();
+  lx::pdl_wait();
+  __shared__ float part[kGemvThreads / 32];
+  const int n = blockIdx.x, m = blockIdx.y;
   const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
   const float* wr = w + static_cast<int64_t>(n) * K;
-  float acc[kGemvRows];
-#pragma unroll
-  for (int m = 0; m < kGemvRows; ++m) acc[m] = 0.0f;
-  for (int k = threadIdx.x; k < K; k += kGemvThreads) {
-    const float wv = wr[k];
-#pragma unroll
-    for (int m = 0; m < kGemvRows; ++m)
-      if (m < M) acc[m] = fmaf(wv, x[static_cast<int64_t>(m) * ld_x + k], acc[m]);
-  }
-#pragma unroll
-  for (int m = 0; m < kGemvRows; ++m) acc[m] = lx::warp_sum(acc[m]);
-  if (lane == 0) {
-#pragma unroll
-    for (int m = 0; m < kGemvRows; ++m) part[warp][m] = acc[m];
-  }
+  const float* xr = x + static_cast<int64_t>(m) * ld_x;
+  float acc = 0.0f;
+  for (int k = threadIdx.x; k < K; k += kGemvThreads) acc = fmaf(wr[k], xr[k], acc);
+  acc = lx::warp_sum(acc);
+  if (lane == 0) part[warp] = acc;
   __syncthreads();
-  if (threadIdx.x < M) {
+  if (threadIdx.x == 0) {
     float sum = 0.0f;
 #pragma unroll
-    for (int i = 0; i < kGemvThreads / 32; ++i) sum += part[i][threadIdx.x];
+    for (int i = 0; i < kGemvThreads / 32; ++i) sum += part[i];
     if (bias) sum += bias[n];
-    y[static_cast<int64_t>(threadIdx.x) * ld_y + n] = sum;
+    y[static_cast<int64_t>(m) * ld_y + n] = sum;
   }
 }
 
@@ -625,6 +625,8 @@ __global__ void __launch_bounds__(kThreads) penalize_kernel(float* __restrict__ 
 __global__ void __launch_bounds__(kThreads) probs_kernel(const float* __restrict__ logits, int V,
                                                          const lx_spec_filter* __restrict__ filters,
                                                          float* __restrict__ probs) {
+  lx::pdl_trigger();
+  lx::pdl_wait();
   __shared__ FilterShared sh;
   const int r = blockIdx.x;
   const int tid = threadIdx.x;
@@ -663,6 +665,8 @@ __global__ void __launch_bounds__(kThreads) verify_kernel(const float* __restric
                                                           const int32_t* __restrict__ cu,
                                                           const lx_spec_rng* __restrict__ rng,
                                                           int32_t* __restrict__ accepted, int32_t* __restrict__ next) {
+  lx::pdl_trigger();
+  lx::pdl_wait();
   __shared__ float red[32];
   __shared__ int redi[32];
   __shared__ int s_j;
@@ -722,6 +726,8 @@ __global__ void __launch_bounds__(kThreads) verify_kernel(const float* __restric
 // One block per row: argmax with ties to the lower index.
 __global__ void __launch_bounds__(kThreads) argmax_kernel(const float* __restrict__ logits, int V,
                                                           int32_t* __restrict__ out) {
+  lx::pdl_trigger();
+  lx::pdl_wait();
   __shared__ float red[32];
   __shared__ int redi[32];
   const float* l = logits + static_cast<int64_t>(blockIdx.x) * V;
@@ -739,6 +745,8 @@ __global__ void __launch_bounds__(kThreads) argmax_kernel(const float* __restric
 __global__ void greedy_accept_kernel(const int32_t* __restrict__ amax, const int32_t* __restrict__ tokens,
                                      const int32_t* __restrict__ cu, int n_seq, int32_t* __restrict__ accepted,
                                      int32_t* __restrict__ next) {
+  lx::pdl_trigger();
+  lx::pdl_wait();
   const int s = blockIdx.x * blockDim.x + threadIdx.x;
   if (s >= n_seq) return;
   const int start = cu[s], k = cu[s + 1] - start - 1;
@@ -753,6 +761,8 @@ __global__ void __launch_bounds__(kThreads) sample_kernel(const float* __restric
                                                           const int32_t* __restrict__ rows,
                                                           const lx_spec_rng* __restrict__ rng, uint32_t domain,
                                                           int32_t* __restrict__ tokens) {
+  lx::pdl_trigger();
+  lx::pdl_wait();
   __shared__ float red[32];
   __shared__ int redi[32];
   const int i = blockIdx.x;
@@ -786,6 +796,8 @@ struct RopeFreqs {
 // this card, and made this the drafter's slowest small kernel.)
 __global__ void head_norm_rope_kernel(float* __restrict__ x, int ld_x, int rows, int heads, int Dh,
                                       const __hip_bfloat16* __restrict__ w, float eps, int64_t pos0, RopeFreqs f) {
+  lx::pdl_trigger();
+  lx::pdl_wait();
   const int warp = static_cast<int>((static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5);
   const int lane = threadIdx.x & 31;
   if (warp >= rows * heads) return;
@@ -826,6 +838,8 @@ __global__ void __launch_bounds__(kAttnThreads) block_attention_kernel(
     const float* __restrict__ q, int ld_q, const float* __restrict__ k_ctx, const float* __restrict__ v_ctx, int n_ctx,
     const float* __restrict__ k_blk, const float* __restrict__ v_blk, int ld_blk, float* __restrict__ out, int ld_out,
     int B, int H, int KVH, int Dh, float scale) {
+  lx::pdl_trigger();
+  lx::pdl_wait();
   extern __shared__ float sm[];  // query [Dh], partial sums [kAttnThreads], scores [n_ctx + B]
   __shared__ float red[32];
   const int h = blockIdx.x, b = blockIdx.y, kv = h / (H / KVH), n = n_ctx + B, tid = threadIdx.x;
@@ -887,12 +901,11 @@ extern "C" int lx_spec_conv1d(const float* x, int ld_x, const void* w, const voi
   if (n_seq <= 0) return 0;
   if (C <= 0 || W < 1 || W > 8 || ld_x < C || n_seq > 65535) return static_cast<int>(hipErrorInvalidValue);
   auto s = static_cast<hipStream_t>(stream);
-  spec_conv_out_kernel<<<dim3((C + 31) / 32, n_seq), dim3(32, 8), 0, s>>>(
-      x, ld_x, static_cast<const __hip_bfloat16*>(w), static_cast<const __hip_bfloat16*>(bias), conv_state, conv_hist,
-      slot_ids, hist_ids, has_state, fold, keep, cu_seqlens, out, C, W);
-  spec_conv_state_kernel<<<dim3((C + 127) / 128, n_seq), 128, 0, s>>>(x, ld_x, conv_state, conv_hist, slot_ids,
-                                                                      hist_ids, has_state, fold, keep, cu_seqlens,
-                                                                      C, W);
+  lx::launch_pdl(spec_conv_out_kernel, dim3((C + 31) / 32, n_seq), dim3(32, 8), 0, s,
+                 x, ld_x, static_cast<const __hip_bfloat16*>(w), static_cast<const __hip_bfloat16*>(bias), conv_state,
+                 conv_hist, slot_ids, hist_ids, has_state, fold, keep, cu_seqlens, out, C, W);
+  lx::launch_pdl(spec_conv_state_kernel, dim3((C + 127) / 128, n_seq), 128, 0, s, x, ld_x, conv_state, conv_hist,
+                 slot_ids, hist_ids, has_state, fold, keep, cu_seqlens, C, W);
   return lx::launch_status();
 }
 
@@ -908,9 +921,8 @@ extern "C" int lx_spec_ssm_scan(const float* x, int ld_x, const float* dt_raw, i
   if (ld_x < H * P || ld_dt < H || ld_bc < G * N) return static_cast<int>(hipErrorInvalidValue);
   const int threads = (4 * P + 31) / 32 * 32;
   const int ni = ((N + 3) / 4 + 3) / 4;
-  const SpecScanArgs args{x,         ld_x,     dt_raw,   ld_dt,     B,        C,    ld_bc,  A_log,
-                          D,         dt_bias,  ssm_state, ssm_hist, slot_ids, hist_ids, has_state, fold,
-                          keep,      cu_seqlens, y,     H,        P,        G,    N};
+  const SpecScanArgs args{x,         ld_x,     dt_raw,   ld_dt,     B,        C,    ld_bc,  A_log, D,  dt_bias,
+                          ssm_state, ssm_hist, slot_ids, hist_ids,  has_state, fold, keep,   cu_seqlens, y, H, P, G, N};
   auto s = static_cast<hipStream_t>(stream);
   if (ni <= 1) return launch_spec_scan<1>(args, n_seq, threads, s);
   if (ni <= 2) return launch_spec_scan<2>(args, n_seq, threads, s);
@@ -924,7 +936,7 @@ extern "C" int lx_spec_gemv_f32(const float* x, int ld_x, const float* w, const 
   if (M == 0 || N == 0) return 0;
   if (M < 0 || M > kGemvRows || K <= 0 || ld_x < K || ld_y < N || !x || !w || !y)
     return static_cast<int>(hipErrorInvalidValue);
-  gemv_f32_kernel<<<N, kGemvThreads, 0, static_cast<hipStream_t>(stream)>>>(x, ld_x, w, bias, y, ld_y, M, K);
+  lx::launch_pdl(gemv_f32_kernel, dim3(N, M), kGemvThreads, 0, static_cast<hipStream_t>(stream), x, ld_x, w, bias, y, ld_y, M, K);
   return lx::launch_status();
 }
 
@@ -932,7 +944,7 @@ extern "C" int lx_spec_probs(const float* logits, int V, const lx_spec_filter* f
                              void* stream) {
   if (rows <= 0) return 0;
   if (V <= 0 || V > (1 << 24) || !logits || !filters || !probs) return static_cast<int>(hipErrorInvalidValue);
-  probs_kernel<<<rows, kThreads, 0, static_cast<hipStream_t>(stream)>>>(logits, V, filters, probs);
+  lx::launch_pdl(probs_kernel, rows, kThreads, 0, static_cast<hipStream_t>(stream), logits, V, filters, probs);
   return lx::launch_status();
 }
 
@@ -950,7 +962,7 @@ extern "C" int lx_spec_verify(const float* p, const float* q, int V, const int32
   if (n_seq <= 0) return 0;
   if (V <= 0 || V > (1 << 24) || !p || !tokens || !cu_seqlens || !rng || !accepted || !next)
     return static_cast<int>(hipErrorInvalidValue);
-  verify_kernel<<<n_seq, kThreads, 0, static_cast<hipStream_t>(stream)>>>(p, q, V, tokens, cu_seqlens, rng, accepted,
+  lx::launch_pdl(verify_kernel, n_seq, kThreads, 0, static_cast<hipStream_t>(stream), p, q, V, tokens, cu_seqlens, rng, accepted,
                                                                            next);
   return lx::launch_status();
 }
@@ -962,8 +974,8 @@ extern "C" int lx_spec_verify_greedy(const float* logits, int V, const int32_t* 
   if (V <= 0 || !logits || !tokens || !cu_seqlens || !argmax || !accepted || !next)
     return static_cast<int>(hipErrorInvalidValue);
   auto s = static_cast<hipStream_t>(stream);
-  argmax_kernel<<<rows, kThreads, 0, s>>>(logits, V, argmax);
-  greedy_accept_kernel<<<(n_seq + 127) / 128, 128, 0, s>>>(argmax, tokens, cu_seqlens, n_seq, accepted, next);
+  lx::launch_pdl(argmax_kernel, rows, kThreads, 0, s, logits, V, argmax);
+  lx::launch_pdl(greedy_accept_kernel, (n_seq + 127) / 128, 128, 0, s, argmax, tokens, cu_seqlens, n_seq, accepted, next);
   return lx::launch_status();
 }
 
@@ -971,7 +983,7 @@ extern "C" int lx_spec_sample(const float* probs, int V, const int32_t* rows, co
                               int n, int32_t* tokens, void* stream) {
   if (n <= 0) return 0;
   if (V <= 0 || V > (1 << 24) || !probs || !rng || !tokens) return static_cast<int>(hipErrorInvalidValue);
-  sample_kernel<<<n, kThreads, 0, static_cast<hipStream_t>(stream)>>>(probs, V, rows, rng, domain, tokens);
+  lx::launch_pdl(sample_kernel, n, kThreads, 0, static_cast<hipStream_t>(stream), probs, V, rows, rng, domain, tokens);
   return lx::launch_status();
 }
 
@@ -983,8 +995,7 @@ extern "C" int lx_spec_head_norm_rope(float* x, int ld_x, int rows, int heads, i
   RopeFreqs f;
   for (int i = 0; i < head_dim / 2; ++i) f.inv[i] = std::pow(theta, -2.0 * i / head_dim);
   const int64_t threads = static_cast<int64_t>(rows) * heads * 32;
-  head_norm_rope_kernel<<<static_cast<unsigned>((threads + 255) / 256), 256, 0, static_cast<hipStream_t>(stream)>>>(
-      x, ld_x, rows, heads, head_dim, static_cast<const __hip_bfloat16*>(norm_w), eps, pos0, f);
+  lx::launch_pdl(head_norm_rope_kernel, static_cast<unsigned>((threads + 255) / 256), 256, 0, static_cast<hipStream_t>(stream), x, ld_x, rows, heads, head_dim, static_cast<const __hip_bfloat16*>(norm_w), eps, pos0, f);
   return lx::launch_status();
 }
 
@@ -1001,7 +1012,6 @@ extern "C" int lx_spec_block_attention(const float* q, int ld_q, const float* k_
     return static_cast<int>(hipErrorInvalidValue);
   const size_t smem = sizeof(float) * (static_cast<size_t>(head_dim) + kAttnThreads + n_ctx + B);
   if (smem > 48 * 1024) return static_cast<int>(hipErrorInvalidValue);
-  block_attention_kernel<<<dim3(H, B), kAttnThreads, smem, static_cast<hipStream_t>(stream)>>>(
-      q, ld_q, k_ctx, v_ctx, n_ctx, k_blk, v_blk, ld_blk, out, ld_out, B, H, KVH, head_dim, scale);
+  lx::launch_pdl(block_attention_kernel, dim3(H, B), kAttnThreads, smem, static_cast<hipStream_t>(stream), q, ld_q, k_ctx, v_ctx, n_ctx, k_blk, v_blk, ld_blk, out, ld_out, B, H, KVH, head_dim, scale);
   return lx::launch_status();
 }

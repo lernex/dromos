@@ -1,6 +1,6 @@
 --- a/mamba.cu
 +++ b/mamba.cu
-@@ -95,12 +95,11 @@
+@@ -107,12 +107,11 @@
  
  __host__ __device__ constexpr int round4(int v) { return (v + 3) & ~3; }
  
@@ -18,3 +18,44 @@
  
  // One block per (head, sequence). Four lanes own each state row p. Lane q holds the chunks of four
  // columns at 4 * (q + 4 i) for i < NI in registers for the whole sequence, so a row needs NI * 4
+@@ -492,7 +491,7 @@
+   // group. Each block reads the group's B and C state before the barrier, and rank 0 moves it on after it, so no block
+   // writes state another still reads. The norm sums the group's K channels in the order the last block did (thread t
+   // takes channels t, t + 256, ...), reading each channel's y from the head block that owns it, so the bits are the same.
+-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
++#if 0  // HIP has no thread-block clusters: the cluster path is compiled out (cluster_on() is false)
+   if constexpr (kCluster) {
+     const cooperative_groups::cluster_group cluster = cooperative_groups::this_cluster();
+     const int hpg = H / G, rank = h - g * hpg;
+@@ -583,14 +582,8 @@
+ 
+ // Whether the group norm runs on clusters: the device launches them (sm_90 and up). LX_MAMBA_ATOMIC=1 takes the counter
+ // path on any device, so the suite can check both.
+-inline bool cluster_on() {
+-  static const bool forced_atomic = std::getenv("LX_MAMBA_ATOMIC") != nullptr;
+-  if (forced_atomic) return false;
+-  int dev = 0, v = 0;
+-  if (hipGetDevice(&dev) != hipSuccess || hipDeviceGetAttribute(&v, hipDeviceAttributeClusterLaunch, dev) != hipSuccess)
+-    return false;
+-  return v != 0;
+-}
++// HIP has no thread-block clusters (common.cuh: kNoClusterArch), so the group norm takes the counter path everywhere.
++inline bool cluster_on() { return false; }
+ 
+ // One cluster per group: its hpg head blocks, consecutive in x. A cluster is at most 8 blocks, the portable size.
+ template <int NI>
+@@ -600,13 +593,9 @@
+   cfg.blockDim = dim3(kDecodeThreads);
+   cfg.dynamicSmemBytes = 0;
+   cfg.stream = s;
++  // No cluster attribute: HIP has no clusters, and cluster_on() is never true, so this path is not taken.
+   lx_launch_attr attrs[2] = {};
+   int na = 0;
+-  attrs[na].id = hipLaunchAttributeClusterDimension;
+-  attrs[na].val.clusterDim.x = hpg;
+-  attrs[na].val.clusterDim.y = 1;
+-  attrs[na].val.clusterDim.z = 1;
+-  ++na;
+   if (lx::pdl_new_on()) {
+     attrs[na].id = LX_LAUNCH_ATTR_PDL;
+     attrs[na].val.programmaticStreamSerializationAllowed = 1;

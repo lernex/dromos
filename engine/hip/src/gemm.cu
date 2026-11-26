@@ -5,7 +5,14 @@
 // cuBLASLt is column-major, and a row-major y[M, N] is the column-major y^T[N, M] with leading
 // dimension ld_y. So the product is computed as y^T = w x^T: w is the left operand, transposed
 // (its row-major [N, K] memory is a column-major [K, N] matrix), and x the right operand as stored.
-// M = 1 (decode) is the n = 1 case of the same call; the heuristic picks a GEMV-shaped kernel.
+// By default each problem, row count included, runs the heuristic's first algorithm for it (split-K allowed).
+// Batch-invariant (lx::batch_invariant), one algorithm serves every prefill row count of a shape (pinned_algo): it is
+// chosen at kPinRows without split-K and reused, so a prefill row's bits never depend on how many rows share its step.
+// Decode steps (M <= kDecodeMaxRows) of plain bf16 shapes may run a faster algorithm from the same candidates, listed in
+// kDecodePins: the prefill algorithm has too few tiles at decode row counts (one 128x128 tile column at M = 32, 94 us
+// against a 20 us floor). A decode pin keeps K unsplit, but a different tile can still sum in a different order, so each
+// entry is one that was measured to match the prefill pin bit for bit, and it applies only on the architecture and
+// cuBLASLt it was measured on.
 //
 // The bias goes through cuBLASLt's bias epilogue, which adds after alpha and beta, so the bias
 // has to be alpha * bias. cuBLASLt also wants the bias in the output's dtype. Those two rules mean
@@ -13,7 +20,7 @@
 // (the bf16 GEMM with bf16 y, and the f32 GEMM). Anything else is one small scale-and-convert
 // kernel into a scratch buffer first; the model runs only the direct cases.
 //
-// Plans (descriptors, layouts and the chosen algorithm) are cached per shape. Each device has one
+// Plans (descriptors and layouts) are cached per problem, and each shape's pinned algorithm once. Each device has one
 // handle, one workspace and one bias scratch, shared by every call on it, so the engine issues a
 // device's GEMMs on one stream. The mutex only orders host-side use of those objects.
 
@@ -35,6 +42,14 @@ constexpr size_t kWorkspaceBytes = size_t{32} << 20;
 constexpr int kMaxDevices = 16;
 // Prefill lengths vary, so shapes keep arriving. Flushing a full cache is cheaper than letting it grow.
 constexpr size_t kMaxPlans = 2048;
+// The row count each shape's algorithm is chosen at: the prefill chunk. Every row count of the shape then runs it.
+constexpr int kPinRows = 512;
+// Decode steps of plain bf16 shapes (up to kDecodeMaxRows rows) may take a faster candidate than the prefill pin.
+constexpr int kDecodeMaxRows = 64;
+// kDecodePins was measured bit-identical on compute capability 12.0 with cuBLASLt 13.8. Another architecture or
+// cuBLASLt release can offer a different kernel under the same tile and stage IDs, so it keeps the prefill pin.
+constexpr int kDecodePinsCC = 120;
+constexpr size_t kDecodePinsCublas = 1308;  // hipblasLtGetVersion() / 100
 
 hipError_t to_cuda(hipblasStatus_t status) {
   switch (status) {
@@ -53,8 +68,24 @@ struct PlanKey {
   bool bf16_in, bf16_out;
   bool bias;
   uint32_t align_a, align_b, align_c;
+  bool invariant;  // lx::batch_invariant() when the plan was made: a plan of either mode is never served to the other
   auto operator<=>(const PlanKey&) const = default;
 };
+
+// A PlanKey without the row count: the pinned algorithm is one per shape and per row class (decode or prefill).
+struct AlgoKey {
+  int N, K, ld_x, ld_y;
+  bool bf16_in, bf16_out;
+  bool bias;
+  uint32_t align_a, align_b, align_c;
+  bool decode;  // plain bf16 at a decode row count: the decode pin
+  auto operator<=>(const AlgoKey&) const = default;
+};
+
+AlgoKey algo_key(const PlanKey& k) {
+  const bool decode = k.M <= kDecodeMaxRows && k.bf16_in;  // plain bf16 weights and activations (lx_gemm_bf16)
+  return AlgoKey{k.N, k.K, k.ld_x, k.ld_y, k.bf16_in, k.bf16_out, k.bias, k.align_a, k.align_b, k.align_c, decode};
+}
 
 struct Plan {
   hipblasLtMatmulDesc_t op = nullptr;
@@ -81,6 +112,8 @@ struct DeviceState {
   void* bias_scratch = nullptr;
   size_t bias_scratch_bytes = 0;
   std::map<PlanKey, Plan> plans;
+  std::map<AlgoKey, hipblasLtMatmulAlgo_t> algos;  // never flushed: one entry per shape
+  bool decode_pins = false;  // kDecodePins applies here (the architecture and cuBLASLt it was measured on)
 };
 
 // Created on first use, on the device that is current then. Never destroyed: tearing handles down
@@ -90,11 +123,15 @@ DeviceState* device_state() {
   if (hipGetDevice(&device) != hipSuccess || device < 0 || device >= kMaxDevices) return nullptr;
   static std::array<DeviceState, kMaxDevices> states;
   DeviceState& s = states[device];
-  std::call_once(s.ready, [&s] {
+  std::call_once(s.ready, [&s, device] {
     if (hipblasLtCreate(&s.handle) != HIPBLAS_STATUS_SUCCESS) {
       s.init_error = hipErrorUnknown;
       return;
     }
+    int major = 0, minor = 0;
+    if (hipDeviceGetAttribute(&major, hipDeviceAttributeComputeCapabilityMajor, device) == hipSuccess &&
+        hipDeviceGetAttribute(&minor, hipDeviceAttributeComputeCapabilityMinor, device) == hipSuccess)
+      s.decode_pins = major * 10 + minor == kDecodePinsCC && hipblasLtGetVersion() / 100 == kDecodePinsCublas;
     s.init_error = hipMalloc(&s.workspace, kWorkspaceBytes);
   });
   return &s;
@@ -119,8 +156,9 @@ hipblasStatus_t set_pref_attr(hipblasLtMatmulPreference_t pref, hipblasLtMatmulP
   return hipblasLtMatmulPreferenceSetAttribute(pref, attr, &v, sizeof(T));
 }
 
-// Builds the plan for one key into p. On failure p holds whatever was created; the caller destroys it.
-hipblasStatus_t build_plan(DeviceState& s, const PlanKey& k, hipDataType bias_type, Plan& p) {
+// The matmul descriptor and the three layouts for one key, no algorithm yet. On failure p holds whatever was
+// created; the caller destroys it.
+hipblasStatus_t describe(const PlanKey& k, hipDataType bias_type, Plan& p) {
   const hipDataType in = k.bf16_in ? HIP_R_16BF : HIP_R_32F;
   const hipDataType out = k.bf16_out ? HIP_R_16BF : HIP_R_32F;
   const uint64_t M = k.M, N = k.N, K = k.K;
@@ -149,8 +187,11 @@ hipblasStatus_t build_plan(DeviceState& s, const PlanKey& k, hipDataType bias_ty
   if (auto st = hipblasLtMatrixLayoutCreate(&p.b, in, K, M, k.ld_x); st != HIPBLAS_STATUS_SUCCESS) return st;
   if (auto st = hipblasLtMatrixLayoutCreate(&p.c, out, N, M, k.ld_y); st != HIPBLAS_STATUS_SUCCESS) return st;
 
-  hipblasLtMatmulPreference_t pref = nullptr;
-  if (auto st = hipblasLtMatmulPreferenceCreate(&pref); st != HIPBLAS_STATUS_SUCCESS) return st;
+  return HIPBLAS_STATUS_SUCCESS;
+}
+
+// The workspace, the key's alignments, and which reduction schemes a candidate may use.
+hipblasStatus_t set_prefs(hipblasLtMatmulPreference_t pref, const PlanKey& k, uint32_t reductions) {
   hipblasStatus_t st = set_pref_attr(pref, HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, kWorkspaceBytes);
 #if defined(HIPBLASLT_MATMUL_PREF_MIN_ALIGNMENT_A_BYTES)
   if (st == HIPBLAS_STATUS_SUCCESS) st = set_pref_attr(pref, HIPBLASLT_MATMUL_PREF_MIN_ALIGNMENT_A_BYTES, k.align_a);
@@ -161,20 +202,129 @@ hipblasStatus_t build_plan(DeviceState& s, const PlanKey& k, hipDataType bias_ty
   // hipBLASLt 7.2.4 has no minimum-alignment preference, so its heuristic is not told the operands'
   // alignment. An operand narrower than 16 bytes is refused rather than handed to a kernel that might
   // read it misaligned. The 16-byte bound is a guess to revisit on AMD hardware (see README.md).
-  if (k.align_a < 16 || k.align_b < 16 || k.align_c < 16) {
-    hipblasLtMatmulPreferenceDestroy(pref);
-    return HIPBLAS_STATUS_NOT_SUPPORTED;
-  }
+  // The caller destroys pref on every path, so this returns without destroying it.
+  if (k.align_a < 16 || k.align_b < 16 || k.align_c < 16) return HIPBLAS_STATUS_NOT_SUPPORTED;
 #endif
+  if (st == HIPBLAS_STATUS_SUCCESS) st = set_pref_attr(pref, HIPBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK, reductions);
+  return st;
+}
 
+// The decode pins: a plain bf16 shape the model runs at decode rows takes, from the candidates the prefill pin is chosen
+// from, the one with this tile and stage configuration. Each entry was the fastest candidate for its shape at 8, 32 and
+// 64 rows that matched the prefill pin to the bit on every row (a sweep of cuBLASLt's candidates at 512 rows with the
+// engine's alignments, the output dtype each shape runs with). tests/kernels/test_gemm_rows.py checks every entry against
+// the prefill pin through the real call. A shape with no entry, or whose entry is not offered, keeps the prefill pin.
+struct DecodePin {
+  int N, K;
+  uint32_t tile, stages;
+};
+constexpr DecodePin kDecodePins[] = {
+    {1024, 512, 17, 35},   {1024, 768, 17, 35},    {1024, 1024, 17, 35},  {1024, 2048, 17, 35},
+    {1024, 2560, 17, 35},  {1536, 1024, 27, 34},   {2048, 256, 15, 12},   {2048, 1024, 15, 12},
+    {2048, 2048, 15, 12},  {2048, 4096, 15, 12},   {2560, 256, 15, 12},   {2560, 1024, 15, 12},
+    {2560, 5120, 200, 35}, {3072, 2048, 15, 12},   {10304, 2048, 135, 35}, {65536, 2048, 21, 35},
+    {65536, 2560, 15, 35},
+};
+
+uint32_t algo_attr(const hipblasLtMatmulAlgo_t& algo, hipblasLtMatmulAlgoConfigAttributes_t attr) {
+  uint32_t v = 0;
+  size_t written = 0;
+  hipblasLtMatmulAlgoConfigGetAttribute(&algo, attr, &v, sizeof v, &written);
+  return v;
+}
+
+// The default: the heuristic's first algorithm for this problem at its own row count, any reduction scheme.
+hipblasStatus_t heuristic_algo(DeviceState& s, const PlanKey& key, hipDataType bias_type, hipblasLtMatmulAlgo_t& out) {
+  Plan probe;
+  hipblasStatus_t st = describe(key, bias_type, probe);
+  hipblasLtMatmulPreference_t pref = nullptr;
+  if (st == HIPBLAS_STATUS_SUCCESS) st = hipblasLtMatmulPreferenceCreate(&pref);
+  if (st == HIPBLAS_STATUS_SUCCESS) st = set_prefs(pref, key, HIPBLASLT_REDUCTION_SCHEME_MASK);
   hipblasLtMatmulHeuristicResult_t best{};
   int found = 0;
   if (st == HIPBLAS_STATUS_SUCCESS)
-    st = hipblasLtMatmulAlgoGetHeuristic(s.handle, p.op, p.a, p.b, p.c, p.c, pref, 1, &best, &found);
-  hipblasLtMatmulPreferenceDestroy(pref);
+    st = hipblasLtMatmulAlgoGetHeuristic(s.handle, probe.op, probe.a, probe.b, probe.c, probe.c, pref, 1, &best, &found);
+  if (pref) hipblasLtMatmulPreferenceDestroy(pref);
+  probe.destroy();
   if (st != HIPBLAS_STATUS_SUCCESS) return st;
   if (found == 0 || best.state != HIPBLAS_STATUS_SUCCESS) return HIPBLAS_STATUS_NOT_SUPPORTED;
-  p.algo = best.algo;
+  out = best.algo;
+  return HIPBLAS_STATUS_SUCCESS;
+}
+
+// Batch-invariant: the algorithm this shape runs at its row class. Both classes choose from the same candidates: the
+// heuristic's order at kPinRows, without split-K (checked in the algorithm's own config as well). The prefill pin is the
+// first of them. A decode pin changes speed, not bits, because each kDecodePins entry was measured to match the prefill
+// pin (s.decode_pins).
+hipblasStatus_t pinned_algo(DeviceState& s, const PlanKey& key, hipDataType bias_type, hipblasLtMatmulAlgo_t& out) {
+  if (!key.invariant) return heuristic_algo(s, key, bias_type, out);
+  const AlgoKey ak = algo_key(key);
+  if (auto it = s.algos.find(ak); it != s.algos.end()) {
+    out = it->second;
+    return HIPBLAS_STATUS_SUCCESS;
+  }
+  PlanKey ref = key;
+  ref.M = kPinRows;
+  Plan probe;
+  hipblasStatus_t st = describe(ref, bias_type, probe);
+  hipblasLtMatmulPreference_t pref = nullptr;
+  if (st == HIPBLAS_STATUS_SUCCESS) st = hipblasLtMatmulPreferenceCreate(&pref);
+  if (st == HIPBLAS_STATUS_SUCCESS) st = set_prefs(pref, ref, HIPBLASLT_REDUCTION_SCHEME_NONE);
+
+  constexpr int kCandidates = 16;
+  std::array<hipblasLtMatmulHeuristicResult_t, kCandidates> candidates{};
+  int found = 0;
+  if (st == HIPBLAS_STATUS_SUCCESS)
+    st = hipblasLtMatmulAlgoGetHeuristic(s.handle, probe.op, probe.a, probe.b, probe.c, probe.c, pref, kCandidates,
+                                        candidates.data(), &found);
+  if (pref) hipblasLtMatmulPreferenceDestroy(pref);
+  std::array<hipblasLtMatmulAlgo_t, kCandidates> passing{};
+  int count = 0;
+  for (int i = 0; st == HIPBLAS_STATUS_SUCCESS && i < found; ++i) {
+    if (candidates[i].state != HIPBLAS_STATUS_SUCCESS) continue;
+    uint32_t splitk = 0, scheme = 1;
+    size_t written = 0;
+    if (hipblasLtMatmulAlgoConfigGetAttribute(&candidates[i].algo, HIPBLASLT_ALGO_CONFIG_SPLITK_NUM, &splitk,
+                                             sizeof splitk, &written) != HIPBLAS_STATUS_SUCCESS)
+      continue;
+    if (hipblasLtMatmulAlgoConfigGetAttribute(&candidates[i].algo, HIPBLASLT_ALGO_CONFIG_REDUCTION_SCHEME, &scheme,
+                                             sizeof scheme, &written) != HIPBLAS_STATUS_SUCCESS)
+      continue;
+    if (splitk != 1 || scheme != HIPBLASLT_REDUCTION_SCHEME_NONE) continue;
+    passing[count++] = candidates[i].algo;
+  }
+  probe.destroy();
+  if (st != HIPBLAS_STATUS_SUCCESS) return st;
+  if (count == 0) return HIPBLAS_STATUS_NOT_SUPPORTED;
+
+  out = passing[0];  // the prefill pin
+  if (ak.decode && s.decode_pins) {
+    for (const DecodePin& pin : kDecodePins) {
+      if (pin.N != ak.N || pin.K != ak.K) continue;
+      for (int j = 0; j < count; ++j) {
+        if (algo_attr(passing[j], HIPBLASLT_ALGO_CONFIG_TILE_ID) == pin.tile &&
+            algo_attr(passing[j], HIPBLASLT_ALGO_CONFIG_STAGES_ID) == pin.stages) {
+          out = passing[j];
+          break;
+        }
+      }
+      break;
+    }
+  }
+  s.algos.emplace(ak, out);
+  return HIPBLAS_STATUS_SUCCESS;
+}
+
+// The plan for one key into p: its descriptor and layouts, and the shape's pinned algorithm, checked to run at this row
+// count. On failure p holds whatever was created; the caller destroys it.
+hipblasStatus_t build_plan(DeviceState& s, const PlanKey& k, hipDataType bias_type, Plan& p) {
+  if (auto st = describe(k, bias_type, p); st != HIPBLAS_STATUS_SUCCESS) return st;
+  hipblasLtMatmulAlgo_t algo{};
+  if (auto st = pinned_algo(s, k, bias_type, algo); st != HIPBLAS_STATUS_SUCCESS) return st;
+  hipblasLtMatmulHeuristicResult_t check{};
+  if (auto st = hipblasLtMatmulAlgoCheck(s.handle, p.op, p.a, p.b, p.c, p.c, &algo, &check); st != HIPBLAS_STATUS_SUCCESS)
+    return st;
+  p.algo = algo;
   return HIPBLAS_STATUS_SUCCESS;
 }
 
@@ -203,6 +353,8 @@ hipError_t ensure_scratch(DeviceState& s, size_t bytes) {
 // out[i] = alpha * bias[i], rounded to TOut.
 template <typename TIn, typename TOut>
 __global__ void scale_bias_kernel(const TIn* __restrict__ bias, float alpha, TOut* __restrict__ out, int n) {
+  lx::pdl_trigger();
+  lx::pdl_wait();
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i < n) out[i] = lx::from_f32<TOut>(alpha * lx::to_f32(bias[i]));
 }
@@ -210,7 +362,7 @@ __global__ void scale_bias_kernel(const TIn* __restrict__ bias, float alpha, TOu
 template <typename TIn, typename TOut>
 void launch_scale_bias(const void* bias, float alpha, void* out, int n, hipStream_t stream) {
   const int blocks = (n + 255) / 256;
-  scale_bias_kernel<TIn, TOut><<<blocks, 256, 0, stream>>>(static_cast<const TIn*>(bias), alpha,
+  lx::launch_pdl(scale_bias_kernel<TIn, TOut>, blocks, 256, 0, stream, static_cast<const TIn*>(bias), alpha,
                                                             static_cast<TOut*>(out), n);
 }
 
@@ -275,6 +427,7 @@ hipError_t run(const Problem& q) {
       .align_a = alignment(q.w, static_cast<uint64_t>(q.K) * in_bytes),
       .align_b = alignment(q.x, static_cast<uint64_t>(q.ld_x) * in_bytes),
       .align_c = alignment(q.y, static_cast<uint64_t>(q.ld_y) * out_bytes),
+      .invariant = lx::batch_invariant(),
   };
 
   auto it = s->plans.find(key);

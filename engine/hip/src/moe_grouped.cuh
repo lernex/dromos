@@ -201,6 +201,8 @@ struct DownEpi {
 template <int kKind, int kArch, int BM, int BN, int WM, int WN, int ST, int RB, class Prob, class Epi>
 __global__ void __launch_bounds__(WM * WN * 32, (lx::tc::Config<kKind, kArch, BM, BN, WM, WN, ST, RB>::kMinBlocks))
     grouped_kernel(const GroupedParams pp, const typename Epi::Params ep) {
+  lx::pdl_trigger();
+  lx::pdl_wait();
   extern __shared__ __align__(128) uint8_t smem[];
   lx::tc::gemm_body<kKind, kArch, BM, BN, WM, WN, ST, RB, Prob, Epi>(pp, ep, smem);
 }
@@ -219,7 +221,7 @@ inline int launch_grouped(GroupedParams pp, const typename Epi::Params& ep, cons
   pp.tiles = tt.table[bm_slot(BM)];
   pp.tiles_n = (pp.N + BN - 1) / BN;
   const int64_t grid = static_cast<int64_t>(tt.capacity[bm_slot(BM)]) * pp.tiles_n;
-  kernel<<<static_cast<unsigned>(grid), C::kThreads, C::kSmem, s>>>(pp, ep);
+  lx::launch_pdl(kernel, static_cast<unsigned>(grid), C::kThreads, C::kSmem, s, pp, ep);
   return lx::launch_status();
 }
 
@@ -231,6 +233,7 @@ struct Variant {
   int bm;
   GateUpFn gate_up;
   DownFn down;
+  int min_pairs = 0, max_pairs = 0;  // a variant picked for [min_pairs, max_pairs] (token, slot) pairs, see pick()
 };
 
 template <int kKind, int kArch>
@@ -257,12 +260,15 @@ LX_MOEG_FAMILY(kW4A8, 120)
 #undef LX_MOEG_FAMILY
 
 // A variant: BMxBN (BM one of the table heights), warps, stages, A bytes per row per k-tile; both stages.
-#define LX_MV(K, A, BM, BN, WM, WN, ST, RB)                                                          \
+// B rows must be 128 bytes or more per k-tile (gemm_tc.cuh, Config::kBRow): a 64-byte row segment streams at 604 GB/s
+// against 853 GB/s for 128 bytes. The W8F8 family's variants are RB = 256 for that reason. Check any new variant's kBRow.
+#define LX_MVP(K, A, BM, BN, WM, WN, ST, RB, MINP, MAXP)                                             \
   Variant {                                                                                          \
     #BM "x" #BN "_w" #WM "x" #WN "_s" #ST "_k" #RB, BM,                                              \
         launch_grouped<lx::tc::K, A, BM, BN, WM, WN, ST, RB, GateUpProb, GateUpEpi>,                 \
-        launch_grouped<lx::tc::K, A, BM, BN, WM, WN, ST, RB, DownProb, DownEpi>                      \
+        launch_grouped<lx::tc::K, A, BM, BN, WM, WN, ST, RB, DownProb, DownEpi>, MINP, MAXP          \
   }
+#define LX_MV(K, A, BM, BN, WM, WN, ST, RB) LX_MVP(K, A, BM, BN, WM, WN, ST, RB, 0, 0)
 #define LX_MOEG(K, A, NAME, ...)                                    \
   template <>                                                       \
   const char* Family<lx::tc::K, A>::name() {                        \

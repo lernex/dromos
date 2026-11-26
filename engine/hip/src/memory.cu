@@ -44,6 +44,8 @@ __device__ __forceinline__ float sigmoid(float v) { return 1.0f / (1.0f + expf(-
 // Entries past n_entries are never read, so a bank can hold stale or NaN slots there.
 __global__ void memory_attend_kernel(const float* q, const float* bank_k, const float* bank_v, int n_entries,
                                      int max_entries, __hip_bfloat16* out, int rows, int S, int M) {
+  lx::pdl_trigger();
+  lx::pdl_wait();
   const int row = blockIdx.x * kWarpsPerBlock + (threadIdx.x >> 5);
   if (row >= rows) return;  // the whole warp shares the row, so it leaves together
   const int lane = threadIdx.x & 31;
@@ -93,6 +95,8 @@ __global__ void memory_attend_kernel(const float* q, const float* bank_k, const 
 // independent warp reductions that overlap. Needs M % 4 == 0 for the vector loads to stay aligned.
 __global__ void memory_attend_vec_kernel(const float* q, const float* bank_k, const float* bank_v, int n_entries,
                                          int max_entries, __hip_bfloat16* out, int rows, int S, int M) {
+  lx::pdl_trigger();
+  lx::pdl_wait();
   const int row = blockIdx.x;
   if (row >= rows) return;
   const int lane = threadIdx.x & 31;
@@ -175,6 +179,8 @@ __global__ void memory_attend_vec_kernel(const float* q, const float* bank_k, co
 // with its own block reduction. The summary reads only projected, so it runs last.
 __global__ void memory_fuse_kernel(float* streams, const float* projected, const __hip_bfloat16* gate,
                                    const __hip_bfloat16* gate_bias, float* summary, int S, int D) {
+  lx::pdl_trigger();
+  lx::pdl_wait();
   __shared__ float scratch[32];
   const int t = blockIdx.x;
   const float inv_sqrt_d = rsqrtf(static_cast<float>(D));
@@ -205,6 +211,7 @@ __global__ void memory_fuse_kernel(float* streams, const float* projected, const
 __global__ void __launch_bounds__(kClusterThreads) LX_CLUSTER_DIMS(kCluster)
 memory_fuse_cluster_kernel(float* streams, const float* projected, const __hip_bfloat16* gate,
                            const __hip_bfloat16* gate_bias, float* summary, int S, int D, int W) {
+  lx::pdl_trigger();
   __shared__ float warp_dots[32][kMaxStreams];
   __shared__ float parts[kCluster][kMaxStreams];  // the cluster's shares, [rank][stream]
 
@@ -216,15 +223,22 @@ memory_fuse_cluster_kernel(float* streams, const float* projected, const __hip_b
   const int lane = threadIdx.x & 31;
   const int warp = threadIdx.x >> 5;
 
-  // Padding threads read a valid column (dc) and never write it; streams past S are never loaded.
+  // Padding threads read a valid column (dc) and never write it; streams past S are never loaded. The gate and its
+  // bias are model parameters no kernel writes, so they load before the predecessor finishes.
   const int dc = min(d, D - 1);
-  float x[kMaxStreams], p[kMaxStreams], g_in[kMaxStreams];
+  float g_in[kMaxStreams], gb[kMaxStreams];
+#pragma unroll
+  for (int s = 0; s < kMaxStreams; ++s) {
+    g_in[s] = (s < S) ? lx::to_f32(gate[s * D + dc]) : 0.0f;
+    gb[s] = (s < S) ? lx::to_f32(gate_bias[s]) : 0.0f;
+  }
+  lx::pdl_wait();
+  float x[kMaxStreams], p[kMaxStreams];
 #pragma unroll
   for (int s = 0; s < kMaxStreams; ++s) {
     const int64_t at = base + static_cast<int64_t>(s) * D + dc;
     x[s] = (s < S) ? streams[at] : 0.0f;
     p[s] = (s < S) ? projected[at] : 0.0f;
-    g_in[s] = (s < S) ? lx::to_f32(gate[s * D + dc]) : 0.0f;
   }
   float dot[kMaxStreams];
 #pragma unroll
@@ -266,7 +280,7 @@ memory_fuse_cluster_kernel(float* streams, const float* projected, const __hip_b
 #pragma unroll
     for (int s = 0; s < kMaxStreams; ++s) {
       if (s < S) {
-        const float g = sigmoid(total[s] * inv_sqrt_d + lx::to_f32(gate_bias[s]));
+        const float g = sigmoid(total[s] * inv_sqrt_d + gb[s]);
         streams[base + static_cast<int64_t>(s) * D + d] = x[s] + g * p[s];
         acc += p[s];
       }
@@ -279,6 +293,8 @@ memory_fuse_cluster_kernel(float* streams, const float* projected, const __hip_b
 // Thread 0 writes the result, so the sigmoid runs once per token.
 __global__ void continuation_kernel(const float* logit, const float* state, const float* difference, float limit,
                                     float* out, int D) {
+  lx::pdl_trigger();
+  lx::pdl_wait();
   __shared__ float scratch[32];
   const int t = blockIdx.x;
   const float* st = state + static_cast<int64_t>(t) * D;
@@ -308,13 +324,10 @@ extern "C" int lx_memory_attend(const float* q, const float* bank_k, const float
   if (T <= 0 || S <= 0 || M <= 0) return 0;
   const int rows = T * S;
   if (T <= kDecodeTokens && M % 4 == 0 && M <= 4 * 32 * kLaneVecs) {
-    memory_attend_vec_kernel<<<rows, 32, 0, static_cast<hipStream_t>(stream)>>>(
-        q, bank_k, bank_v, n_entries, max_entries, static_cast<__hip_bfloat16*>(out), rows, S, M);
+    lx::launch_pdl(memory_attend_vec_kernel, rows, 32, 0, static_cast<hipStream_t>(stream), q, bank_k, bank_v, n_entries, max_entries, static_cast<__hip_bfloat16*>(out), rows, S, M);
     return lx::launch_status();
   }
-  memory_attend_kernel<<<(rows + kWarpsPerBlock - 1) / kWarpsPerBlock, 32 * kWarpsPerBlock, 0,
-                         static_cast<hipStream_t>(stream)>>>(
-      q, bank_k, bank_v, n_entries, max_entries, static_cast<__hip_bfloat16*>(out), rows, S, M);
+  lx::launch_pdl(memory_attend_kernel, (rows + kWarpsPerBlock - 1) / kWarpsPerBlock, 32 * kWarpsPerBlock, 0, static_cast<hipStream_t>(stream), q, bank_k, bank_v, n_entries, max_entries, static_cast<__hip_bfloat16*>(out), rows, S, M);
   return lx::launch_status();
 }
 
@@ -332,13 +345,13 @@ int launch_memory_fuse(bool cluster, float* streams, const float* projected, con
   if (cluster) {
     const int W = slice_width(D);
     const int threads = (W + 31) / 32 * 32;  // one thread per owned column
-    memory_fuse_cluster_kernel<<<T * kCluster, threads, 0, s>>>(streams, projected,
+    lx::launch_pdl(memory_fuse_cluster_kernel, T * kCluster, threads, 0, s, streams, projected,
                                                                 static_cast<const __hip_bfloat16*>(gate),
                                                                 static_cast<const __hip_bfloat16*>(gate_bias), summary,
                                                                 S, D, W);
     return lx::launch_status();
   }
-  memory_fuse_kernel<<<T, row_threads(D), 0, s>>>(streams, projected, static_cast<const __hip_bfloat16*>(gate),
+  lx::launch_pdl(memory_fuse_kernel, T, row_threads(D), 0, s, streams, projected, static_cast<const __hip_bfloat16*>(gate),
                                                   static_cast<const __hip_bfloat16*>(gate_bias), summary, S, D);
   return lx::launch_status();
 }
@@ -404,7 +417,6 @@ extern "C" int lx_memory_fuse(float* streams, const float* projected, const void
 extern "C" int lx_continuation_finish(const float* logit, const float* state, const float* difference, float limit,
                                       float* out, int T, int D, void* stream) {
   if (T <= 0 || D <= 0) return 0;
-  continuation_kernel<<<T, row_threads(D), 0, static_cast<hipStream_t>(stream)>>>(
-      logit, state, difference, limit, out, D);
+  lx::launch_pdl(continuation_kernel, T, row_threads(D), 0, static_cast<hipStream_t>(stream), logit, state, difference, limit, out, D);
   return lx::launch_status();
 }

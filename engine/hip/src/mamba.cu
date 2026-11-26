@@ -2,6 +2,8 @@
 // run `translate.py save mamba.cu` to keep the change; do not edit the rules output by hand.
 // Mamba-2 mixer kernels: the causal conv that carries its state between steps, the selective scan
 // (the SSD recurrence) with f32 state per slot, and the gated RMSNorm that follows the scan.
+#include <cstdlib>
+
 #include "common.cuh"
 
 namespace {
@@ -21,6 +23,8 @@ __global__ void conv1d_kernel(const float* __restrict__ x, int ld_x, const __hip
                               const __hip_bfloat16* __restrict__ bias, float* __restrict__ state,
                               const int32_t* __restrict__ slot_ids, const int32_t* __restrict__ has_state,
                               const int32_t* __restrict__ cu, float* __restrict__ out, int C, int W) {
+  lx::pdl_trigger();
+  lx::pdl_wait();
   __shared__ float old[kConvMaxW - 1][kConvCh];  // the old state rows of this block's channels (0 when none)
   const int tx = threadIdx.x, ty = threadIdx.y;
   const int s = blockIdx.y;
@@ -120,6 +124,8 @@ __device__ __forceinline__ void cp_async_wait_all() {}
 // synchronization.
 template <int NI>
 __global__ void __launch_bounds__(256) ssm_scan_kernel(const ScanArgs a) {
+  lx::pdl_trigger();
+  lx::pdl_wait();
   constexpr int BW = 16 * NI;  // B and C row width, padded so every lane's four-column load is in range
   __shared__ __align__(16) float stage[2][kChunk * kRowMax];
   __shared__ float dts[2][kChunk], decays[2][kChunk];
@@ -236,7 +242,7 @@ __global__ void __launch_bounds__(256) ssm_scan_kernel(const ScanArgs a) {
 
 template <int NI>
 int launch_scan(const ScanArgs& args, int n_seq, int threads, hipStream_t s) {
-  ssm_scan_kernel<NI><<<dim3(args.H, n_seq), threads, 0, s>>>(args);
+  lx::launch_pdl(ssm_scan_kernel<NI>, dim3(args.H, n_seq), threads, 0, s, args);
   return lx::launch_status();
 }
 
@@ -246,6 +252,8 @@ int launch_scan(const ScanArgs& args, int n_seq, int threads, hipStream_t s) {
 __global__ void gated_rmsnorm_kernel(const float* __restrict__ y, const float* __restrict__ z, int ld_z,
                                      const __hip_bfloat16* __restrict__ w, __hip_bfloat16* __restrict__ out,
                                      int I, int groups, float eps) {
+  lx::pdl_trigger();
+  lx::pdl_wait();
   __shared__ float scratch[32];
   const int K = I / groups;
   const int t = blockIdx.x / groups, g = blockIdx.x % groups;
@@ -300,14 +308,30 @@ struct DecodeArgs {
   int H, P, G, N, W;
 };
 
-template <int NI>
-__global__ void __launch_bounds__(kDecodeThreads) mamba_decode_kernel(const DecodeArgs a) {
+// One chunk of a block's new state: four columns from one thread, as one float4 when the row is whole float4s.
+__device__ __forceinline__ void store_state_chunk(float* st, int N, bool vec, int n0, const float* v) {
+  if (vec) {
+    if (n0 < N) __stcg(reinterpret_cast<float4*>(st + n0), make_float4(v[0], v[1], v[2], v[3]));
+  } else {
+#pragma unroll
+    for (int e = 0; e < 4; ++e)
+      if (n0 + e < N) __stcg(st + n0 + e, v[e]);
+  }
+}
+
+// One body for both launches. kCluster = false: the head blocks of a group count arrivals on a global counter and the
+// last one to arrive finishes the group. kCluster = true (sm_90 and up): the group's head blocks are one cluster, and
+// they share y through distributed shared memory, so there is no counter, no fence and no read-back from L2.
+template <int NI, bool kCluster>
+__device__ __forceinline__ void mamba_decode_body(const DecodeArgs& a) {
+  lx::pdl_trigger();
   __shared__ float xs[kDecodeMaxP];                  // the head's x conv outputs
   __shared__ __align__(16) float Bs[kDecodeMaxN];    // the group's B conv outputs, zero past N
   __shared__ __align__(16) float Cs[kDecodeMaxN];    // the group's C conv outputs, zero past N
   __shared__ float nst[7][kDecodeMaxP];             // the head's x channels' new conv state rows
   __shared__ float red[32];
   __shared__ int last;
+  __shared__ float ysh[kDecodeMaxP];  // the head's y, read by the cluster's blocks (kCluster only)
 
   const int tid = threadIdx.x, q = tid & 3, p = tid >> 2;
   const int h = blockIdx.x, s = blockIdx.y;
@@ -321,8 +345,7 @@ __global__ void __launch_bounds__(kDecodeThreads) mamba_decode_kernel(const Deco
   const float* zrow = a.zxbcdt + static_cast<int64_t>(s) * a.ld;
   float* cst = a.conv_state + static_cast<int64_t>(slot) * (W - 1) * conv_dim;
   float* st = a.ssm_state + ((static_cast<int64_t>(slot) * H + h) * P + (valid ? p : 0)) * N;
-  // The head's scalars come first too, with the state, so none of their loads waits behind the conv.
-  const float dt_raw = zrow[I + conv_dim + h];
+  // The head's weights come first too, with the state, so none of their loads waits behind the conv.
   const float dt_bias = a.dt_bias[h];
   const float A_log = a.A_log[h];
   const float Dh = a.D[h];
@@ -346,33 +369,62 @@ __global__ void __launch_bounds__(kDecodeThreads) mamba_decode_kernel(const Deco
     }
   }
 
+  // The conv's weights and the norm's weights are static (never written by any kernel), and their addresses come
+  // from the head's indices, so the first two conv iterations' taps and the norm's first two elements load with the
+  // state, before the wait. Two sets of registers, not more, so two blocks still fit an SM (see the kernel's use).
+  const int pK = I / G, pbase = g * pK, prank = h - g * (H / G);
+  float cw[2][8], cb[2], nw[2];
+#pragma unroll
+  for (int r = 0; r < 2; ++r) {
+    const int j = tid + r * kDecodeThreads;
+    const bool ok = j < P + 2 * N;
+    const int c = j < P ? h * P + j : (j < P + N ? I + g * N + (j - P) : I + GN + g * N + (j - P - N));
+    cb[r] = ok ? __bfloat162float(a.conv_b[c]) : 0.0f;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) cw[r][k] = (ok && k < W) ? __bfloat162float(a.conv_w[c * W + k]) : 0.0f;
+    const int ni = kCluster ? prank * P + tid : tid + r * kDecodeThreads;
+    const bool nok = kCluster ? (r == 0 && tid < P) : ni < pK;
+    nw[r] = nok ? __bfloat162float(a.norm_w[pbase + ni]) : 0.0f;
+  }
+
+  // The state and the weights are not written by the predecessor kernel (only by an earlier step's scan), so their
+  // loads above went out before the dependency wait. Everything that reads zxbcdt waits for it.
+  lx::pdl_wait();
+  const float dt_raw = zrow[I + conv_dim + h];
+
   // The conv of the head's x channels [h P, h P + P), then the group's B and C channels, in conv order
   // (x | B | C). Each channel's taps are read once. The loop only loads and writes shared memory, so the
   // loads of its next iterations can go out early; the x channels' new state rows wait in shared memory
   // for the barrier, and B and C wait for the last block of the group.
-#pragma unroll 3
-  for (int j = tid; j < P + 2 * N; j += kDecodeThreads) {
-    const int c = j < P ? h * P + j : (j < P + N ? I + g * N + (j - P) : I + GN + g * N + (j - P - N));
-    const float xn = zrow[I + c];
-    float old[8];
 #pragma unroll
-    for (int k = 0; k < 8; ++k) old[k] = (k < W - 1 && has) ? __ldcg(cst + static_cast<int64_t>(k) * conv_dim + c) : 0.0f;
-    float acc = __bfloat162float(a.conv_b[c]);
+  for (int r = 0; r < 3; ++r) {
+    const int j = tid + r * kDecodeThreads;
+    if (j < P + 2 * N) {
+      const int c = j < P ? h * P + j : (j < P + N ? I + g * N + (j - P) : I + GN + g * N + (j - P - N));
+      const float xn = zrow[I + c];
+      float old[8];
 #pragma unroll
-    for (int k = 0; k < 8; ++k)
-      if (k < W) acc = fmaf(__bfloat162float(a.conv_w[c * W + k]), k < W - 1 ? old[k] : xn, acc);
-    const float out = lx::silu(acc);
-    if (j < P) {
-      xs[j] = out;
-      if (W >= 2) {
+      for (int k = 0; k < 8; ++k) old[k] = (k < W - 1 && has) ? __ldcg(cst + static_cast<int64_t>(k) * conv_dim + c) : 0.0f;
+      float acc = r < 2 ? cb[r < 2 ? r : 0] : __bfloat162float(a.conv_b[c]);
 #pragma unroll
-        for (int k = 0; k < 7; ++k)
-          if (k < W - 1) nst[k][j] = k < W - 2 ? old[k + 1] : xn;
+      for (int k = 0; k < 8; ++k)
+        if (k < W) {
+          const float wk = r < 2 ? cw[r < 2 ? r : 0][k] : __bfloat162float(a.conv_w[c * W + k]);
+          acc = fmaf(wk, k < W - 1 ? old[k] : xn, acc);
+        }
+      const float out = lx::silu(acc);
+      if (j < P) {
+        xs[j] = out;
+        if (W >= 2) {
+#pragma unroll
+          for (int k = 0; k < 7; ++k)
+            if (k < W - 1) nst[k][j] = k < W - 2 ? old[k + 1] : xn;
+        }
+      } else if (j < P + N) {
+        Bs[j - P] = out;
+      } else {
+        Cs[j - P - N] = out;
       }
-    } else if (j < P + N) {
-      Bs[j - P] = out;
-    } else {
-      Cs[j - P - N] = out;
     }
   }
   // Padding past N is zero, as in the scan: a chunk's lanes read whole float4s.
@@ -404,24 +456,80 @@ __global__ void __launch_bounds__(kDecodeThreads) mamba_decode_kernel(const Deco
       S[i][e] = fmaf(decay, S[i][e], dtx * bv[e]);
       acc[e] = fmaf(S[i][e], cv[e], acc[e]);
     }
+    // This chunk's new state goes out as soon as it is computed, so its stores drain while the later chunks' state
+    // loads are still in flight. The stores are the same values in the same places, whatever order they go out in.
+    // (The cluster's last chunk goes out behind its barrier arrival instead, below.)
+    if (valid && !(kCluster && i == NI - 1)) store_state_chunk(st, N, vec, 4 * (q + 4 * i), S[i]);
   }
   float y = (acc[0] + acc[1]) + (acc[2] + acc[3]);
 #pragma unroll
   for (int o = 1; o < 4; o <<= 1) y += lx_shfl_xor_sync(0xffffffffu, y, o);
-  if (valid && q == 0) a.y[static_cast<int64_t>(s) * I + h * P + p] = y + Dh * xp;
-  if (valid) {
+  const float yo = y + Dh * xp;
+  if (valid && q == 0) {
+    a.y[static_cast<int64_t>(s) * I + h * P + p] = yo;
+    if (kCluster) ysh[p] = yo;
+  }
+
+  // The group's B and C conv state, read now, behind the arrival: only the last block moves it on, and nothing writes
+  // it before that block does, so every block may read it. The last block then has it in registers, a round trip
+  // sooner. A block that is not last drops it. Two elements per thread cover 2N up to 2 * kDecodeThreads.
+  float bc_xn[2] = {0.0f, 0.0f};
+  float bc_old[2][8];
 #pragma unroll
-    for (int i = 0; i < NI; ++i) {
-      const int n0 = 4 * (q + 4 * i);
-      if (vec) {
-        if (n0 < N) __stcg(reinterpret_cast<float4*>(st + n0), make_float4(S[i][0], S[i][1], S[i][2], S[i][3]));
-      } else {
+  for (int r = 0; r < 2; ++r) {
+    const int j = tid + r * kDecodeThreads;
+    if (j < 2 * N) {
+      const int c = I + (j < N ? g * N + j : GN + g * N + (j - N));
+      bc_xn[r] = zrow[I + c];
 #pragma unroll
-        for (int e = 0; e < 4; ++e)
-          if (n0 + e < N) __stcg(st + n0 + e, S[i][e]);
-      }
+      for (int k = 0; k < 8; ++k)
+        bc_old[r][k] = (k < W - 1 && has) ? __ldcg(cst + static_cast<int64_t>(k) * conv_dim + c) : 0.0f;
     }
   }
+
+  // The cluster path: the group's head blocks are one cluster, consecutive in x, so the rank is the head's place in its
+  // group. Each block reads the group's B and C state before the barrier, and rank 0 moves it on after it, so no block
+  // writes state another still reads. The norm sums the group's K channels in the order the last block did (thread t
+  // takes channels t, t + 256, ...), reading each channel's y from the head block that owns it, so the bits are the same.
+#if 0  // HIP has no thread-block clusters: the cluster path is compiled out (cluster_on() is false)
+  if constexpr (kCluster) {
+    const cooperative_groups::cluster_group cluster = cooperative_groups::this_cluster();
+    const int hpg = H / G, rank = h - g * hpg;
+    // The arrival orders this block's y and B and C reads before the barrier; the last chunk of state goes out behind it,
+    // so the barrier waits only for the stores that were issued before the last chunk.
+    __cluster_barrier_arrive();
+    if (valid) store_state_chunk(st, N, vec, 4 * (q + 4 * (NI - 1)), S[NI - 1]);
+    __cluster_barrier_wait();
+    if (rank == 0 && W >= 2) {
+#pragma unroll
+      for (int r = 0; r < 2; ++r) {
+        const int j = tid + r * kDecodeThreads;
+        if (j < 2 * N) {
+          const int c = I + (j < N ? g * N + j : GN + g * N + (j - N));
+#pragma unroll
+          for (int k = 0; k < 6; ++k)
+            if (k < W - 2) cst[static_cast<int64_t>(k) * conv_dim + c] = bc_old[r][k + 1];
+          cst[static_cast<int64_t>(W - 2) * conv_dim + c] = bc_xn[r];
+        }
+      }
+    }
+    const int K = hpg * P, base = g * K;
+    const float* zr = zrow + base;
+    float sum = 0.0f;
+    for (int i = tid; i < K; i += kDecodeThreads) {
+      const float v = cluster.map_shared_rank(ysh, i / P)[i % P] * lx::silu(zr[i]);
+      sum += v * v;
+    }
+    const float scale = rsqrtf(lx::block_sum(sum, red) / K + a.eps);
+    for (int j = tid; j < P; j += kDecodeThreads) {
+      const int i = rank * P + j;
+      const float v = ysh[j] * lx::silu(zr[i]);
+      a.out[static_cast<int64_t>(s) * I + base + i] = lx::from_f32<__hip_bfloat16>(v * scale * nw[0]);
+    }
+    cluster.sync();  // no block leaves while another still reads its shared memory
+    return;
+  }
+#endif
 
   // Arrival: the group's last block to finish takes over. Every thread's writes are fenced before the count.
   __threadfence();
@@ -432,17 +540,15 @@ __global__ void __launch_bounds__(kDecodeThreads) mamba_decode_kernel(const Deco
   __threadfence();
 
   // The group's B and C conv state moves on: every head of the group has read the old state.
-  for (int j = tid; j < 2 * N; j += kDecodeThreads) {
-    const int c = I + (j < N ? g * N + j : GN + g * N + (j - N));
-    const float xn = zrow[I + c];
-    float old[8];
 #pragma unroll
-    for (int k = 0; k < 8; ++k) old[k] = (k < W - 1 && has) ? __ldcg(cst + static_cast<int64_t>(k) * conv_dim + c) : 0.0f;
-    if (W >= 2) {
+  for (int r = 0; r < 2; ++r) {
+    const int j = tid + r * kDecodeThreads;
+    if (j < 2 * N && W >= 2) {
+      const int c = I + (j < N ? g * N + j : GN + g * N + (j - N));
 #pragma unroll
       for (int k = 0; k < 6; ++k)
-        if (k < W - 2) cst[static_cast<int64_t>(k) * conv_dim + c] = old[k + 1];
-      cst[static_cast<int64_t>(W - 2) * conv_dim + c] = xn;
+        if (k < W - 2) cst[static_cast<int64_t>(k) * conv_dim + c] = bc_old[r][k + 1];
+      cst[static_cast<int64_t>(W - 2) * conv_dim + c] = bc_xn[r];
     }
   }
 
@@ -458,15 +564,54 @@ __global__ void __launch_bounds__(kDecodeThreads) mamba_decode_kernel(const Deco
   const float scale = rsqrtf(lx::block_sum(sum, red) / K + a.eps);
   for (int i = tid; i < K; i += kDecodeThreads) {
     const float v = __ldcg(yr + i) * lx::silu(zr[i]);
-    a.out[static_cast<int64_t>(s) * I + base + i] =
-        lx::from_f32<__hip_bfloat16>(v * scale * __bfloat162float(a.norm_w[base + i]));
+    const float nwv = i == tid ? nw[0] : (i == tid + kDecodeThreads ? nw[1] : __bfloat162float(a.norm_w[base + i]));
+    a.out[static_cast<int64_t>(s) * I + base + i] = lx::from_f32<__hip_bfloat16>(v * scale * nwv);
   }
   if (tid == 0) a.sync[static_cast<int64_t>(s) * G + g] = 0;  // the next step starts from zero counters
 }
 
 template <int NI>
+__global__ void __launch_bounds__(kDecodeThreads) mamba_decode_kernel(const DecodeArgs a) {
+  mamba_decode_body<NI, false>(a);
+}
+
+template <int NI>
+__global__ void __launch_bounds__(kDecodeThreads) mamba_decode_cluster_kernel(const DecodeArgs a) {
+  mamba_decode_body<NI, true>(a);
+}
+
+// Whether the group norm runs on clusters: the device launches them (sm_90 and up). LX_MAMBA_ATOMIC=1 takes the counter
+// path on any device, so the suite can check both.
+// HIP has no thread-block clusters (common.cuh: kNoClusterArch), so the group norm takes the counter path everywhere.
+inline bool cluster_on() { return false; }
+
+// One cluster per group: its hpg head blocks, consecutive in x. A cluster is at most 8 blocks, the portable size.
+template <int NI>
+int launch_decode_cluster(const DecodeArgs& args, int n_seq, int H, int hpg, hipStream_t s) {
+  lx_launch_config cfg = {};
+  cfg.gridDim = dim3(H, n_seq);
+  cfg.blockDim = dim3(kDecodeThreads);
+  cfg.dynamicSmemBytes = 0;
+  cfg.stream = s;
+  // No cluster attribute: HIP has no clusters, and cluster_on() is never true, so this path is not taken.
+  lx_launch_attr attrs[2] = {};
+  int na = 0;
+  if (lx::pdl_new_on()) {
+    attrs[na].id = LX_LAUNCH_ATTR_PDL;
+    attrs[na].val.programmaticStreamSerializationAllowed = 1;
+    ++na;
+  }
+  cfg.attrs = attrs;
+  cfg.numAttrs = na;
+  lx_launch_kernel_ex(&cfg, mamba_decode_cluster_kernel<NI>, args);
+  return lx::launch_status();
+}
+
+template <int NI>
 int launch_decode(const DecodeArgs& args, int n_seq, int H, hipStream_t s) {
-  mamba_decode_kernel<NI><<<dim3(H, n_seq), kDecodeThreads, 0, s>>>(args);
+  const int hpg = args.H / args.G;  // the head blocks of one group
+  if (hpg <= 8 && cluster_on()) return launch_decode_cluster<NI>(args, n_seq, H, hpg, s);
+  lx::launch_pdl(mamba_decode_kernel<NI>, dim3(H, n_seq), kDecodeThreads, 0, s, args);
   return lx::launch_status();
 }
 
@@ -478,8 +623,7 @@ extern "C" int lx_conv1d_varlen(const float* x, int ld_x, const void* w, const v
   if (n_seq <= 0) return 0;
   if (C <= 0 || W < 1 || W > 8 || ld_x < C || n_seq > 65535) return static_cast<int>(hipErrorInvalidValue);
   auto s = static_cast<hipStream_t>(stream);
-  conv1d_kernel<<<dim3((C + kConvCh - 1) / kConvCh, n_seq), dim3(kConvCh, 8), 0, s>>>(
-      x, ld_x, static_cast<const __hip_bfloat16*>(w), static_cast<const __hip_bfloat16*>(bias), conv_state, slot_ids,
+  lx::launch_pdl(conv1d_kernel, dim3((C + kConvCh - 1) / kConvCh, n_seq), dim3(kConvCh, 8), 0, s, x, ld_x, static_cast<const __hip_bfloat16*>(w), static_cast<const __hip_bfloat16*>(bias), conv_state, slot_ids,
       has_state, cu_seqlens, out, C, W);
   return lx::launch_status();
 }
@@ -515,7 +659,7 @@ extern "C" int lx_gated_rmsnorm(const float* y, const float* z, int ld_z, const 
   const int K = I / groups;
   const int threads = K >= 256 ? 256 : ((K + 31) / 32) * 32;
   auto s = static_cast<hipStream_t>(stream);
-  gated_rmsnorm_kernel<<<T * groups, threads, 0, s>>>(y, z, ld_z, static_cast<const __hip_bfloat16*>(w),
+  lx::launch_pdl(gated_rmsnorm_kernel, T * groups, threads, 0, s, y, z, ld_z, static_cast<const __hip_bfloat16*>(w),
                                                       static_cast<__hip_bfloat16*>(out), I, groups, eps);
   return lx::launch_status();
 }

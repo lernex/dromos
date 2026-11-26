@@ -1,0 +1,29 @@
+--- a/gemm_skinny.cu
++++ b/gemm_skinny.cu
+@@ -227,13 +227,8 @@
+   cfg.blockDim = dim3(128);
+   cfg.dynamicSmemBytes = bytes;
+   cfg.stream = s;
+-  lx_launch_attr attr[1];
+-  attr[0].id = hipLaunchAttributeClusterDimension;
+-  attr[0].val.clusterDim.x = S;
+-  attr[0].val.clusterDim.y = 1;
+-  attr[0].val.clusterDim.z = 1;
+-  cfg.attrs = attr;
+-  cfg.numAttrs = S > 1 ? 1 : 0;
++  // HIP has no thread-block clusters, and lx_gemm_skinny never asks for S > 1 here: no cluster attribute.
++  cfg.numAttrs = 0;
+   lx_launch_kernel_ex(&cfg, skinny_bf16_kernel<BM, BN, ST, S>, x, ld_x, w, bias, bias_f32, y, y_bf16, ld_y, M, K, alpha,
+                      beta);
+ }
+@@ -296,7 +291,9 @@
+   hipGetDevice(&dev);
+   hipDeviceGetAttribute(&sms, hipDeviceAttributeMultiprocessorCount, dev);
+   int bn = 16;
+-  const int S = choose_split(N, K, sms, &bn);
++  // The split runs across a cluster, and HIP has none (common.cuh: kNoClusterArch): no split, one CTA per column tile.
++  const int S_cluster = choose_split(N, K, sms, &bn);
++  const int S = lx_arch() < lx::kNoClusterArch ? 1 : S_cluster;
+   const bool bias_f32 = bias_dtype == LX_F32;
+   const bool y_bf16 = y_dtype == LX_BF16;
+   const __hip_bfloat16* xp = static_cast<const __hip_bfloat16*>(x);

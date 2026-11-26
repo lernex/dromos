@@ -629,12 +629,79 @@ __global__ void gemv_small_kernel(const TX* __restrict__ x, int ld_x, const lx_w
   }
 }
 
+// Two rows a warp, for the vector path with one row per 32 lanes (K = 256). Each lane's 8 weights and its x loads
+// serve both rows, and the two rows' fma chains and xor trees run side by side, so one shuffle's latency is paid for
+// both rows instead of each row waiting on its own tree. Every (row, m) sum is gemv_small_kernel's kVec sum in the same
+// order: its fmas in k order, then the same xor tree over the 32 lanes. The bits do not change.
+constexpr int kSmallRows = 2;
+
+template <int F, typename TX>
+__global__ void gemv_small_rows_kernel(const TX* __restrict__ x, int ld_x, const lx_weight w,
+                                       const void* __restrict__ bias, bool bias_bf16, void* __restrict__ y, bool y_bf16,
+                                       int ld_y, int M, int N, int K, float alpha, float beta) {
+  const int lane = threadIdx.x;  // one warp per block; the lane is the row's 8-value slice index
+  const int64_t n0 = static_cast<int64_t>(blockIdx.x) * kSmallRows;
+
+  Slice<F> row[kSmallRows]{};
+#pragma unroll
+  for (int r = 0; r < kSmallRows; ++r)
+    if (n0 + r < N) row[r] = load_row8<F>(w, n0 + r, K, lane);  // before the wait: weights do not depend on the previous kernel
+  lx::pdl_trigger();
+  lx::pdl_wait();  // x may be written by the previous kernel
+
+  float wf[kSmallRows][8];
+#pragma unroll
+  for (int r = 0; r < kSmallRows; ++r) slice_f32<F>(row[r], wf[r]);
+
+  float acc[kSmallRows][kMaxM];
+#pragma unroll
+  for (int r = 0; r < kSmallRows; ++r)
+#pragma unroll
+    for (int m = 0; m < kMaxM; ++m) acc[r][m] = 0.0f;
+#pragma unroll
+  for (int m = 0; m < kMaxM; ++m) {
+    if (m < M) {
+      float xf[8];
+      load_x8<TX>(x + static_cast<int64_t>(m) * ld_x + lane * 8, xf);
+#pragma unroll
+      for (int r = 0; r < kSmallRows; ++r)
+#pragma unroll
+        for (int i = 0; i < 8; ++i) acc[r][m] = fmaf(wf[r][i], xf[i], acc[r][m]);
+    }
+  }
+
+  // The xor tree over the live outputs only. M is the same in every lane, so each branch is uniform across the warp.
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1)
+#pragma unroll
+    for (int r = 0; r < kSmallRows; ++r)
+#pragma unroll
+      for (int m = 0; m < kMaxM; ++m)
+        if (m < M) acc[r][m] += lx_shfl_xor_sync(0xffffffffu, acc[r][m], off);
+
+  if (lane == 0) {
+#pragma unroll
+    for (int r = 0; r < kSmallRows; ++r) {
+      const int64_t n = n0 + r;
+      if (n < N) {
+        const float rf = lx::WordFormat<F>::row_factor(w, n);
+        const float b = bias_at(bias, bias_bf16, n);
+#pragma unroll
+        for (int m = 0; m < kMaxM; ++m)
+          if (m < M) store_y(y, y_bf16, static_cast<int64_t>(m) * ld_y + n, rf * acc[r][m] + b, alpha, beta);
+      }
+    }
+  }
+}
+
 // ---- quantizer -------------------------------------------------------------------------------
 
 // One warp per row. The divisions are IEEE (__fdiv_rn), so q and scale match a reference that
 // divides the same way.
 __global__ void quantize_w8_kernel(const bf16* __restrict__ w, int8_t* __restrict__ q, float* __restrict__ scale,
                                    int64_t rows, int cols) {
+  lx::pdl_trigger();
+  lx::pdl_wait();
   const int64_t row = static_cast<int64_t>(blockIdx.x) * kWarps + (threadIdx.x >> 5);
   if (row >= rows) return;
   const int lane = threadIdx.x & 31;
@@ -681,7 +748,7 @@ lx_launch_config pdl_config(unsigned blocks, int threads, hipStream_t stream, lx
   attr.id = LX_LAUNCH_ATTR_PDL;
   attr.val.programmaticStreamSerializationAllowed = 1;
   cfg.attrs = &attr;
-  cfg.numAttrs = lx::pdl_available() ? 1 : 0;  // below sm_90 the launch is an ordinary one, in stream order
+  cfg.numAttrs = lx::pdl_old_on() ? 1 : 0;  // below sm_90 the launch is an ordinary one, in stream order
   return cfg;
 }
 
@@ -700,6 +767,13 @@ hipError_t launch_small(const Args& a) {
                        ((reinterpret_cast<uintptr_t>(a.x) | (static_cast<uint64_t>(a.ld_x) * sizeof(TX))) % 16 == 0);
   if constexpr (F != LX_W_NVFP4) {  // NVFP4 keeps its scalar path (its 8 values share two scale bytes)
     if (aligned && e == kLaneK && a.K % kLaneK == 0) {
+      if (lpr == 32) {  // one row per 32 lanes: kSmallRows rows a warp
+        const lx_launch_config rows_cfg =
+            pdl_config(static_cast<unsigned>((a.N + kSmallRows - 1) / kSmallRows), 32, a.stream, attr);
+        lx_launch_kernel_ex(&rows_cfg, gemv_small_rows_kernel<F, TX>, static_cast<const TX*>(a.x), a.ld_x, a.w, a.bias,
+                           a.bias_bf16, a.y, a.y_bf16, a.ld_y, a.M, a.N, a.K, a.alpha, a.beta);
+        return hipGetLastError();
+      }
       lx_launch_kernel_ex(&cfg, gemv_small_kernel<F, TX, true>, static_cast<const TX*>(a.x), a.ld_x, a.w, a.bias,
                          a.bias_bf16, a.y, a.y_bf16, a.ld_y, a.M, a.N, a.K, lpr, e, a.alpha, a.beta);
       return hipGetLastError();
@@ -851,7 +925,7 @@ constexpr Pick kPicks[] = {
     {LX_W_INT8, 2, 1024, 1024, {2, 1, 2, 0}},
     {LX_W_INT8, 4, 1024, 1024, {2, 1, 2, 0}},
     {LX_W_INT8, 8, 1024, 1024, {2, 2, 2, 0}},
-    {LX_W_INT8, 1, 1024, 512, {1, 4, 4, 0}},
+    {LX_W_INT8, 1, 1024, 512, {1, 1, 4, 0}},
     {LX_W_INT8, 2, 1024, 512, {1, 1, 8, 0}},
     {LX_W_INT8, 4, 1024, 512, {1, 1, 8, 0}},
     {LX_W_INT8, 8, 1024, 512, {1, 4, 2, 0}},
@@ -1036,14 +1110,18 @@ hipError_t dispatch_vec_bf16(const Args& a, const VecConfig& c) {
   return hipErrorInvalidValue;
 }
 
-// f32 x: one row per warp and a ring of 4; the split follows the variant.
+// f32 x: one row per warp and a ring of 4; the split follows the variant. At split 8 each warp holds one
+// step, so every row's block re-reads all of x from L2: eight rows a block share each x load. RG moves loads,
+// not sums, so each row keeps its split-8 order and its bits. At the 8-stream bucket (MT = 8, 64 accumulators a
+// warp) split 2 takes RG 8 (latent_up 2048x1024, 9.7 to 5.3 us) and split 8 takes RG 2 (256x2048, 5.0 to 2.9 us),
+// which is +4.8% on Praxis INT8 at 8 streams. Other splits keep RG 1 until measured.
 template <int F, int MT>
 hipError_t dispatch_vec_f32(const Args& a, const VecConfig& c) {
   switch (c.S) {
     case 1: return run_vec<F, float, MT, 1, 1, 4, 0>(a);
-    case 2: return run_vec<F, float, MT, 1, 2, 4, 0>(a);
+    case 2: return run_vec<F, float, MT, MT <= 4 ? 1 : 8, 2, 4, 0>(a);
     case 4: return run_vec<F, float, MT, 1, 4, 4, 0>(a);
-    default: return run_vec<F, float, MT, 1, 8, 4, 0>(a);
+    default: return run_vec<F, float, MT, MT <= 4 ? 8 : 2, 8, 4, 0>(a);
   }
 }
 
@@ -1175,7 +1253,6 @@ extern "C" int lx_quantize_w8(const void* w, int8_t* q, float* scale, int64_t ro
   if (rows <= 0) return 0;
   if (cols <= 0 || !w || !q || !scale) return static_cast<int>(hipErrorInvalidValue);
   const int64_t blocks = (rows + kWarps - 1) / kWarps;
-  quantize_w8_kernel<<<static_cast<unsigned int>(blocks), kThreads, 0, static_cast<hipStream_t>(stream)>>>(
-      static_cast<const bf16*>(w), q, scale, rows, cols);
+  lx::launch_pdl(quantize_w8_kernel, static_cast<unsigned int>(blocks), kThreads, 0, static_cast<hipStream_t>(stream), static_cast<const bf16*>(w), q, scale, rows, cols);
   return lx::launch_status();
 }

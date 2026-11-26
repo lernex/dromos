@@ -106,7 +106,7 @@ lx_launch_config pdl_config(unsigned blocks, int threads, hipStream_t stream, lx
   attr.id = LX_LAUNCH_ATTR_PDL;
   attr.val.programmaticStreamSerializationAllowed = 1;
   cfg.attrs = &attr;
-  cfg.numAttrs = lx::pdl_available() ? 1 : 0;  // programmatic launch exists on sm_90 and up
+  cfg.numAttrs = lx::pdl_old_on() ? 1 : 0;  // programmatic launch exists on sm_90 and up
   return cfg;
 }
 
@@ -118,6 +118,8 @@ __device__ __forceinline__ uint32_t exponent_of(uint32_t u) { return (u >> 7) & 
 
 __global__ void __launch_bounds__(kThreads) encode_bases(const uint16_t* __restrict__ w, int64_t rows, int K,
                                                          uint8_t* __restrict__ out, uint32_t* __restrict__ counts) {
+  lx::pdl_wait();
+  lx::pdl_trigger();
   const int64_t r = static_cast<int64_t>(blockIdx.x) * kWarps + (threadIdx.x >> 5);
   if (r >= rows) return;
   const int lane = threadIdx.x & 31;
@@ -150,6 +152,8 @@ __host__ __device__ inline int64_t overflow_bytes(uint32_t count, int slots) {
 // Exclusive prefix of the overflow record sizes over rows, in one block; total[0] is the sum.
 __global__ void __launch_bounds__(1024) encode_offsets(const uint32_t* __restrict__ counts, int64_t rows, int slots,
                                                        int64_t* __restrict__ offsets, int64_t* __restrict__ total) {
+  lx::pdl_wait();
+  lx::pdl_trigger();
   using Scan = cub::BlockScan<int64_t, 1024>;
   __shared__ typename Scan::TempStorage tmp;
   const int64_t per = (rows + 1023) / 1024;
@@ -168,6 +172,8 @@ __global__ void __launch_bounds__(1024) encode_offsets(const uint32_t* __restric
 __global__ void __launch_bounds__(kThreads) encode_rows(const uint16_t* __restrict__ w, int64_t rows, int K,
                                                         uint8_t* __restrict__ out, const uint32_t* __restrict__ counts,
                                                         const int64_t* __restrict__ offsets) {
+  lx::pdl_wait();
+  lx::pdl_trigger();
   const int64_t r = static_cast<int64_t>(blockIdx.x) * kWarps + (threadIdx.x >> 5);
   if (r >= rows) return;
   const int lane = threadIdx.x & 31;
@@ -245,6 +251,8 @@ __global__ void __launch_bounds__(kThreads) encode_rows(const uint16_t* __restri
 // the products use.
 __global__ void __launch_bounds__(kThreads) decode_rows(const uint8_t* __restrict__ data, int64_t rows, int K,
                                                         uint16_t* __restrict__ w) {
+  lx::pdl_wait();
+  lx::pdl_trigger();
   const int64_t r = static_cast<int64_t>(blockIdx.x) * kWarps + (threadIdx.x >> 5);
   if (r >= rows) return;
   const int lane = threadIdx.x & 31;
@@ -665,20 +673,35 @@ gemv_small_kernel(const TX* __restrict__ x, int ld_x, const uint8_t* __restrict_
       }
     }
   } else if (n < N) {
-    lx::pdl_wait();
+    // The weight row is static: the first quad's bytes are read before the wait, the activations come after it.
     const uint8_t* row = w + n * fx::row_bytes(K);
+    const bool quads = e % 4 == 0 && K % 4 == 0;
+    const int H = fx::header_bytes(K), bo = fx::base_offset(K);
+    const int q0 = c * e;
+    uint32_t sm0 = 0, cd0 = 0, bb0 = 0;
+    if (quads && q0 < K) {
+      const uint8_t* blk0 = row + H + (q0 >> 7) * fx::kBlockBytes;
+      const int off0 = q0 & 127;
+      sm0 = *reinterpret_cast<const uint32_t*>(blk0 + off0);
+      cd0 = *reinterpret_cast<const uint32_t*>(blk0 + fx::kCodes + 4 * (off0 >> 3));
+      bb0 = row[bo + (q0 >> 7)];
+    }
+    lx::pdl_wait();
     fx::Patches pc;
     pc.start(row, fx::patch_slots(K));
-    if (e % 4 == 0 && K % 4 == 0) {
+    if (quads) {
       // Whole quads (e and every run start are multiples of 4): decode four values per load, then
       // multiply them in order, exactly as the one-at-a-time loop below would.
-      const int H = fx::header_bytes(K), bo = fx::base_offset(K);
-      for (int q = c * e; q < c * e + e && q < K; q += 4) {
-        const uint8_t* blk = row + H + (q >> 7) * fx::kBlockBytes;
+      for (int q = q0; q < q0 + e && q < K; q += 4) {
         const int off = q & 127;
-        const uint32_t sm = *reinterpret_cast<const uint32_t*>(blk + off);
-        const uint32_t cd = *reinterpret_cast<const uint32_t*>(blk + fx::kCodes + 4 * (off >> 3));
-        uint32_t ex = fx::exponents(row[bo + (q >> 7)], cd >> (off & 4));
+        uint32_t sm = sm0, cd = cd0, bb = bb0;
+        if (q != q0) {
+          const uint8_t* blk = row + H + (q >> 7) * fx::kBlockBytes;
+          sm = *reinterpret_cast<const uint32_t*>(blk + off);
+          cd = *reinterpret_cast<const uint32_t*>(blk + fx::kCodes + 4 * (off >> 3));
+          bb = row[bo + (q >> 7)];
+        }
+        uint32_t ex = fx::exponents(bb, cd >> (off & 4));
         while (pc.pos() < static_cast<uint32_t>(q + 4)) {
           ex = fx::patch(ex, pc.next, static_cast<uint32_t>(q));
           pc.advance();
@@ -824,6 +847,7 @@ constexpr Pick kPicks[] = {
     LX_PICK(true, 8, 1, 2048, 2048, 1, 2, 0) LX_PICK(true, 8, 2, 1024, 2048, 2, 3, 1) LX_PICK(true, 8, 1, 2048, 1024, 1, 2, 0)
     LX_PICK(true, 8, 2, 1024, 1024, 2, 3, 1) LX_PICK(true, 8, 1, 1024, 512, 1, 4, 0) LX_PICK(true, 8, 2, 65536, 2048, 4, 2, 1)
     LX_PICK(true, 8, 8, 256, 2048, 2, 2, 0) LX_PICK(true, 8, 8, 256, 6400, 2, 3, 1) LX_PICK(true, 8, 4, 8, 2048, 1, 4, 0)
+    LX_PICK(true, 8, 1, 2560, 1024, 4, 2, 1) LX_PICK(true, 8, 2, 2560, 5120, 2, 3, 1)
     LX_PICK(false, 1, 1, 10304, 2048, 1, 2, 0) LX_PICK(false, 1, 2, 2048, 4096, 4, 2, 0) LX_PICK(false, 1, 1, 3072, 2048, 2, 3, 0)
     LX_PICK(false, 1, 1, 2048, 2048, 1, 2, 0) LX_PICK(false, 1, 2, 1024, 2048, 1, 2, 0) LX_PICK(false, 1, 1, 2048, 1024, 1, 2, 0)
     LX_PICK(false, 1, 2, 1024, 1024, 2, 3, 0) LX_PICK(false, 1, 1, 1024, 512, 2, 4, 0) LX_PICK(false, 1, 2, 65536, 2048, 4, 2, 0)
@@ -1059,6 +1083,7 @@ __global__ void __launch_bounds__(kThreads) experts_gate_up(const bf16* __restri
   if (i >= I) return;
   const int lane = threadIdx.x & 31;
   const int64_t e = ids[p];
+  if (e < 0) return;  // a null slot: no expert
   const int64_t rb = expert_row_bytes<kX>(L);
   const bf16* x = latent + (p / top_k) * L;
   const uint8_t* gate_row = gate_up + (e * 2 * I + i) * rb;
@@ -1099,7 +1124,7 @@ __global__ void __launch_bounds__(kThreads) experts_down(const bf16* __restrict_
     rows[k] = nullptr;
     wk[k] = 0.0f;
     pc[k].next = fx::kNoPatch;
-    if (k < top_k && live) {
+    if (k < top_k && live && ids[t * top_k + k] >= 0) {  // a null slot (id < 0) adds nothing
       const int64_t p = t * top_k + k;
       rows[k] = down + (static_cast<int64_t>(ids[p]) * L + l) * rb;
       wk[k] = weights[p];
@@ -1114,7 +1139,7 @@ __global__ void __launch_bounds__(kThreads) experts_down(const bf16* __restrict_
   if constexpr (kX) {
 #pragma unroll
     for (int k = 0; k < KMAX; ++k)
-      if (k < top_k && live) pc[k].resolve(fx::patch_slots(I));
+      if (rows[k]) pc[k].resolve(fx::patch_slots(I));
   }
   lx::pdl_wait();  // stage 1 has written the intermediates
   if (!live) return;
@@ -1122,7 +1147,7 @@ __global__ void __launch_bounds__(kThreads) experts_down(const bf16* __restrict_
   float acc = 0.0f;
 #pragma unroll
   for (int k = 0; k < KMAX; ++k) {
-    if (k < top_k) {
+    if (rows[k]) {
       const bf16* h = inter + (t * top_k + k) * I;
       float part = 0.0f;
 #pragma unroll
@@ -1155,8 +1180,8 @@ __global__ void __launch_bounds__(kThreads) experts_down_scalar(const bf16* __re
                                                                 const uint8_t* __restrict__ down,
                                                                 float* __restrict__ out, int L, int I, int top_k,
                                                                 int row_blocks) {
-  lx::pdl_trigger();
   lx::pdl_wait();
+  lx::pdl_trigger();
   const int64_t t = blockIdx.x / row_blocks;
   const int l = (blockIdx.x % row_blocks) * kWarps + (threadIdx.x >> 5);
   if (l >= L) return;
@@ -1165,6 +1190,7 @@ __global__ void __launch_bounds__(kThreads) experts_down_scalar(const bf16* __re
   float acc = 0.0f;
   for (int k = 0; k < top_k; ++k) {
     const int64_t p = t * top_k + k;
+    if (ids[p] < 0) continue;  // a null slot
     const uint8_t* row = down + (static_cast<int64_t>(ids[p]) * L + l) * rb;
     acc += weights[p] * row_dot_scalar<kX>(row, inter + p * I, I, lane);
   }
@@ -1202,6 +1228,7 @@ hipError_t experts(const void* latent, const int32_t* ids, const float* weights,
     return launch_pdl(experts_down<kX, 4, 2>, grid_b, s, in, ids, weights, dn, out, L, I, top_k, rows_b);
   if (top_k <= 4 && nv <= 4)
     return launch_pdl(experts_down<kX, 4, 4>, grid_b, s, in, ids, weights, dn, out, L, I, top_k, rows_b);
+  if (top_k > 8) return launch_pdl(experts_down<kX, 16, 1>, grid_b, s, in, ids, weights, dn, out, L, I, top_k, rows_b);
   if (nv <= 2) return launch_pdl(experts_down<kX, 8, 2>, grid_b, s, in, ids, weights, dn, out, L, I, top_k, rows_b);
   return launch_pdl(experts_down<kX, 8, 1>, grid_b, s, in, ids, weights, dn, out, L, I, top_k, rows_b);
 }
@@ -1221,8 +1248,8 @@ extern "C" int64_t lx_bf16x_bytes(const void* w, int64_t rows, int K, void* stre
   if (err == hipSuccess) err = hipMallocAsync(reinterpret_cast<void**>(&scratch), (rows + 1) * sizeof(int64_t), s);
   if (err != hipSuccess) return -static_cast<int64_t>(err);
   const auto grid = static_cast<unsigned>((rows + kWarps - 1) / kWarps);
-  encode_bases<<<grid, kThreads, 0, s>>>(static_cast<const uint16_t*>(w), rows, K, nullptr, counts);
-  encode_offsets<<<1, 1024, 0, s>>>(counts, rows, fx::patch_slots(K), scratch, scratch + rows);
+  lx::launch_pdl(encode_bases, grid, kThreads, 0, s, static_cast<const uint16_t*>(w), rows, K, nullptr, counts);
+  lx::launch_pdl(encode_offsets, 1, 1024, 0, s, counts, rows, fx::patch_slots(K), scratch, scratch + rows);
   int64_t overflow = 0;
   hipMemcpyAsync(&overflow, scratch + rows, sizeof(int64_t), hipMemcpyDeviceToHost, s);
   hipFreeAsync(counts, s);
@@ -1247,14 +1274,14 @@ extern "C" int lx_bf16x_encode(const void* w, int64_t rows, int K, void* out, in
   const auto grid = static_cast<unsigned>((rows + kWarps - 1) / kWarps);
   auto* o = static_cast<uint8_t*>(out);
   const auto* src = static_cast<const uint16_t*>(w);
-  encode_bases<<<grid, kThreads, 0, s>>>(src, rows, K, o, counts);
-  encode_offsets<<<1, 1024, 0, s>>>(counts, rows, fx::patch_slots(K), offsets, offsets + rows);
+  lx::launch_pdl(encode_bases, grid, kThreads, 0, s, src, rows, K, o, counts);
+  lx::launch_pdl(encode_offsets, 1, 1024, 0, s, counts, rows, fx::patch_slots(K), offsets, offsets + rows);
   int64_t overflow = 0;
   hipMemcpyAsync(&overflow, offsets + rows, sizeof(int64_t), hipMemcpyDeviceToHost, s);
   err = hipStreamSynchronize(s);
   if (err == hipSuccess && (rows * fx::row_bytes(K) + 7) / 8 * 8 + overflow > out_bytes) err = hipErrorInvalidValue;
   if (err == hipSuccess) {
-    encode_rows<<<grid, kThreads, 0, s>>>(src, rows, K, o, counts, offsets);
+    lx::launch_pdl(encode_rows, grid, kThreads, 0, s, src, rows, K, o, counts, offsets);
     err = hipGetLastError();
   }
   hipFreeAsync(counts, s);
@@ -1266,7 +1293,7 @@ extern "C" int lx_bf16x_decode(const void* data, int64_t rows, int K, void* w, v
   if (rows <= 0) return 0;
   if (K <= 0 || K >= fx::kMaxK || !data || !w) return static_cast<int>(hipErrorInvalidValue);
   const auto grid = static_cast<unsigned>((rows + kWarps - 1) / kWarps);
-  decode_rows<<<grid, kThreads, 0, static_cast<hipStream_t>(stream)>>>(static_cast<const uint8_t*>(data), rows, K,
+  lx::launch_pdl(decode_rows, grid, kThreads, 0, static_cast<hipStream_t>(stream), static_cast<const uint8_t*>(data), rows, K,
                                                                          static_cast<uint16_t*>(w));
   return lx::launch_status();
 }
@@ -1312,7 +1339,7 @@ extern "C" int lx_gemv_decode_bf16(const void* x, lx_dtype x_dtype, int ld_x, co
 namespace {
 int check_experts(const void* latent, const int32_t* ids, const float* weights, const void* gate_up, const void* down,
                   float* out, void* workspace, int T, int L, int I, int top_k) {
-  if (L <= 0 || I <= 0 || top_k < 1 || top_k > 8 || !latent || !ids || !weights || !gate_up || !down || !out ||
+  if (L <= 0 || I <= 0 || top_k < 1 || top_k > 16 || !latent || !ids || !weights || !gate_up || !down || !out ||
       !workspace || (reinterpret_cast<uintptr_t>(workspace) & 15) != 0 || (reinterpret_cast<uintptr_t>(latent) & 15) != 0 ||
       (reinterpret_cast<uintptr_t>(gate_up) & 15) != 0 || (reinterpret_cast<uintptr_t>(down) & 15) != 0 ||
       L >= fx::kMaxK || I >= fx::kMaxK)

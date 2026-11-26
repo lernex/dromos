@@ -6,6 +6,10 @@
 #include "lx_hip.h"
 
 
+#include <cstdio>
+#include <cstdlib>
+#include <utility>
+
 #include "kernels.h"
 #include "tunable.h"
 
@@ -48,6 +52,53 @@ __device__ __forceinline__ void pdl_wait() {}
 
 // Whether a launch may use a programmatic dependent launch on this device (host code).
 inline bool pdl_available() { return false; }  // no programmatic dependent launch on HIP
+
+// Whether launches carry the programmatic-stream-serialization attribute: a device that supports it, and LX_PDL is not 0
+// (LX_PDL=0 gives the plain launches, for an A/B in one binary).
+inline bool pdl_env_off(const char* name) {
+  const char* v = std::getenv(name);
+  return v && v[0] == '0';
+}
+inline bool pdl_on() {
+  static const bool on = pdl_available() && !pdl_env_off("LX_PDL");
+  return on;
+}
+// Batch-invariant GEMMs (LX_BATCH_INVARIANT=1, set by --batch-invariant and by dromos eval): every row count of a
+// shape runs the algorithm chosen at the prefill chunk's rows, so a row's bits never depend on what else shares its
+// step. Off by default: each row count gets the algorithm that fits it (split-K and decode-sized tiles), which at 32
+// streams decodes 17 to 20% faster. Read on every call, not cached, so a process (the kernel tests) can switch it.
+inline bool batch_invariant() {
+  const char* v = std::getenv("LX_BATCH_INVARIANT");
+  return v && *v && v[0] != '0';
+}
+// The two sets of sites separately, for the race hunt: the four launches that predate the rollout, and launch_pdl.
+inline bool pdl_old_on() {
+  static const bool on = pdl_on() && !pdl_env_off("LX_PDL_OLD");
+  return on;
+}
+inline bool pdl_new_on() {
+  static const bool on = pdl_on() && !pdl_env_off("LX_PDL_NEW");
+  return on;
+}
+
+// A launch that may start while the previous kernel in its stream still runs (when pdl_on()). The kernel waits in
+// lx::pdl_wait() before its first read of what that kernel wrote, see the kernels of the decode path.
+template <typename... ExpT, typename... ActT>
+inline void launch_pdl(void (*kernel)(ExpT...), dim3 grid, dim3 block, size_t smem, hipStream_t stream,
+                       ActT&&... args) {
+  lx_launch_config cfg = {};
+  cfg.gridDim = grid;
+  cfg.blockDim = block;
+  cfg.dynamicSmemBytes = smem;
+  cfg.stream = stream;
+  lx_launch_attr attr = {};
+  attr.id = LX_LAUNCH_ATTR_PDL;
+  attr.val.programmaticStreamSerializationAllowed = 1;
+  cfg.attrs = &attr;
+  cfg.numAttrs = pdl_new_on() ? 1 : 0;
+  const hipError_t e = lx_launch_kernel_ex(&cfg, kernel, std::forward<ActT>(args)...);
+  if (e != hipSuccess) std::fprintf(stderr, "lx::launch_pdl: launch failed: %s\n", hipGetErrorString(e));
+}
 
 __device__ __forceinline__ float to_f32(float v) { return v; }
 __device__ __forceinline__ float to_f32(__hip_bfloat16 v) { return __bfloat162float(v); }

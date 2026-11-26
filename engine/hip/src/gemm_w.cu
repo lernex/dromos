@@ -79,6 +79,10 @@ const Registered<kW8F8, 120> reg_w8f8_120;
 const Registered<kW4A16, 80> reg_w4a16;
 const Registered<kW4A8, 120> reg_w4a8;
 
+// The row count every shape's variant and split are chosen at: the prefill chunk (speculative.h prefill_chunk).
+// Every row count of a shape then runs that one variant, so a row's reduction depends on (N, K) and not on the step.
+constexpr int kPinRows = 512;
+
 // The default tile when the tuner has no entry: the variant measured fastest on an RTX 5070 Ti at the
 // nearest of Praxis's shapes (N = 256 to 10304, M = 64 to 8192; bench/tune_gemm_w.py). The W8A16 and
 // W4A16 kernels are bound by expanding the weight to bf16, so the narrow tile, which expands each weight
@@ -139,8 +143,8 @@ const char* default_tile(int kind, int M, int N) {
 // kinds are reading weights at small M and gain up to ~25%, but only while each CTA's K loop stays long
 // against the cluster's sum: 4-way from 8 K tiles each with a handful of tiles (16 each up to 17 tiles),
 // 2-way from 8 each up to 24 tiles and 16 each up to 35; past that a split costs up to 11% (measured on
-// the RTX 5070 Ti, int8, fp8 and fp4, M 16 to 96, N 1024 to 4096, K 1024 to 8192). A split also makes a
-// row's bits depend on M (kernels.h), so it is used only where it pays.
+// the RTX 5070 Ti, int8, fp8 and fp4, M 16 to 96, N 1024 to 4096, K 1024 to 8192). A split is a rank-ordered
+// sum over the cluster (gemm_tc.cuh); batch-invariant, run_family chooses it once per shape, so it keeps invariance.
 int split_for(int kind, int tiles, int k_tiles, int arch) {
   // The K split runs on thread-block clusters. HIP has none (common.cuh: kNoClusterArch), so no device here splits.
   if (arch < 90 || arch < lx::kNoClusterArch) return 1;
@@ -155,15 +159,18 @@ int split_for(int kind, int tiles, int k_tiles, int arch) {
   return 1;
 }
 
+// The variant and its split: the tuner's or the default's at the step's rows. Batch-invariant, at kPinRows for every row
+// count, as cuBLASLt's algorithm is pinned (gemm.cu, pinned_algo), so the variant reduces K in the same order at any M.
 template <int kKind, int kArch>
 int run_family(const DenseProb::Params& pp, const DenseEpi::Params& ep, hipStream_t s) {
   int n = 0;
   const Variant* v = Family<kKind, kArch>::variants(n);
   const int arch = lx_arch();
-  int pick = lx_tune_get(Family<kKind, kArch>::name(), pp.M, pp.N, pp.K);
+  const int rows = lx::batch_invariant() ? kPinRows : pp.M;
+  int pick = lx_tune_get(Family<kKind, kArch>::name(), rows, pp.N, pp.K);
   const int lds = lx_lds_limit();
   if (pick < 0 || pick >= n || v[pick].min_arch > arch || v[pick].smem > lds) {
-    const char* want = default_tile(kKind, pp.M, pp.N);
+    const char* want = default_tile(kKind, rows, pp.N);
     pick = 0;
     for (int i = 0; i < n; ++i)
       if (!std::strcmp(v[i].name, want)) pick = i;
@@ -175,7 +182,7 @@ int run_family(const DenseProb::Params& pp, const DenseEpi::Params& ep, hipStrea
           break;
         }
     const int k_tile = lx::tc::Config<kKind, kArch, 32, 128, 1, 4, 4, (kKind == kF4 ? 64 : 128)>::kKTile;
-    const int tiles = ((pp.M + 31) / 32) * ((pp.N + 127) / 128);
+    const int tiles = ((rows + 31) / 32) * ((pp.N + 127) / 128);
     const int split = v[pick].bm == 32 ? split_for(kKind, tiles, (pp.K + k_tile - 1) / k_tile, arch) : 1;
     for (int i = 0; split > 1 && i < n; ++i)
       if (v[i].split == split && v[i].bm == 32) pick = i;
