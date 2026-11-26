@@ -164,6 +164,7 @@ int cmd_ngram(int argc, char** argv) {
     // cold again, each prefill step read ahead first
     Timing ahead_p;
     if (can_evict) {
+      mem.reset();  // Linux drops no page a mapping still holds
       evict(file);
       mem = std::make_unique<lx::NgramMemory>(dir, config.m17);
       std::vector<double> us;
