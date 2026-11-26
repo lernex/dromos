@@ -132,6 +132,52 @@ Optional: `max_passes` (defaults to `num_passes`), `max_position_embeddings`, `f
   (64 values each) are concatenated, projected by `ngram_memory.w_k` and `w_v`, and gated into the mixer input of each
   layer in `injection_layers`, in both passes.
 
+## Past the base context
+
+This is the contract the engine and `tools/m17_ref.py` follow beyond `rope_base_context` (4,096) positions, read from
+the reference's cached path, the one its generation runs (a prompt prefilled in chunks, then one token per step).
+Where the reference decides for a whole batch (its longest row), the engine decides per sequence: the reference at
+batch one.
+
+**A step's end sets the rope.** A step feeds a sequence the positions [start, end). The rotary tables are those of
+a sequence `len` long: inverse frequencies inv_i = rope_theta^(-2i/64) for i < 32 and their ramps
+ramp_i = clamp((4096 / (2 pi / inv_i) - 1) / 31, 0, 1); within 4,096 plain RoPE, past it (YaRN) s = len / 4096,
+f_i = (1 - ramp_i) inv_i / s + ramp_i inv_i, and cos and sin scaled by 1 + 0.1 ln s. In a step, the queries and
+the window keys take len = end (the cache keeps the window keys unroped, so every step ropes them again); the
+compressed blocks of both kinds and CSA's index keys take len = ceil(end / ratio), at their block number. So CSA's
+blocks stretch past 16,384 tokens and HCA's only past 524,288, and a step's result past 4,096 depends on where
+the steps end: a prompt prefilled in chunks of 1,024 and the same prompt in chunks of 2,048 differ there (the
+reference's own rollout prefills 2,048 at a time). Compare an engine with a reference made in the same chunks.
+
+**Which blocks a query sees.** HCA: every block b < p / 128. CSA in a step that ends within 4,096 positions: the
+horizon, p / 4 > b >= 32 (p / 128 + 1) - `csa_compressed_horizon` (128). CSA in a step that ends past it, every
+token of the step whatever its own position: tokens go in selection groups of `csa_select_stride` (16) positions,
+and the group of p starts at e = 16 (p / 16), its entry. The group sees the blocks complete before e, b < e / 4 (a
+block that completes inside the group waits for the next group; the window covers those tokens). When there are
+at most `csa_top_k` (512) of them, all of them; otherwise the 512 the indexer scores highest for the entry, a tie
+going to the later block (scores are sums of ReLUs, so blocks the indexer has no use for tie at exactly 0, and
+those ties fill most selections' tail). The window and the selected blocks may overlap; both are attended.
+Every token of a group in a step shares the group's choice, and a group whose tokens span two steps (always, in
+decode) is chosen again in each, with that step's rope: the reference reuses a choice only within the base context.
+
+**The indexer.** For the entry token, with x the mixer's input and q_lat its normalized query latent:
+`iq = indexer_q_proj(q_lat)` (16 heads of 64, bf16) and `w = softplus(indexer_head_weights(x))` (16, from the bf16
+logits). Each query head is roped over all 64 of its dims at e (pairs i, i + 32, the attention's frequencies) with
+len = end, cos and sin rounded to bf16, the result rounded to bf16. The index key of block b pools the
+`indexer_kv_proj` rows as the compressed keys pool theirs (two series of 4 positions, the second 2 earlier with zero
+rows before position 0; in each 128-column half the score is the first 64 columns plus `indexer_pos_bias`, the value
+the next 64), takes the mean of the two series, RMS-normalizes it with `indexer_norm`, and is roped over all 64 dims
+at b with len = ceil(end / 4) in bf16 arithmetic (cos, sin, every product and every sum rounded to bf16).
+
+    score(b) = sum over heads h of relu((iq_h . k_b) * w_h / 8)
+
+**What a slot keeps.** The blocks' and index keys' pooled values, unroped (the rope changes with every end), and the
+indexer query row of the slot's last group entry, since the next step's first tokens may still belong to that group.
+That is 160 bytes a position per CSA layer and pass (a 256-wide block key and a 64-wide index key per 4 positions,
+bf16) and 4 per HCA layer and pass (one 256-wide block per 128); for the 24 layers and two passes of Metis-1.7, 984
+bytes a position (the plan rounds HCA's up and counts 990), 32 MB for 32,768 tokens, plus 25 KB a slot for the six
+entry rows (1,040 floats each).
+
 ## ngram_memory.safetensors
 
 For each table `o{order}_h{h}` (orders as above, h from 0): `ngram_memory.tables.o2_h0.embedding.weight.trits`, U8

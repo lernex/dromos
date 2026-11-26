@@ -2,15 +2,16 @@
 """A plain PyTorch Metis-1.7 forward in float32: the engine's per-layer oracle (docs/METIS17.md).
 
 It follows the reference's cached path (the one generation runs): a step feeds new tokens to per-sequence state
-(Mamba-3 states, attention windows and compressed blocks, the n-gram history), so a prompt can go in whole, in chunks,
-or a token at a time, and give the same logits up to float rounding. Weights are read from a release folder
-(config.json, model.safetensors, ngram_memory.safetensors, NGRAM_CANONICAL_IDS.uint32); the dense ones are held in
-float32 on the device, the expert stacks are read one layer at a time.
+(Mamba-3 states, attention windows and compressed blocks, the CSA index, the n-gram history), so a prompt can go in
+whole, in chunks, or a token at a time. Within the base context (4096 tokens) every way gives the same logits up to
+float rounding; past it a step's end sets the rope (YaRN) and CSA selects its blocks with the indexer for each step
+(docs/METIS17.md, "Past the base context"), so a long prompt is compared in the chunks its reference used. Weights
+are read from a release folder (config.json, model.safetensors, ngram_memory.safetensors,
+NGRAM_CANONICAL_IDS.uint32); the dense ones are held in float32 on the device, the expert stacks are read one layer
+at a time.
 
     python tools/m17_ref.py MODEL_DIR --ids 1,2,3 [--device cuda] [--steps 1] [--dump out.pt]
-
-Covers contexts up to the base context (4096 tokens); past it the YaRN rope and CSA's indexer selection are the
-engine's alone for now.
+    python tools/m17_ref.py MODEL_DIR --refs SET_DIR --steps 1024 [--split N]   (SET_DIR may hold rows.json)
 """
 
 from __future__ import annotations
@@ -32,12 +33,20 @@ def rms(x: torch.Tensor, w: torch.Tensor | None, eps: float) -> torch.Tensor:
     return y if w is None else y * w
 
 
-def rope_tail(x: torch.Tensor, pos: torch.Tensor, rope_dims: int, theta: float) -> torch.Tensor:
-    """Rotate-halves RoPE on the trailing rope_dims of x [..., T, H, D] at positions pos [T] (base context only)."""
+def rope_tail(x: torch.Tensor, pos: torch.Tensor, rope_dims: int, theta: float, length: int = 0,
+              base: int = 4096) -> torch.Tensor:
+    """Rotate-halves RoPE on the trailing rope_dims of x [..., T, H, D] at positions pos [T], with the tables of a
+    series `length` long: YaRN's frequencies and magnitude past `base`, plain RoPE within it."""
     half = rope_dims // 2
     inv = 1.0 / (theta ** (torch.arange(0, rope_dims, 2, device=x.device, dtype=torch.float32) / rope_dims))
+    mscale = 1.0
+    if length > base:
+        scale = length / base
+        ramp = ((base / (2 * math.pi / inv)) - 1.0).div(31.0).clamp(0.0, 1.0)
+        inv = (1.0 - ramp) * (inv / scale) + ramp * inv
+        mscale = 0.1 * math.log(scale) + 1.0
     ang = pos.to(torch.float32)[:, None] * inv[None, :]  # [T, half]
-    cos, sin = ang.cos()[:, None, :], ang.sin()[:, None, :]
+    cos, sin = ang.cos()[:, None, :] * mscale, ang.sin()[:, None, :] * mscale
     d = x.shape[-1]
     body, tail = x[..., : d - rope_dims], x[..., d - rope_dims :]
     x1, x2 = tail[..., :half], tail[..., half:]
@@ -57,6 +66,9 @@ class AttnState:
     keys: list = field(default_factory=list)  # normalized, unroped window keys [D] of every position so far
     comp_raw: list = field(default_factory=list)  # compress_proj rows of every position
     blocks: list = field(default_factory=list)  # pooled, normalized, unroped block keys
+    idx_raw: list = field(default_factory=list)  # CSA: indexer_kv_proj rows of every position
+    index: list = field(default_factory=list)  # CSA: pooled, normalized, unroped index keys of every block
+    entries: dict = field(default_factory=dict)  # CSA: position -> (indexer query [16, 64], head weights [16])
 
 
 class Metis17Ref:
@@ -241,16 +253,26 @@ class Metis17Ref:
         W = c["attention_window"]
         ratio = c["hca_ratio"] if kind == "hca" else c["csa_ratio"]
         start = self.pos
-        assert start + T <= c["rope_base_context"], "the oracle stops at the base context"
-        pos = torch.arange(start, start + T, device=self.dev)
+        end = start + T  # the step's end: it sets the rope (docs/METIS17.md, "Past the base context")
+        base = c["rope_base_context"]
+        pos = torch.arange(start, end, device=self.dev)
         q_lat = rms(x @ self.p(pre + ".q_down.weight").t(), self.p(pre + ".q_norm.weight"), 1e-6)
         q = (q_lat @ self.p(pre + ".q_up").reshape(NH * Dh, -1).t()).reshape(T, NH, Dh)
-        q = rope_tail(rms(q, self.p(pre + ".q_head_norm.weight"), 1e-6), pos, rd, theta)
+        q = rope_tail(rms(q, self.p(pre + ".q_head_norm.weight"), 1e-6), pos, rd, theta, end, base)
         kv = rms(x @ self.p(pre + ".window_kv.weight").t(), self.p(pre + ".kv_norm.weight"), 1e-6)
         comp = x @ self.p(pre + ".compress_proj.weight").t()
+        stride, top_k = c["csa_select_stride"], c["csa_top_k"]
+        if kind == "csa":
+            ix = x @ self.p(pre + ".indexer_kv_proj.weight").t()
+            iq = (q_lat @ self.p(pre + ".indexer_q_proj.weight").t()).reshape(T, c["indexer_heads"], -1)
+            iw = F.softplus(x @ self.p(pre + ".indexer_head_weights.weight").t())
         for t in range(T):
             st.keys.append(kv[t])
             st.comp_raw.append(comp[t])
+            if kind == "csa":
+                st.idx_raw.append(ix[t])
+                if (start + t) % stride == 0:
+                    st.entries[start + t] = (iq[t], iw[t])
         # complete the blocks every position now closes
         pb = self.p(pre + ".compress_pos_bias")
         n_pos = start + T
@@ -261,22 +283,48 @@ class Metis17Ref:
                 wts = torch.softmax(rows[:, 0] + pb[:ratio], dim=0)
                 pooled = (wts * rows[:, 1]).sum(0)
             else:
-                def series(lo, s_idx):
+                def series(raw, lo, s_idx, d, bias):
                     rr = []
                     for i in range(lo, lo + ratio):
-                        rr.append(st.comp_raw[i][s_idx * 2 * Dh : (s_idx + 1) * 2 * Dh] if i >= 0 else torch.zeros(2 * Dh, device=self.dev))
-                    rr = torch.stack(rr).reshape(ratio, 2, Dh)
-                    wts = torch.softmax(rr[:, 0] + pb[s_idx, :ratio], dim=0)
+                        rr.append(raw[i][s_idx * 2 * d : (s_idx + 1) * 2 * d] if i >= 0 else torch.zeros(2 * d, device=self.dev))
+                    rr = torch.stack(rr).reshape(ratio, 2, d)
+                    wts = torch.softmax(rr[:, 0] + bias[s_idx, :ratio], dim=0)
                     return (wts * rr[:, 1]).sum(0)
-                pooled = 0.5 * (series(b * ratio, 0) + series(b * ratio - ratio // 2, 1))
+                pooled = 0.5 * (series(st.comp_raw, b * ratio, 0, Dh, pb) + series(st.comp_raw, b * ratio - ratio // 2, 1, Dh, pb))
+                ib = self.p(pre + ".indexer_pos_bias")
+                di = ib.shape[-1]
+                ipool = 0.5 * (series(st.idx_raw, b * ratio, 0, di, ib) + series(st.idx_raw, b * ratio - ratio // 2, 1, di, ib))
+                st.index.append(rms(ipool, self.p(pre + ".indexer_norm.weight"), 1e-6))
             st.blocks.append(rms(pooled, self.p(pre + ".kv_norm.weight"), 1e-6))
-        keys = rope_tail(torch.stack(st.keys)[:, None, :], torch.arange(n_pos, device=self.dev), rd, theta)[:, 0]
+        keys = rope_tail(torch.stack(st.keys)[:, None, :], torch.arange(n_pos, device=self.dev), rd, theta, end, base)[:, 0]
         nb = len(st.blocks)
+        blk_len = -(-end // ratio)
         blocks = (
-            rope_tail(torch.stack(st.blocks)[:, None, :], torch.arange(nb, device=self.dev), rd, theta)[:, 0]
+            rope_tail(torch.stack(st.blocks)[:, None, :], torch.arange(nb, device=self.dev), rd, theta, blk_len, base)[:, 0]
             if nb
             else torch.zeros(0, Dh, device=self.dev)
         )
+        select = kind == "csa" and end > base
+        if select and nb:
+            di = st.index[0].shape[-1]
+            # the index keys roped over all their dims at their block, the step's tables for its blocks
+            ikeys = rope_tail(torch.stack(st.index)[:, None, :], torch.arange(nb, device=self.dev), di, theta, blk_len, base)[:, 0]
+        chosen: dict[int, torch.Tensor] = {}
+
+        def selection(e: int) -> torch.Tensor:
+            """The blocks the group whose first position is e attends in this step."""
+            if e not in chosen:
+                n = min(e // ratio, nb)
+                if n <= top_k:
+                    chosen[e] = torch.arange(n, device=self.dev)
+                else:
+                    iqe, iwe = st.entries[e]
+                    qe = rope_tail(iqe[None], torch.tensor([e], device=self.dev), iqe.shape[-1], theta, end, base)[0]
+                    sc = (torch.relu((qe @ ikeys[:n].t()) * (iwe[:, None] / math.sqrt(iqe.shape[-1])))).sum(0)
+                    # the highest scores, a tie to the later block: a stable sort of the blocks taken newest first
+                    newest_first = torch.sort(sc.flip(0), descending=True, stable=True).indices[:top_k]
+                    chosen[e] = torch.sort(n - 1 - newest_first).values
+            return chosen[e]
         sink = self.p(pre + ".sink")
         scale = Dh ** -0.5
         outs = []
@@ -287,9 +335,12 @@ class Metis17Ref:
             kw = keys[lo : p_ + 1]
             b_hi = p_ // ratio
             b_lo = 0
-            if kind == "csa":
-                b_lo = max(0, ((p_ // W) + 1) * (W // ratio) - horizon)
-            kb = blocks[b_lo:b_hi]
+            if select:
+                kb = blocks[selection(p_ // stride * stride)]
+            else:
+                if kind == "csa":
+                    b_lo = max(0, ((p_ // W) + 1) * (W // ratio) - horizon)
+                kb = blocks[b_lo:b_hi]
             kk = torch.cat((kw, kb), 0)  # keys are the values too
             s = (q[t] @ kk.t()) * scale  # [NH, n]
             s = torch.cat((s, sink[:, None]), -1)
@@ -416,29 +467,48 @@ def main() -> None:
     ap.add_argument("--refs", help="a refs folder (prompts.json, native_logits.pt): score every prompt against it")
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--steps", type=int, default=0, help="feed the prompt in steps of this many tokens (0: whole)")
+    ap.add_argument("--split", type=int, default=0, help="from this position on, one token per step")
     ap.add_argument("--greedy", type=int, default=0, help="then decode this many tokens greedily")
     ap.add_argument("--out", help="save the logits of every prompt position (and the dump) to this .pt")
     ap.add_argument("--dump", action="store_true", help="keep every layer's activations in --out")
     a = ap.parse_args()
     m = Metis17Ref(a.model_dir, a.device)
 
-    def run(ids, dump=None):
+    def run(ids, dump=None, keep=None):
+        """Logits of every position (or of the positions in `keep`, in order)."""
         m.reset()
-        chunks = [ids] if a.steps <= 0 else [ids[i : i + a.steps] for i in range(0, len(ids), a.steps)]
-        return torch.cat([m.step(ch, dump) for ch in chunks], 0)
+        split = a.split if 0 < a.split < len(ids) else len(ids)
+        step = a.steps if a.steps > 0 else split
+        chunks = [(i, min(i + step, split)) for i in range(0, split, step)] + [(i, i + 1) for i in range(split, len(ids))]
+        out = []
+        for lo, hi in chunks:
+            lg = m.step(ids[lo:hi], dump)
+            out += [lg[t - lo].cpu() for t in range(lo, hi) if keep is None or t in keep]
+        if keep is not None:
+            order = sorted(keep)
+            out = [out[order.index(t)] for t in keep]
+        return torch.stack(out)
 
     if a.refs:
         with open(os.path.join(a.refs, "prompts.json")) as f:
             prompts = json.load(f)
         native = torch.load(os.path.join(a.refs, "native_logits.pt"))
+        rows_path = os.path.join(a.refs, "rows.json")
+        rows = json.load(open(rows_path)) if os.path.exists(rows_path) else {}
         saved = {}
         for name, ids in prompts.items():
-            got = run(ids).cpu()
+            keep = [t for lo, hi in rows[name] for t in range(lo, hi)] if name in rows else None
+            got = run(ids, keep=keep)
             saved[name] = got
             want = native[name].float()
-            kl = topk_kl(got, want)
-            agree = (got.argmax(-1) == want.argmax(-1)).float().mean()
-            print(f"{name}: top20 KL mean {kl.mean():.6f} max {kl.max():.4f}, top-1 agree {agree:.4f}", flush=True)
+            at = 0
+            for lo, hi in rows.get(name, [[0, len(ids)]]):
+                g, w = got[at : at + hi - lo], want[at : at + hi - lo]
+                at += hi - lo
+                kl = topk_kl(g, w)
+                agree = (g.argmax(-1) == w.argmax(-1)).float().mean()
+                print(f"{name} [{lo}, {hi}): top20 KL mean {kl.mean():.6f} max {kl.max():.4f}, top-1 agree {agree:.4f}",
+                      flush=True)
         if a.out:
             torch.save(saved, a.out)
         return
@@ -449,7 +519,7 @@ def main() -> None:
     else:
         ids = [int(t) for t in ids.split(",")]
     dump = {} if a.dump else None
-    logits = run(ids, dump)
+    logits = run(ids, dump).to(m.dev)
     out = {"ids": ids, "logits": logits.cpu()}
     gen = []
     nxt = int(logits[-1].argmax())
