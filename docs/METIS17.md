@@ -214,3 +214,59 @@ Dromos reads these; anything else in the file (a vision tower, a drafter) is ign
 Quantized folders keep these names and add the 1.6 conventions: an FP8 projection is `F8_E4M3` with an F32
 `weight_scale` per row; an NVFP4 one is packed `U8` with an `F8_E4M3` `weight_scale` per 16 inputs and an F32
 `weight_scale_2` (one per expert for a stack).
+
+## Where the n-gram memory lives
+
+On every backend the tables stay where the file is: memory-mapped read-only on the host (`MADV_RANDOM`), never copied
+into device memory and never wrapped in a GPU buffer (on Metal, outside the working set). The CPU decodes exactly the
+rows a step needs into a small staging buffer (`max_tokens` x 1024 bf16, 1 MB at a 512-token step), and only that
+buffer reaches the device, where `ngram_memory.w_k` and `w_v` project it.
+
+- **CUDA.** A step runs in two launches. The first is the embedding and pass 0's layers before the first injection
+  layer (0 and 1). While the GPU runs it, the host computes every token's 16 rows, asks the kernel for all of their
+  pages at once (`MADV_WILLNEED`), decodes them, and copies the buffer across. The second launch is everything after.
+  Decode starts the next token's gather as soon as the token is sampled, so it overlaps layers 0 and 1.
+- **CPU.** The same gather, on the same threads as the model; "the device" is host memory.
+- **Metal.** As on CUDA: the staging buffer is the only n-gram data the GPU sees, and the mapped file stays out of
+  Metal's working set.
+- **Cold disks.** The gather advises the kernel of every page a step touches before it reads any of them, so a cold
+  NVMe sees one batch of reads in flight rather than one fault at a time. Prefill gathers of more than 16 tokens
+  split over up to 8 threads. A 65,536-row direct-mapped cache keeps the decoded rows that decode keeps reading.
+
+`dromos ngram MODEL_DIR [PROMPTS_JSON] [TOKENS]` measures the gather on a machine. These are on the RTX 5070 Ti
+server (Patriot P400L NVMe, DRAM-less), with random token ids, which is the worst case: real text repeats its n-grams.
+
+| state | decode, one token (p50 / mean / p99) | prefill, per token in a 512-token gather |
+|---|---|---|
+| cold NVMe (page cache dropped) | 422 us / 1.6 ms / 8.2 ms | 514 us |
+| warm RAM (page cache) | 31 us / 33 us / 51 us | 15 us |
+| decoded-row cache | 17 us / 17 us / 19 us | |
+
+Warm, the gather costs less than the layers it hides behind (a decode step is about 6 ms; layers 0 and 1 take about
+0.25 ms). Cold, a decode token can wait on the disk, and a long cold prefill is bounded by the drive's random reads.
+
+`dromos doctor`, `dromos bench` and the plan print where the tables live (`n-gram memory: 11.6 GB memory-mapped on the
+host (16 tables), decoded on the CPU, 1024 values a token to the GPU`). A folder without `ngram_memory.safetensors`
+or `NGRAM_CANONICAL_IDS.uint32` is refused when its config is read, naming the missing file.
+
+## Formats
+
+Every format follows Metis-1.6's conventions. These are the measured top-20 KL against the native BF16 references
+(think / tools / prose), on the RTX 5070 Ti. "Split 0" is the whole prompt in one prefill. "Split 8" prefills 8
+tokens and decodes the rest. The noise floor of a faithful BF16 port is think 0.005-0.011, tools 0.09-0.11 and
+prose 0.006-0.007.
+
+| weights | split 0 | split 8 |
+|---|---|---|
+| BF16, experts offloaded (24.6 GB on a 16 GB card) | 0.0068 / 0.097 / 0.0072 | 0.0099 / 0.095 / 0.0049 |
+| FP8 folder (GPTQ; head BF16) | 0.0089 / 0.102 / 0.0063 | 0.0080 / 0.119 / 0.0066 |
+| NVFP4 folder (GPTQ experts, FP8 dense; head FP8) | 0.0120 / 0.163 / 0.0166 | 0.0116 / 0.156 / 0.0149 |
+| INT8, round-to-nearest at load | 0.0080 / 0.123 / 0.0097 | 0.0083 / 0.156 / 0.0100 |
+| FP8, round-to-nearest at load (`--weights fp8` on the BF16 file) | 0.033 / 0.22 / 0.030 | 0.027 / 0.25 / 0.034 |
+
+The FP8 and NVFP4 folders load as stored: every tensor keeps the format the folder holds it in. Converting the BF16
+file to FP8 at load works but costs about four times the folder's KL, so use the FP8 folder. NVFP4 is never made
+from a BF16 file at load.
+
+The mHC Sinkhorn runs `mhc_sinkhorn_iterations` sweeps: 20, which is what every post-training stage ran. The
+architecture manifest's 8 is not what the weights were trained with.
