@@ -798,6 +798,22 @@ void Metis17Model::gather_ngram(const StepBatch& b, void* s) {
   check(lx_rt_event_record(m.rows_copied, s), "event");
 }
 
+void Metis17Model::read_ahead(const std::vector<int32_t>& tokens, int from, int end) {
+  Impl& m = *impl_;
+  from = std::max(0, from);
+  end = std::min(end, static_cast<int>(tokens.size()));
+  if (end <= from) return;
+  const int hist = m.ngram->history();
+  std::vector<NgramMemory::Context> ahead(static_cast<size_t>(end - from));
+  for (int t = from; t < end; ++t) {
+    NgramMemory::Context& c = ahead[static_cast<size_t>(t - from)];
+    c.n = std::min(hist, t);
+    for (int j = 0; j < c.n; ++j) c.ids[j] = m.ngram->canonical(tokens[static_cast<size_t>(t - c.n + j)]);
+    c.ids[c.n] = m.ngram->canonical(tokens[static_cast<size_t>(t)]);
+  }
+  m.ngram->read_ahead(ahead.data(), static_cast<int>(ahead.size()));
+}
+
 void Metis17Model::forward(const StepBatch& b, float* logits, bool all_rows, void* s) {
   Impl& m = *impl_;
   const int T = static_cast<int>(b.tokens.size());

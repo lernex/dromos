@@ -230,10 +230,18 @@ buffer reaches the device, where `ngram_memory.w_k` and `w_v` project it.
 - **Metal.** As on CUDA: the staging buffer is the only n-gram data the GPU sees, and the mapped file stays out of
   Metal's working set.
 - **Cold disks.** The gather advises the kernel of every page a step touches before it reads any of them, so a cold
-  NVMe sees one batch of reads in flight rather than one fault at a time. Prefill gathers of more than 16 tokens
-  split over up to 8 threads. A 65,536-row direct-mapped cache keeps the decoded rows that decode keeps reading.
+  SSD sees one batch of reads in flight rather than one fault at a time. On Linux the advice is `MADV_WILLNEED`, which
+  queues the reads and returns. macOS serves `MADV_WILLNEED` by reading the range inside the call, one page after
+  another, so there the advice is `fcntl(F_RDADVISE)` on a descriptor of the file, which queues the reads into the
+  same unified buffer cache the mapping reads. Prefill gathers of more than 16 tokens split over up to 8 threads. A
+  65,536-row direct-mapped cache keeps the decoded rows that decode keeps reading.
+- **Read-ahead.** While the device runs a prompt's step, the engine hands the model the prompt's next chunk
+  (`Model::read_ahead`), and a thread of the n-gram memory advises the kernel of that chunk's pages, so a long cold
+  prompt reads its rows behind the step before instead of in front of its own. Decode has nothing to read ahead: the
+  next token's rows depend on the token being sampled.
 
-`dromos ngram MODEL_DIR [PROMPTS_JSON] [TOKENS]` measures the gather on a machine. These are on the RTX 5070 Ti
+`dromos ngram MODEL_DIR [PROMPTS_JSON] [TOKENS]` measures the gather on a machine (cold by dropping the file's pages:
+`posix_fadvise` on Linux, `msync(MS_INVALIDATE)` on macOS, neither needing privileges). These are on the RTX 5070 Ti
 server (Patriot P400L NVMe, DRAM-less), with random token ids, which is the worst case: real text repeats its n-grams.
 
 | state | decode, one token (p50 / mean / p99) | prefill, per token in a 512-token gather |
@@ -244,6 +252,20 @@ server (Patriot P400L NVMe, DRAM-less), with random token ids, which is the wors
 
 Warm, the gather costs less than the layers it hides behind (a decode step is about 6 ms; layers 0 and 1 take about
 0.25 ms). Cold, a decode token can wait on the disk, and a long cold prefill is bounded by the drive's random reads.
+
+On a 16 GB M5 MacBook Air (internal SSD, 16 KB pages), where the weights leave the tables little page cache, so most
+rows are read cold, the same measurement before and after the read advice moved to `F_RDADVISE`:
+
+| state | decode, one token (p50 / mean / p99) | prefill, per token in a 512-token gather |
+|---|---|---|
+| cold SSD, `MADV_WILLNEED` (before) | 2.2 ms / 2.3 ms / 4.4 ms | 1,950 us |
+| cold SSD, `F_RDADVISE` | 0.25 ms / 0.25 ms / 0.35 ms | 138 us |
+| cold SSD, the step read ahead 250 ms before | | 34 us |
+| warm RAM (page cache) | 41 us / 41 us / 55 us | 25 us |
+| decoded-row cache | 21 us / 22 us / 27 us | |
+
+A cold prefill step of 512 tokens reads about 16,000 pages, and at 138 us a token it takes about 70 ms against the
+second the M5 spends on the step's layers, which read-ahead hides as well.
 
 `dromos doctor`, `dromos bench` and the plan print where the tables live (`n-gram memory: 11.6 GB memory-mapped on the
 host (16 tables), decoded on the CPU, 1024 values a token to the GPU`). A folder without `ngram_memory.safetensors`

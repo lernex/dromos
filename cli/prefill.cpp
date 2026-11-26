@@ -69,6 +69,7 @@ int cmd_prefill(int argc, char** argv) {
         const int n = std::min(chunk, T - at);
         lx::StepBatch step{std::vector<int32_t>(tokens.begin() + at, tokens.begin() + at + n), {0, n}, {0}};
         model.forward(step, d_logits, false, stream);
+        model.read_ahead(tokens, at + n, std::min(T, at + n + chunk));  // as the engine does (Model::read_ahead)
       }
       lx_rt_event_record(e1, stream);
       lx_rt_event_sync(e1);

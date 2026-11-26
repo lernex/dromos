@@ -2,16 +2,17 @@
 //
 // The tables stay on the host, memory-mapped, and each token reads 16 rows of them (docs/METIS17.md, "Where the
 // n-gram memory lives"). This times the gather the model runs, on the token contexts of real text (PROMPTS_JSON, token
-// ids by prompt; random ids without it), in the three states a run meets:
-//   cold disk   none of the file in the page cache (Linux: posix_fadvise DONTNEED; elsewhere the first pass over a file
-//               nothing has read yet, which the output says)
+// ids by prompt; random ids without it), in the states a run meets:
+//   cold disk   none of the file in the page cache (Linux: posix_fadvise DONTNEED; macOS: msync MS_INVALIDATE, which
+//               drops a file's clean pages without privileges; elsewhere the first pass over a file nothing has read
+//               yet, which the output says)
 //   warm RAM    every page in the page cache, the decoded-row cache empty (a fresh table reader)
 //   row cache   the same tokens again on the same reader
 // each as a decode step (one token at a time: the latency that adds to a token unless the device hides it behind the
-// layers before the first injection) and as a prefill step (512 tokens in one gather: its throughput).
-#include <fcntl.h>
-#include <unistd.h>
-
+// layers before the first injection) and as a prefill step (512 tokens in one gather: its throughput). Where the page
+// cache can be dropped, a last pass reads each prefill step ahead (NgramMemory::read_ahead) 250 ms before its gather,
+// standing in for the device's work on the step before, which serving reads ahead behind (a 512-token prefill step is
+// about 1 s on an M5 and 0.1 s on the RTX 5070 Ti).
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -22,10 +23,12 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "core/config.h"
 #include "model/ngram.h"
+#include "platform/posix.h"
 
 namespace {
 
@@ -40,6 +43,18 @@ bool evict(const std::filesystem::path& file) {
   if (fd < 0) return false;
   const bool ok = ::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED) == 0;
   ::close(fd);
+  return ok;
+#elif defined(__APPLE__)
+  // Invalidating a shared mapping of the file drops its pages from the unified buffer cache, for every mapping of it.
+  const int fd = ::open(file.c_str(), O_RDONLY);
+  if (fd < 0) return false;
+  struct stat st {};
+  bool ok = ::fstat(fd, &st) == 0 && st.st_size > 0;
+  void* p = ok ? ::mmap(nullptr, static_cast<size_t>(st.st_size), PROT_READ, MAP_SHARED, fd, 0) : MAP_FAILED;
+  ::close(fd);
+  if (p == MAP_FAILED) return false;
+  ok = ::msync(p, static_cast<size_t>(st.st_size), MS_INVALIDATE) == 0;
+  ::munmap(p, static_cast<size_t>(st.st_size));
   return ok;
 #else
   (void)file;
@@ -135,13 +150,32 @@ int cmd_ngram(int argc, char** argv) {
     const Timing cold_d = decode_pass(*mem, half, out);
     if (can_evict) evict(file);
     const Timing cold_p = prefill_pass(*mem, rest, out);
-    // warm page cache, fresh reader (its decoded-row cache empty)
+    // warm page cache, fresh reader (its decoded-row cache empty). Every page is read once first: dropping the cache
+    // for the cold prefill can drop the cold decode pass's pages too (macOS drops mapped pages, Linux keeps them).
+    mem = std::make_unique<lx::NgramMemory>(dir, config.m17);
+    prefill_pass(*mem, half, out);
+    prefill_pass(*mem, rest, out);
     mem = std::make_unique<lx::NgramMemory>(dir, config.m17);
     const Timing warm_d = decode_pass(*mem, half, out);
     mem = std::make_unique<lx::NgramMemory>(dir, config.m17);
     const Timing warm_p = prefill_pass(*mem, rest, out);
     // the row cache: the same tokens again on the same reader
     const Timing hit_d = decode_pass(*mem, rest, out);
+    // cold again, each prefill step read ahead first
+    Timing ahead_p;
+    if (can_evict) {
+      evict(file);
+      mem = std::make_unique<lx::NgramMemory>(dir, config.m17);
+      std::vector<double> us;
+      for (size_t at = 0; at + 512 <= rest.size(); at += 512) {
+        mem->read_ahead(rest.data() + at, 512);
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        const auto t0 = Clock::now();
+        mem->gather(rest.data() + at, 512, out.data());
+        us.push_back(us_since(t0));
+      }
+      ahead_p = summarize(us);
+    }
 
     std::printf("%zu tokens of %s, %d rows a token\n", tokens.size(), text.empty() ? "random ids" : "the prompts' text",
                 mem->width() / 64);
@@ -154,6 +188,10 @@ int cmd_ngram(int argc, char** argv) {
     std::printf("  prefill  512 tokens: p50 %8.1f us   (%.2f us a token)\n", warm_p.p50, warm_p.p50 / 512);
     std::printf("row cache (the same tokens again)\n");
     std::printf("  decode   one token: p50 %8.1f us   p99 %8.1f us   mean %8.1f us\n", hit_d.p50, hit_d.p99, hit_d.mean);
+    if (can_evict) {
+      std::printf("cold disk, each prefill step read ahead 250 ms before it\n");
+      std::printf("  prefill  512 tokens: p50 %8.1f us   (%.2f us a token)\n", ahead_p.p50, ahead_p.p50 / 512);
+    }
   } catch (const std::exception& e) {
     std::fprintf(stderr, "error: %s\n", e.what());
     return 1;

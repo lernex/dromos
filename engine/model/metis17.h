@@ -37,6 +37,7 @@ class Metis17Model : public Model {
   void save_slot(int slot, void* dst, int length, void* stream) override;
   void restore_slot(int slot, const void* src, int length, void* stream) override;
   void forward(const StepBatch& batch, float* logits, bool all_rows, void* stream) override;
+  void read_ahead(const std::vector<int32_t>& tokens, int from, int end) override;
   int max_verify_tokens() const override { return 1; }
   DecodeTraffic decode_traffic(int context) const override;
   void set_expert_census(bool on) override;

@@ -43,6 +43,10 @@ class NgramMemory {
   // The values of `count` tokens, bf16 [count, width()], into out.
   void gather(const Context* tokens, int count, uint16_t* out);
 
+  // Starts the disk reads of the rows a later gather of these tokens will read, on a thread of its own, and returns at
+  // once: by the time that step comes, a cold disk has brought them in behind the step before (a prompt's next chunk).
+  void read_ahead(const Context* tokens, int count);
+
   // Measurement: rows read, rows served by the cache, and the time spent in gather.
   struct Stats {
     uint64_t rows = 0, cached = 0;
@@ -71,6 +75,7 @@ class NgramMemory {
   void run_parallel(int jobs, const std::function<void(int)>& job);
 
   MappedFile file_;
+  int fd_ = -1;  // the tables file again, where read advice goes through a descriptor (macOS: advise())
   std::vector<uint32_t> canonical_;
   std::vector<Table> tables_;
   int64_t rows_ = 0;
@@ -89,6 +94,13 @@ class NgramMemory {
   int jobs_ = 0, next_job_ = 0, pending_ = 0;
   uint64_t generation_ = 0;
   bool stop_ = false;
+
+  // The read-ahead thread and the tokens waiting for it.
+  std::thread advisor_;
+  std::mutex ahead_mu_;
+  std::condition_variable ahead_cv_;
+  std::vector<Context> ahead_;
+  bool ahead_stop_ = false;
 
   std::atomic<uint64_t> rows_read_{0}, rows_cached_{0};
   std::atomic<uint64_t> nanos_{0};

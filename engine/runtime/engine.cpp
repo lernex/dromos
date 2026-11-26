@@ -557,6 +557,13 @@ void Engine::Impl::step() {
   }
 
   model->forward(batch, static_cast<float*>(logits.data()), false, stream);
+  // The next chunk of each prompt still being read: whatever the model reads from host memory for it (Metis-1.7's
+  // n-gram rows) starts coming in now, while the device works through this step.
+  for (const auto& s : prompt_moved) {
+    const int total = static_cast<int>(s->request.prompt.size());
+    if (s->prompt_fed < total)
+      model->read_ahead(s->request.prompt, s->prompt_fed, std::min(total, s->prompt_fed + prefill_chunk));
+  }
   if (cache && grid > 0)
     for (const auto& s : prompt_moved)
       if (snapshot_wanted(s->prompt_fed, static_cast<int>(s->request.prompt.size()), grid))

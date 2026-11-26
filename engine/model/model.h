@@ -48,6 +48,15 @@ class Model {
   // sequence's last row [n_seq, V].
   virtual void forward(const StepBatch& batch, float* logits, bool all_rows, void* stream) = 0;
 
+  // Text a sequence will feed in a later step: tokens[from, end) are coming, tokens[0, from) come before them. A model
+  // that reads host memory for each token (Metis-1.7's n-gram tables) starts those reads now, behind the device's work
+  // on the step before, and returns at once; a model that reads nothing of the kind ignores it.
+  virtual void read_ahead(const std::vector<int32_t>& tokens, int from, int end) {
+    (void)tokens;
+    (void)from;
+    (void)end;
+  }
+
   // The largest verify step a speculative decoder may run (1 when the model has none).
   virtual int max_verify_tokens() const = 0;
 
