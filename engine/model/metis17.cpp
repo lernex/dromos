@@ -195,6 +195,7 @@ struct Metis17Model::Impl {
   float *write_moe = nullptr, *update2 = nullptr;  // the MoE read's write weights, the shared expert's update
   float *ng_kv = nullptr, *zx = nullptr, *mctrl = nullptr, *proj = nullptr, *qfull = nullptr, *att = nullptr;
   float *lat = nullptr, *rlog = nullptr, *rw = nullptr, *routed = nullptr, *sgu = nullptr;
+  int rlog_ld = 0;  // the router logits' row stride: E + 1 rounded up to 8, so cuBLAS writes them with aligned stores
   float *last_streams = nullptr, *last_exit = nullptr, *final_rows = nullptr;
   void *h = nullptr, *y = nullptr, *q_lat = nullptr, *key = nullptr, *grp = nullptr, *latent = nullptr;
   void *sact = nullptr, *hidden = nullptr;
@@ -703,7 +704,8 @@ Metis17Model::Metis17Model(const std::string& dir, const MetisConfig& c, const M
   }
   m.lat = m.alloc<float>(T * Lat);
   m.latent = m.alloc<uint16_t>(T * Lat);
-  m.rlog = m.alloc<float>(T * (E + 1));
+  m.rlog_ld = (E + 1 + 7) / 8 * 8;
+  m.rlog = m.alloc<float>(T * m.rlog_ld);
   m.ids = m.alloc<int32_t>(T * kMaxSlots);
   m.rw = m.alloc<float>(T * kMaxSlots);
   m.routed = m.alloc<float>(T * Lat);
@@ -1042,9 +1044,9 @@ void moe(Impl& m, const Impl::Layer& layer, int l, int pass, int T, bool beside,
   if (!beside) {
     linear(m, layer.latent_down, m.h, LX_BF16, D, m.lat, LX_F32, Lat, T, s);
     LX_CHECK(lx_rmsnorm(m.lat, LX_F32, layer.latent_norm, m.latent, LX_BF16, T, Lat, m.eps, s));
-    linear(m, layer.router[pass], m.h, LX_BF16, D, m.rlog, LX_F32, E + 1, T, s);
-    LX_CHECK(lx_m17_route(m.rlog, E + 1, layer.sel_bias[pass], m.ids, m.rw, T, E, slots, m.K0, width, layer.null_bias,
-                          s));
+    linear(m, layer.router[pass], m.h, LX_BF16, D, m.rlog, LX_F32, m.rlog_ld, T, s);
+    LX_CHECK(lx_m17_route(m.rlog, m.rlog_ld, layer.sel_bias[pass], m.ids, m.rw, T, E, slots, m.K0, width,
+                          layer.null_bias, s));
     routed_experts(m, layer, l, T, width, s);
     linear(m, layer.latent_up, m.routed, LX_F32, Lat, m.update, LX_F32, D, T, s);
     shared_up(s);
@@ -1062,7 +1064,7 @@ void moe(Impl& m, const Impl::Layer& layer, int l, int pass, int T, bool beside,
     fork(s, m.shared_side, m.shared_fork, m.shared_join, shared);
   else
     shared(s);
-  auto router = [&](void* q) { linear(m, layer.router[pass], m.h, LX_BF16, D, m.rlog, LX_F32, E + 1, T, q); };
+  auto router = [&](void* q) { linear(m, layer.router[pass], m.h, LX_BF16, D, m.rlog, LX_F32, m.rlog_ld, T, q); };
   if (router_side) fork(s, m.router_side, m.router_fork, m.router_join, router);
   linear(m, layer.latent_down, m.h, LX_BF16, D, m.lat, LX_F32, Lat, T, s);
   if (router_side)
@@ -1071,12 +1073,12 @@ void moe(Impl& m, const Impl::Layer& layer, int l, int pass, int T, bool beside,
     router(s);
   // the routing and the latent's norm in one launch where the backend has it (the same bits as the two calls)
   if (m.route_norm) {
-    LX_CHECK(lx_m17_route_norm(m.rlog, E + 1, layer.sel_bias[pass], m.ids, m.rw, T, E, slots, m.K0, width,
+    LX_CHECK(lx_m17_route_norm(m.rlog, m.rlog_ld, layer.sel_bias[pass], m.ids, m.rw, T, E, slots, m.K0, width,
                                layer.null_bias, m.lat, layer.latent_norm, m.eps, m.latent, Lat, s));
   } else {
     LX_CHECK(lx_rmsnorm(m.lat, LX_F32, layer.latent_norm, m.latent, LX_BF16, T, Lat, m.eps, s));
-    LX_CHECK(lx_m17_route(m.rlog, E + 1, layer.sel_bias[pass], m.ids, m.rw, T, E, slots, m.K0, width, layer.null_bias,
-                          s));
+    LX_CHECK(lx_m17_route(m.rlog, m.rlog_ld, layer.sel_bias[pass], m.ids, m.rw, T, E, slots, m.K0, width,
+                          layer.null_bias, s));
   }
   routed_experts(m, layer, l, T, width, s);
   linear(m, layer.latent_up, m.routed, LX_F32, Lat, m.update, LX_F32, D, T, s);

@@ -308,8 +308,9 @@ __global__ void __launch_bounds__(kThreads) moe_down_kernel(const bf16* __restri
   static_for<D>([&](auto d) {
     if (d < n) issue_down_weight<F>(down, ids, weights, p_base, l, L, I, lane_k, steps, d, wring[d]);
   });
-  // The gate/up stage's intermediates are read from here on.
+  // The gate/up stage's intermediates are read from here on; the next kernel may start its weight loads.
   lx::pdl_wait();
+  lx::pdl_trigger();
   static_for<D>([&](auto d) {
     if (d < n) issue_down_act<F>(inter, ids, p_base, I, lane_k, steps, d, xring[d]);
   });
@@ -373,8 +374,9 @@ __global__ void LX_DOWN_CAPPED_BOUNDS moe_down_capped_kernel(const bf16* __restr
   static_for<D>([&](auto d) {
     if (d < n) issue_down_weight<F>(down, ids, weights, p_base, l, L, I, lane_k, steps, d, wring[d]);
   });
-  // The gate/up stage's intermediates are read from here on.
+  // The gate/up stage's intermediates are read from here on; the next kernel may start its weight loads.
   lx::pdl_wait();
+  lx::pdl_trigger();
   static_for<D>([&](auto d) {
     if (d < n) issue_down_act<F>(inter, ids, p_base, I, lane_k, steps, d, xring[d]);
   });
@@ -444,8 +446,9 @@ __global__ void __launch_bounds__(32 * kMaxTopK) moe_down_split_kernel(const bf1
         for (int s = 0; s < S; ++s) w[r][s] = load_word<F>(ws, l0 + r, lane_k + s * stride, I);
       }
   }
-  // The gate/up stage's intermediates are read from here on.
+  // The gate/up stage's intermediates are read from here on; the next kernel may start its weight loads.
   lx::pdl_wait();
+  lx::pdl_trigger();
   float dot[RL];
 #pragma unroll
   for (int r = 0; r < RL; ++r) dot[r] = 0.0f;
