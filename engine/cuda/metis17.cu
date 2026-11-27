@@ -49,6 +49,51 @@ __device__ __forceinline__ float silu_(float x) { return x / (1.0f + expf(-x)); 
 __device__ __forceinline__ float softplus_(float x) { return x > 20.0f ? x : log1pf(expf(x)); }
 __device__ __forceinline__ float round_bf16(float x) { return __bfloat162float(__float2bfloat16_rn(x)); }
 
+// The IEEE reciprocal 1.0f / x and quotient x / y as ptxas expands them, the fast path alone: MUFU.RCP and its Newton
+// step, then for the quotient its product and one correction. The compiled operation also branches to a slow path for
+// operands at the ends of the exponent range, and that branch keeps one thread from overlapping several of them: a
+// connection's twenty Sinkhorn sweeps, eight reciprocals each, ran one reciprocal at a time. Where the matching *_exact
+// holds these are the operation's bits, so callers check it over a whole computation and redo that computation with
+// the operation where it fails, which leaves every result as it was. Other targets take the operation itself.
+__device__ __forceinline__ float rcp_fast(float x) {
+#if defined(__CUDA_ARCH__)
+  float r;
+  asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(x));
+  return fmaf(r, -fmaf(x, r, -1.0f), r);
+#else
+  return 1.0f / x;
+#endif
+}
+__device__ __forceinline__ float div_fast(float x, float y) {
+#if defined(__CUDA_ARCH__)
+  float r;
+  asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(y));
+  r = fmaf(r, fmaf(-y, r, 1.0f), r);
+  const float q = fmaf(x, r, 0.0f);
+  return fmaf(r, fmaf(-y, q, x), q);
+#else
+  return x / y;
+#endif
+}
+// The reciprocal's fast path is taken for every x whose exponent field is not 0, 253, 254 or 255. For x >= 0 (or NaN)
+// that is lo >= 0x00800000 and hi < 0x7e800000 over the bits of a set of them, a NaN or a negative value counting as
+// high: the running bounds cost two integer operations a reciprocal.
+struct RcpRange {
+  unsigned lo = 0xffffffffu, hi = 0u;
+  __device__ __forceinline__ void add(float x) {
+    const unsigned b = __float_as_uint(x);
+    lo = min(lo, b);
+    hi = max(hi, b);
+  }
+  __device__ __forceinline__ bool exact() const { return lo >= 0x00800000u && hi < 0x7e800000u; }
+};
+// A stricter condition than the quotient's own check (FCHK): x is +0 or within 2^-64 to 2^64 in magnitude and y
+// within 2^-32 to 2^32, so the quotient and every step of the fast path stay far inside the normal range.
+__device__ __forceinline__ bool div_exact(float x, float y) {
+  const unsigned bx = __float_as_uint(x), by = __float_as_uint(y);
+  return (bx == 0u || ((bx >> 23) & 0xffu) - 63u <= 128u) && ((by >> 23) & 0xffu) - 95u <= 64u;
+}
+
 // ---- hyper-connections -------------------------------------------------------------------------------------------
 
 constexpr int kMhcThreads = 256;
@@ -167,18 +212,21 @@ __global__ void mhc_write_kernel(float* __restrict__ streams, const float* __res
 }
 
 // The coefficients of one read from its controller row proj [24] and the sum of squares of the token's streams: the
-// Sinkhorn mix M [16], then the read [4] and write [4] softmaxes, into coef [24]. One thread, so the balancing runs in
-// the linear domain: M = diag(r) K diag(c) with K = exp(the logits less each row's max), r and c rescaling the rows and
-// columns in turn. That is the log-domain sweeps of mhc_read_kernel (and the reference) to rounding, with a division
-// where they take a logarithm and four exponentials, so one thread finishes the twenty sweeps in about the time the
-// sixteen lanes of the log-domain form take. A scale that is not finite (a column wholly underflowed in K) falls back
-// to the log domain.
-__device__ __forceinline__ void connect_coefs(const float* proj, float ss, int D, const float* base, const float* alpha,
-                                              int iters, float* coef) {
-  const float r = rsqrtf(ss / static_cast<float>(kS * D) + 1e-6f);
-  float raw[24];
-#pragma unroll
-  for (int j = 0; j < 24; ++j) raw[j] = base[j] + alpha[j < 16 ? 0 : (j < 20 ? 1 : 2)] * (r * proj[j]);
+// Sinkhorn mix M [16], then the read [4] and write [4] softmaxes, into coef [24]. connect_kernel forms the mix on one
+// thread and both softmaxes beside it. The raw logits: the controller row scaled by the streams' RMS.
+__device__ __forceinline__ float connect_scale(float ss, int D) {
+  return rsqrtf(ss / static_cast<float>(kS * D) + 1e-6f);
+}
+__device__ __forceinline__ float connect_raw(int j, float proj, float r, const float* base, const float* alpha) {
+  return base[j] + alpha[j < 16 ? 0 : (j < 20 ? 1 : 2)] * (r * proj);
+}
+
+// The mix from its raw logits [16], on one thread, so the balancing runs in the linear domain: M = diag(r) K diag(c)
+// with K = exp(the logits less each row's max), r and c rescaling the rows and columns in turn. That is the log-domain
+// sweeps of mhc_read_kernel (and the reference) to rounding, with a reciprocal where they take a logarithm and four
+// exponentials. The reciprocals take the fast path (rcp_fast), the sweeps again with the division if any of them falls
+// outside it. A scale that is not finite (a column wholly underflowed in K) falls back to the log domain.
+__device__ __forceinline__ void connect_mix(const float* raw, int iters, float* coef) {
   float lm[16];
 #pragma unroll
   for (int i = 0; i < 16; ++i) lm[i] = raw[i] + ((i >> 2) == (i & 3) ? 2.0f : 0.0f);
@@ -189,12 +237,32 @@ __device__ __forceinline__ void connect_coefs(const float* proj, float ss, int D
 #pragma unroll
     for (int i = 0; i < 4; ++i) K[4 * o + i] = expf(lm[4 * o + i] - mx);
   }
+  RcpRange range;
   for (int it = 0; it < iters; ++it) {
 #pragma unroll
-    for (int o = 0; o < 4; ++o)
-      rs[o] = 1.0f / ((K[4 * o] * cs[0] + K[4 * o + 1] * cs[1]) + (K[4 * o + 2] * cs[2] + K[4 * o + 3] * cs[3]));
+    for (int o = 0; o < 4; ++o) {
+      const float den = (K[4 * o] * cs[0] + K[4 * o + 1] * cs[1]) + (K[4 * o + 2] * cs[2] + K[4 * o + 3] * cs[3]);
+      range.add(den);
+      rs[o] = rcp_fast(den);
+    }
 #pragma unroll
-    for (int j = 0; j < 4; ++j) cs[j] = 1.0f / ((K[j] * rs[0] + K[4 + j] * rs[1]) + (K[8 + j] * rs[2] + K[12 + j] * rs[3]));
+    for (int j = 0; j < 4; ++j) {
+      const float den = (K[j] * rs[0] + K[4 + j] * rs[1]) + (K[8 + j] * rs[2] + K[12 + j] * rs[3]);
+      range.add(den);
+      cs[j] = rcp_fast(den);
+    }
+  }
+  if (!range.exact()) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) rs[i] = cs[i] = 1.0f;
+    for (int it = 0; it < iters; ++it) {
+#pragma unroll
+      for (int o = 0; o < 4; ++o)
+        rs[o] = 1.0f / ((K[4 * o] * cs[0] + K[4 * o + 1] * cs[1]) + (K[4 * o + 2] * cs[2] + K[4 * o + 3] * cs[3]));
+#pragma unroll
+      for (int j = 0; j < 4; ++j)
+        cs[j] = 1.0f / ((K[j] * rs[0] + K[4 + j] * rs[1]) + (K[8 + j] * rs[2] + K[12 + j] * rs[3]));
+    }
   }
   bool finite = true;
 #pragma unroll
@@ -226,17 +294,44 @@ __device__ __forceinline__ void connect_coefs(const float* proj, float ss, int D
 #pragma unroll
     for (int i = 0; i < 16; ++i) coef[i] = expf(lm[i]);
   }
-#pragma unroll
-  for (int g = 16; g < 24; g += 4) {
-    const float gm = fmaxf(fmaxf(raw[g], raw[g + 1]), fmaxf(raw[g + 2], raw[g + 3]));
-    const float e0 = expf(raw[g] - gm), e1 = expf(raw[g + 1] - gm), e2 = expf(raw[g + 2] - gm),
-                e3 = expf(raw[g + 3] - gm);
-    const float gs = (e0 + e1) + (e2 + e3);
-    coef[g] = e0 / gs;
-    coef[g + 1] = e1 / gs;
-    coef[g + 2] = e2 / gs;
-    coef[g + 3] = e3 / gs;
+}
+
+// The read's or the write's softmax over its four raw logits, the four quotients at once where the fast path gives
+// their bits.
+__device__ __forceinline__ void connect_softmax4(const float* raw, float* out) {
+  const float gm = fmaxf(fmaxf(raw[0], raw[1]), fmaxf(raw[2], raw[3]));
+  const float e0 = expf(raw[0] - gm), e1 = expf(raw[1] - gm), e2 = expf(raw[2] - gm), e3 = expf(raw[3] - gm);
+  const float gs = (e0 + e1) + (e2 + e3);
+  if (div_exact(e0, gs) && div_exact(e1, gs) && div_exact(e2, gs) && div_exact(e3, gs)) {
+    out[0] = div_fast(e0, gs);
+    out[1] = div_fast(e1, gs);
+    out[2] = div_fast(e2, gs);
+    out[3] = div_fast(e3, gs);
+  } else {
+    out[0] = e0 / gs;
+    out[1] = e1 / gs;
+    out[2] = e2 / gs;
+    out[3] = e3 / gs;
   }
+}
+
+// One warp's sums of v[0..31] over its lanes, lane j left holding value j's: a butterfly that halves the values at each
+// step, 31 shuffles for the 32 sums where a warp_sum each takes 160. Each sum is warp_sum's tree (pairs across lane bit
+// 4 first, then 3 down to 0) and floating addition is commutative, so every sum has warp_sum's bits.
+template <int N>
+__device__ __forceinline__ float warp_sums32(float (&v)[N], int lane) {
+  static_assert(N >= 32, "32 values");
+#pragma unroll
+  for (int n = 16; n > 0; n >>= 1) {
+    const bool up = (lane & n) != 0;
+#pragma unroll
+    for (int i = 0; i < n; ++i) {
+      const float send = up ? v[i] : v[i + n];
+      const float keep = up ? v[i + n] : v[i];
+      v[i] = keep + __shfl_xor_sync(0xffffffffu, send, n);
+    }
+  }
+  return v[0];
 }
 
 // lx_m17_connect: one token per cluster of kConnCluster blocks, block `rank` owning columns [rank W, rank W + W) of
@@ -334,12 +429,11 @@ connect_kernel(float* __restrict__ streams, lx_m17_connect_args a, int D, int W)
 #pragma unroll
       for (int j = i; j < kS; ++j) acc[g++] = own ? x[i] * x[j] : 0.0f;
   }
-#pragma unroll
-  for (int j = 0; j < kConnSums; ++j) acc[j] = lx::warp_sum(acc[j]);
-  if (lane == 0) {
-#pragma unroll
-    for (int j = 0; j < kConnSums; ++j) red[warp][j] = acc[j];
-  }
+  // the first 32 sums lane by lane, the last three by warp_sum, each with warp_sum's bits
+  static_assert(kConnSums > 32 && kConnSums <= 35, "32 sums by the butterfly, the rest by warp_sum");
+  const float e32 = lx::warp_sum(acc[32]), e33 = lx::warp_sum(acc[33]), e34 = lx::warp_sum(acc[34]);
+  red[warp][lane] = warp_sums32(acc, lane);
+  if (lane < kConnSums - 32) red[warp][32 + lane] = lane == 0 ? e32 : (lane == 1 ? e33 : e34);
   __syncthreads();
   if (tid < kConnSums) {
     const int warps = (blockDim.x + 31) >> 5;
@@ -349,24 +443,52 @@ connect_kernel(float* __restrict__ streams, lx_m17_connect_args a, int D, int W)
     for (int r = 0; r < kConnCluster; ++r) lx::cluster_peer(&part[rank][0], r)[tid] = v;
   }
   lx::cluster_sync();
+  // Thread 0 forms the mix and the write's softmax; a thread of the next warp, beside it, the read's softmax and its
+  // sum of squares (c^T G c over the cluster's Gram sums, each off-diagonal entry twice). Each sums the cluster's
+  // partials it needs in the same order.
+  const int read_tid = blockDim.x > 32 ? 32 : 0;
   if (tid == 0) {
-    float proj[24];
-#pragma unroll
-    for (int j = 0; j < 24; ++j) {
-      float v = 0.0f;
-#pragma unroll
-      for (int r = 0; r < kConnCluster; ++r) v += part[r][j];
-      proj[j] = v;
-    }
     float ss = 0.0f;
 #pragma unroll
     for (int r = 0; r < kConnCluster; ++r) ss += part[r][24];
-    connect_coefs(proj, ss, D, sh_base, sh_alpha, a.iters, coef);
+    const float sc = connect_scale(ss, D);
+    float raw[16], wr[4];
+#pragma unroll
+    for (int j = 0; j < 24; ++j) {
+      if (j >= 16 && j < 20) continue;
+      float v = 0.0f;
+#pragma unroll
+      for (int r = 0; r < kConnCluster; ++r) v += part[r][j];
+      const float x = connect_raw(j, v, sc, sh_base, sh_alpha);
+      if (j < 16) raw[j] = x;
+      else wr[j - 20] = x;
+    }
+    connect_mix(raw, a.iters, coef);
+    float wc[4];
+    connect_softmax4(wr, wc);
+#pragma unroll
+    for (int s = 0; s < kS; ++s) coef[20 + s] = wc[s];
     if (rank == 0) {
 #pragma unroll
-      for (int s = 0; s < kS; ++s) a.write_out[static_cast<int64_t>(t) * kS + s] = a.scale * coef[20 + s];
+      for (int s = 0; s < kS; ++s) a.write_out[static_cast<int64_t>(t) * kS + s] = a.scale * wc[s];
     }
-    // the read's sum of squares: c^T G c over the cluster's Gram sums, each off-diagonal entry twice
+  }
+  if (tid == read_tid) {
+    float ss = 0.0f;
+#pragma unroll
+    for (int r = 0; r < kConnCluster; ++r) ss += part[r][24];
+    const float sc = connect_scale(ss, D);
+    float rr[4], rc[4];
+#pragma unroll
+    for (int j = 16; j < 20; ++j) {
+      float v = 0.0f;
+#pragma unroll
+      for (int r = 0; r < kConnCluster; ++r) v += part[r][j];
+      rr[j - 16] = connect_raw(j, v, sc, sh_base, sh_alpha);
+    }
+    connect_softmax4(rr, rc);
+#pragma unroll
+    for (int s = 0; s < kS; ++s) coef[16 + s] = rc[s];
     float total = 0.0f;
     int g = 25;
 #pragma unroll
@@ -376,7 +498,7 @@ connect_kernel(float* __restrict__ streams, lx_m17_connect_args a, int D, int W)
         float v = 0.0f;
 #pragma unroll
         for (int r = 0; r < kConnCluster; ++r) v += part[r][g];
-        total = fmaf((i == j ? 1.0f : 2.0f) * coef[16 + i] * coef[16 + j], v, total);
+        total = fmaf((i == j ? 1.0f : 2.0f) * rc[i] * rc[j], v, total);
       }
     read_rinv = rsqrtf(fmaxf(total, 0.0f) / static_cast<float>(D) + a.eps);
   }
@@ -1506,16 +1628,28 @@ __device__ __forceinline__ void route_token(const float* __restrict__ logits, in
   const float* row = logits + static_cast<int64_t>(t) * ld;
   unsigned key[kPerLane];
   float sig[kPerLane];
+  // the sigmoids' reciprocals on their fast path, all of them again with the division if one falls outside it
+  RcpRange range;
 #pragma unroll
   for (int i = 0; i < kPerLane; ++i) {
     const int e = lane + 32 * i;
     if (e < E) {
-      sig[i] = sigmoidf_(round_bf16(row[e]));
-      key[i] = route_key(sig[i] + bias[e]);
+      const float den = 1.0f + expf(-round_bf16(row[e]));
+      range.add(den);
+      sig[i] = rcp_fast(den);
     } else {
       sig[i] = 0.0f;
-      key[i] = route_key(-INFINITY);
     }
+  }
+  if (!range.exact()) {
+#pragma unroll
+    for (int i = 0; i < kPerLane; ++i)
+      if (lane + 32 * i < E) sig[i] = sigmoidf_(round_bf16(row[lane + 32 * i]));
+  }
+#pragma unroll
+  for (int i = 0; i < kPerLane; ++i) {
+    const int e = lane + 32 * i;
+    key[i] = e < E ? route_key(sig[i] + bias[e]) : route_key(-INFINITY);
   }
   const bool has_null = slots > top_k;
   const float null_sig = has_null ? sigmoidf_(round_bf16(row[E])) : 0.0f;
@@ -1569,11 +1703,26 @@ __device__ __forceinline__ void route_token(const float* __restrict__ logits, in
     }
     if (has_null) sum += static_cast<float>(slots - n_real) * null_sig;
     sum = fmaxf(sum, 1e-9f);
+    // the weights' quotients at once on their fast path where it gives their bits
+    bool fast = true;
+#pragma unroll
+    for (int k = 0; k < kMaxSlots; ++k) {
+      if (k >= slots) break;
+      fast = fast && (!real[k] || div_exact(pick_sig[k], sum));
+    }
+    float w[kMaxSlots];
+    if (fast) {
+#pragma unroll
+      for (int k = 0; k < kMaxSlots; ++k) w[k] = k < slots && real[k] ? div_fast(pick_sig[k], sum) : 0.0f;
+    } else {
+#pragma unroll
+      for (int k = 0; k < kMaxSlots; ++k) w[k] = k < slots && real[k] ? pick_sig[k] / sum : 0.0f;
+    }
 #pragma unroll
     for (int k = 0; k < kMaxSlots; ++k) {
       if (k >= slots) break;
       ids[static_cast<int64_t>(t) * width + k] = real[k] ? pick[k] : -1;
-      weights[static_cast<int64_t>(t) * width + k] = real[k] ? pick_sig[k] / sum : 0.0f;
+      weights[static_cast<int64_t>(t) * width + k] = w[k];
     }
     for (int k = slots; k < width; ++k) {
       ids[static_cast<int64_t>(t) * width + k] = -1;
