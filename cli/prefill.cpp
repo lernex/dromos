@@ -41,9 +41,15 @@ int cmd_prefill(int argc, char** argv) {
     for (int i = 0; i < T; ++i) tokens[i] = text[i % text.size()];
 
     const lx::MetisConfig config = lx::load_config(dir);
-    // The prompt goes through in steps as the engine's plan takes it: one step on Metis-1.6, steps of 512 tokens on
-    // Metis-1.7 (its plan's step, which pass 0's saved streams size). LX_PREFILL_CHUNK sets another.
-    int chunk = config.metis17 ? 512 : T;
+    // Another model's prompts (Metis-1.7's ids run past Logos's 65,536) would read past the embedding table.
+    for (const int32_t id : text)
+      if (id < 0 || id >= config.vocab_size)
+        throw std::runtime_error("the prompts hold token " + std::to_string(id) + ", outside this model's vocabulary of " +
+                                 std::to_string(config.vocab_size) + ": they were tokenized for another model");
+    // The prompt goes through in steps as the engine's plan takes it: steps of 512 tokens on Metis-1.7 (its plan's
+    // step, which pass 0's saved streams size), and of at most 2048 on Metis-1.6, the largest step its plan gives
+    // (kMaxStepTokens, runtime/plan.cpp). LX_PREFILL_CHUNK sets another.
+    int chunk = config.metis17 ? 512 : 2048;
     if (const char* e = std::getenv("LX_PREFILL_CHUNK"); e && *e) chunk = std::max(1, std::atoi(e));
     chunk = std::min(chunk, T);
     const lx::cli::LoadedWeights loaded = lx::cli::load_weights(dir, config, format);
