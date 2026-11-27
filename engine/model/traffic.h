@@ -10,6 +10,8 @@
 // reads the matrices the model loaded (their held formats, their decode copies), and config_decode_traffic reads the
 // same rules the loader applies (projection_format, the BF16X copy rule) for a folder nothing has been loaded from,
 // which is what dromos doctor prints. `dromos bench` prints both and checks that they agree.
+// A Metis-1.7 config walks its own decode path (metis17.cpp): its mixers per pass, its connections, the MoE both
+// passes read, the n-gram memory's projections and each pass's Mamba-3 state and compressed-attention cache.
 #pragma once
 
 #include <cstdint>
@@ -95,8 +97,11 @@ DecodeTraffic count_decode_traffic(const MetisConfig& config, const MatrixLookup
 // (the plan's rule: copies of BF16 matrices, every routed expert and the wide dense ones). Nothing is loaded.
 // `dropped_copies` names the copy units the plan left out (plan.cpp's names: a projection's checkpoint name,
 // "layers.N.moe.local_experts" for a routed expert pair, "lm_head" for the tied head); those are read in BF16.
+// `held`: the formats a folder is held in (ModelWeights::held_formats), which a folder loaded in its own format keeps
+// where they part from the recipe; a projection it does not name takes the recipe.
 DecodeTraffic config_decode_traffic(const MetisConfig& config, lx_wtype target, bool bf16x_decode, int context,
-                                    const std::set<std::string>* dropped_copies = nullptr);
+                                    const std::set<std::string>* dropped_copies = nullptr,
+                                    const std::map<std::string, lx_wtype>* held = nullptr);
 
 // The bytes one matrix of [N, K] takes in decode, split into data and scales. Exposed for the model's own accounting.
 struct MatrixBytes {

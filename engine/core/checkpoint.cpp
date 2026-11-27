@@ -700,6 +700,16 @@ lx_wtype ModelWeights::stored_format(const std::filesystem::path& dir) {
   return stored_format_of(SafetensorsSet::open(dir));
 }
 
+std::map<std::string, lx_wtype> ModelWeights::held_formats(const std::filesystem::path& dir, const MetisConfig& config,
+                                                           lx_wtype target) {
+  const SafetensorsSet set = SafetensorsSet::open(dir);
+  ModelWeights unused;
+  const CheckpointBuilder builder(set, config, target, stored_format_of(set), unused);
+  std::map<std::string, lx_wtype> held;
+  for (const Projection& p : builder.projections()) held[p.key] = p.dst;
+  return held;
+}
+
 const lx_weight* ModelWeights::projection(const std::string& name) const {
   const auto it = projections_.find(projection_key(name));
   return it == projections_.end() ? nullptr : &it->second;

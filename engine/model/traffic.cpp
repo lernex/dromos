@@ -1,8 +1,9 @@
-// The decode step's memory traffic, counted over the default decode path (metis.cpp, run()). One traversal serves both
-// providers (traffic.h): it walks the layers, the passes and the depth memory's retrievals and writes in the order run()
-// makes them, and asks for each projection's descriptor by name.
+// The decode step's memory traffic, counted over the default decode path (metis.cpp, run(); metis17.cpp for
+// Metis-1.7). One traversal per architecture serves both providers (traffic.h): it walks the layers, the passes and the
+// depth memory's retrievals and writes in the order run() makes them, and asks for each projection's descriptor by name.
 #include "model/traffic.h"
 
+#include <algorithm>
 #include <cmath>
 #include <stdexcept>
 #include <utility>
@@ -91,7 +92,149 @@ double DecodeTraffic::macs_per_token() const {
   return macs;
 }
 
+namespace {
+
+// Metis-1.7 (docs/METIS17.md) over its own decode path (metis17.cpp): every layer has a mixer of each pass's own and
+// a MoE whose weights both passes read, four connections, the state and cache of each pass, and the n-gram memory's
+// projections once a step. A matrix the lookup answers with no rows (N = 0) is not held: CSA's indexer query within
+// the base context, or the routed experts when they are offloaded.
+DecodeTraffic count_decode_traffic17(const MetisConfig& c, const MatrixLookup& lookup, int context) {
+  DecodeTraffic t;
+  t.context = context;
+  t.top_k = c.num_experts_per_tok;  // pass 1's slots are counted as top_k real ones, as the planner counts them
+  t.experts = c.n_routed_experts;
+  std::vector<TrafficItem>& items = t.items;
+  const Metis17Spec& x = c.m17;
+  const double P = c.num_passes;
+  const int64_t D = c.hidden_size, D4 = 4 * D, V = c.vocab_size, L = c.num_hidden_layers;
+  const int64_t HP = D * x.mamba_expand, H = HP / x.mamba_head_dim, Pm = x.mamba_head_dim, N = x.mamba_d_state;
+  const int64_t R = static_cast<int64_t>(x.mamba_d_state * x.mamba_rope_fraction) / 2, ctrl = 2 * N + 3 * H + R;
+  const int64_t E = c.n_routed_experts, Lat = c.latent_dim, I = c.expert_intermediate_size;
+  const int64_t Is = c.shared_expert_intermediate_size, Dh = 256, window = x.attention_window;
+  const int64_t ctx = context, base = x.rope_base_context;
+
+  auto push = [&](std::string name, std::string group, int layer, Scope scope, double count, double data,
+                  double per_position = 0, double macs = 0) {
+    TrafficItem it;
+    it.name = std::move(name);
+    it.group = std::move(group);
+    it.layer = layer;
+    it.scope = scope;
+    it.count = count;
+    it.data = data;
+    it.per_position = per_position;
+    it.macs = macs;
+    items.push_back(std::move(it));
+  };
+  // A matrix (a stack of Ne for the attention's output groups) every token multiplies once.
+  auto dense = [&](const std::string& key, const std::string& name, const std::string& group, int layer, double count,
+                   int64_t Ne, int64_t Nn, int64_t Kk) {
+    const MatrixDesc d = lookup(key, Ne, Nn, Kk);
+    if (d.N == 0) return;
+    const MatrixBytes b = matrix_bytes(d.format, d.copy, Nn, Kk);
+    push(name, group, layer, Scope::Shared, count, Ne * b.data, 0, double(Ne) * double(Nn) * double(Kk));
+    items.back().scales = Ne * b.scales;
+    items.back().matrix = true;
+    items.back().format = d.format;
+    items.back().copy = d.copy;
+  };
+  auto expert = [&](const std::string& key, const std::string& name, int layer, int64_t Nn, int64_t Kk) {
+    const MatrixDesc d = lookup(key, E, Nn, Kk);
+    if (d.N == 0) return;
+    MatrixBytes b = matrix_bytes(d.format, d.copy, Nn, Kk);
+    if (d.format == LX_W_NVFP4) b.scales += 4.0;
+    push(name, "moe", layer, Scope::Expert, P, b.data, 0, double(Nn) * double(Kk));
+    items.back().scales = b.scales;
+    items.back().matrix = true;
+    items.back().format = d.format;
+    items.back().copy = d.copy;
+  };
+
+  for (int l = 0; l < c.num_hidden_layers; ++l) {
+    const std::string p = "layers." + std::to_string(l) + ".";
+    const int kind = x.layer_kinds[static_cast<size_t>(l)];
+    // The four connections a pass makes (two per pass): the controller [24, 4D] bf16, its base and gate scalars,
+    // and the mixer's and the MoE's norm rows.
+    push("connection controllers", "connections", l, Scope::Shared, 2 * P, 2.0 * 24 * D4 + 4.0 * (24 + 3), 0,
+         24.0 * double(D4));
+    push("mixer and MoE norms", "connections", l, Scope::Shared, P, 2.0 * 2 * D);
+    for (int pass = 0; pass < c.num_passes; ++pass) {
+      const std::string a = p + (pass ? "pass_mixer." : "mixer.");
+      if (kind == Metis17Spec::kMamba3) {
+        dense(a + "zx_proj", "Mamba-3 zx_proj", "mixer", l, 1, 1, 2 * HP, D);
+        dense(a + "dt_proj", "Mamba-3 dt_proj", "mixer", l, 1, 1, ctrl, D);
+        dense(a + "out_proj", "Mamba-3 out_proj", "mixer", l, 1, 1, D, HP);
+        push("Mamba-3 norms, biases and gate", "mixer", l, Scope::Shared, 1,
+             4.0 * (2 * H * N + 2 * H) + 2.0 * (2 * N + HP));
+        // The state (f32): the angles, the SSM state, the previous token's B and x, read and written once a step.
+        push("Mamba-3 state", "state and cache", l, Scope::PerStream, 1, 2.0 * 4.0 * H * (R + Pm * N + N + Pm));
+      } else {
+        const bool csa = kind == Metis17Spec::kCsa;
+        const int64_t C = csa ? 4 * Dh : 2 * Dh;  // compress_proj's row: the block keys (CSA: two overlapping, gated)
+        dense(a + "q_down", "attention q_down", "mixer", l, 1, 1, 512, D);
+        dense(a + "window_kv", "attention window_kv", "mixer", l, 1, 1, Dh, D);
+        dense(a + "compress_proj", "attention compress_proj", "mixer", l, 1, 1, C, D);
+        if (csa) {
+          dense(a + "indexer_kv_proj", "CSA indexer_kv_proj", "mixer", l, 1, 1, Dh, D);
+          dense(a + "indexer_q_proj", "CSA indexer_q_proj", "mixer", l, 1, 1, 1024, 512);
+          dense(a + "indexer_head_weights", "CSA indexer head weights", "mixer", l, 1, 1, 16, D);
+        }
+        dense(a + "q_up", "attention q_up", "mixer", l, 1, 1, 16 * Dh, 512);
+        dense(a + "out_group", "attention out_group", "mixer", l, 1, 4, 512, 1024);
+        dense(a + "out_proj", "attention out_proj", "mixer", l, 1, 1, D, 4 * 512);
+        push("attention norms, biases and sinks", "mixer", l, Scope::Shared, 1,
+             2.0 * (512 + 2 * Dh + (csa ? 2 * 4 * Dh + 64 + 2 * 4 * 64 : 128 * Dh)) + 4.0 * 16);
+        // The window of exact keys (bf16, one head that is key and value), read whole and a row written. The raw
+        // ring of compress_proj rows (f32): a row written a step, and the rows a closing block reads, spread over
+        // the block's steps (HCA one ring of 128 rows every 128 steps; CSA two blocks of 4 every 4 steps).
+        push("attention window", "state and cache", l, Scope::PerStream, 1, 2.0 * Dh * (std::min(window, ctx) + 1));
+        const int64_t ring_row = 4 * (C + (csa ? Dh : 0));
+        push("attention raw ring", "state and cache", l, Scope::PerStream, 1, ring_row * (csa ? 3.0 : 2.0));
+        // The compressed blocks a token attends (bf16 [256] each): HCA every block; CSA within the base context the
+        // horizon's blocks before its window, past it the blocks its indexer picks, after scoring every block's
+        // index key (bf16 [64]).
+        if (!csa) {
+          push("HCA compressed blocks", "state and cache", l, Scope::PerStream, 1, 0, 2.0 * Dh / x.hca_ratio);
+        } else if (ctx <= base) {
+          const int64_t blocks = std::min<int64_t>(ctx / x.csa_ratio, x.csa_compressed_horizon);
+          push("CSA compressed blocks", "state and cache", l, Scope::PerStream, 1, 2.0 * Dh * blocks);
+        } else {
+          push("CSA selected blocks", "state and cache", l, Scope::PerStream, 1, 2.0 * Dh * x.csa_top_k,
+               2.0 * 64 / x.csa_ratio);
+        }
+      }
+    }
+    const std::string e = p + "moe.";
+    dense(e + "latent_down", "latent_down", "moe", l, P, 1, Lat, D);
+    dense(e + "latent_up", "latent_up", "moe", l, P, 1, D, Lat);
+    dense(e + "shared_expert.gate_up", "shared expert gate_up", "moe", l, P, 1, 2 * Is, D);
+    dense(e + "shared_expert.down", "shared expert down", "moe", l, P, 1, D, Is);
+    // The routers: f32 in the folder, read as bf16 copies [E + 1, D] (the null expert's row last), one each pass.
+    dense(e + "router", "router (bf16)", "moe", l, 1, 1, E + 1, D);
+    if (c.num_passes > 1) dense(e + "pass_router", "router (bf16)", "moe", l, 1, 1, E + 1, D);
+    push("selection bias and latent norm", "moe", l, Scope::Shared, P, 4.0 * E + 2.0 * Lat);
+    expert(e + "local_experts.gate_up", "routed experts gate_up", l, 2 * I, Lat);
+    expert(e + "local_experts.down", "routed experts down", l, Lat, I);
+  }
+
+  // The n-gram memory: its key and value projections once a step, its norms at each injection site.
+  const int64_t width = x.ngram_width(), sites = static_cast<int64_t>(x.ngram_injection_layers.size());
+  dense("ngram_memory.w_k", "n-gram w_k", "n-gram memory", -1, 1, 1, D, width);
+  dense("ngram_memory.w_v", "n-gram w_v", "n-gram memory", -1, 1, 1, D, width);
+  push("n-gram norms", "n-gram memory", -1, Scope::Shared, 1, 2.0 * 2 * sites * D);
+  // Pass 1 mixes pass 0's streams back in through the highway's gates (f32 [L, 2, D]).
+  if (x.loom_highway) push("highway gates", "connections", -1, Scope::Shared, 1, 4.0 * L * 2 * D);
+
+  push("embedding row", "head", -1, Scope::PerStream, 1, 2.0 * D);
+  push("final norm", "head", -1, Scope::Shared, 1, 2.0 * D);
+  dense("lm_head", "LM head", "head", -1, 1, 1, V, D);
+  return t;
+}
+
+}  // namespace
+
 DecodeTraffic count_decode_traffic(const MetisConfig& c, const MatrixLookup& lookup, int context) {
+  if (c.metis17) return count_decode_traffic17(c, lookup, context);
   DecodeTraffic t;
   t.context = context;
   t.top_k = c.num_experts_per_tok;
@@ -244,13 +387,32 @@ DecodeTraffic count_decode_traffic(const MetisConfig& c, const MatrixLookup& loo
 }
 
 DecodeTraffic config_decode_traffic(const MetisConfig& config, lx_wtype target, bool bf16x_decode, int context,
-                                    const std::set<std::string>* dropped_copies) {
+                                    const std::set<std::string>* dropped_copies,
+                                    const std::map<std::string, lx_wtype>* held) {
   const bool copies = bf16x_decode && target != LX_W_BF16X;  // the lossless target is its own encoding
   return count_decode_traffic(
       config,
       [&](const std::string& name, int64_t E, int64_t N, int64_t K) {
         MatrixDesc d;
-        d.format = projection_format(target, name);
+        // the folder's own format where it names one (a folder in its own format keeps every tensor as stored)
+        bool from_folder = false;
+        lx_wtype folder_format = LX_W_BF16;
+        if (held) {
+          const auto found = held->find(name);
+          if (found != held->end()) from_folder = true, folder_format = found->second;
+        }
+        if (config.metis17) {
+          // The loader's 1.7 recipe; the routers are bf16 copies of f32 tensors in every format; CSA's indexer query
+          // is held only past the base context.
+          if (context <= config.m17.rope_base_context &&
+              (name.find("indexer_q_proj") != std::string::npos || name.find("indexer_head_weights") != std::string::npos))
+            return d;
+          d.format = name.find("router") != std::string::npos ? LX_W_BF16
+                     : from_folder                              ? folder_format
+                                                                : projection_format17(target, name);
+        } else {
+          d.format = from_folder ? folder_format : projection_format(target, name);
+        }
         d.E = E;
         d.N = N;
         d.K = K;

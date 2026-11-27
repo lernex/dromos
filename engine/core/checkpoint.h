@@ -31,9 +31,10 @@ struct LoadOptions {
 
 // The loader's recipe, for the plan's accounting: the format a projection is held in for `target`, by its name
 // without ".weight" ("layers.4.mixer.qkv"; "embedding" for the tied head). A folder loaded in its own format
-// keeps each projection as the file stores it, which for the published folders is this same rule.
+// keeps each projection as the file stores it, which for 1.6's published folders is this same rule.
 lx_wtype projection_format(lx_wtype target, std::string_view projection);
-// The same for Metis-1.7's projections (docs/METIS17.md): "layers.3.pass_mixer.q_up", "lm_head".
+// The same for Metis-1.7's projections (docs/METIS17.md): "layers.3.pass_mixer.q_up", "lm_head". Its folders do not
+// all follow it (ModelWeights::held_formats reads what a folder holds).
 lx_wtype projection_format17(lx_wtype target, std::string_view projection);
 // Why NVFP4 cannot load from a folder stored as `stored`: the text ModelWeights::load throws, naming the
 // model's GPTQ NVFP4 checkpoint when there is one.
@@ -47,6 +48,13 @@ class ModelWeights {
   // What the folder holds, without loading it: BF16, FP8 (F8_E4M3 projections) or NVFP4 (U8 packed
   // nibbles with e4m3 block scales and per-expert globals, as the GPTQ folder writes them).
   static lx_wtype stored_format(const std::filesystem::path& dir);
+  // The format load holds each projection of the folder in for `target`, by projection_format's names, without
+  // loading it: the file's own format where the folder is in `target`, the recipe otherwise. Metis-1.7's folders
+  // part from the recipe (the FP8 folder keeps the latent, shared expert and output products BF16, the NVFP4 folders
+  // hold the attention out_proj in FP8, NVFP4+ the second pass's wide products in NVFP4), so a count of what a
+  // loaded folder reads takes these.
+  static std::map<std::string, lx_wtype> held_formats(const std::filesystem::path& dir, const MetisConfig& config,
+                                                      lx_wtype target);
 
   // Throws std::runtime_error for a request the loader refuses (NVFP4 from a folder that is not NVFP4:
   // round-to-nearest fails its KL, so the message names the GPTQ NVFP4 checkpoint of that model).

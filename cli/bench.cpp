@@ -26,6 +26,7 @@
 #include <condition_variable>
 #include <cmath>
 #include <cstdio>
+#include <map>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -369,8 +370,11 @@ int cmd_bench(int argc, char** argv) {
                 sum / static_cast<double>(found->second.size()), traffic.expected_experts(streams));
   }
 
-  // The traffic the engine counts, against the config's count for the same format: they must agree (traffic.h).
-  const lx::DecodeTraffic from_config = lx::config_decode_traffic(engine.config(), plan.weights, plan.bf16x_decode, context, &plan.bf16x_dropped);
+  // The traffic the engine counts, against the config's count for the same format: they must agree (traffic.h). The
+  // config's count reads the folder's own formats, as the loader keeps them.
+  const std::map<std::string, lx_wtype> held = lx::ModelWeights::held_formats(model.dir, engine.config(), plan.weights);
+  const lx::DecodeTraffic from_config =
+      lx::config_decode_traffic(engine.config(), plan.weights, plan.bf16x_decode, context, &plan.bf16x_dropped, &held);
   bool agree = true;
   for (int n : {1, 8, 32}) {
     const double a = traffic.step_bytes(n, true), b = from_config.step_bytes(n);

@@ -1293,54 +1293,18 @@ std::string Metis17Model::state_layout() const {
 
 DecodeTraffic Metis17Model::decode_traffic(int context) const {
   const Impl& m = *impl_;
-  DecodeTraffic t;
-  t.context = context;
-  t.top_k = m.K0;
-  t.experts = m.E;
-  auto add = [&](const std::string& name, const std::string& group, int layer, Scope scope, double count,
-                 const MatrixDesc& d) {
-    TrafficItem it;
-    it.name = name;
-    it.group = group;
-    it.layer = layer;
-    it.scope = scope;
-    it.count = count;
-    it.matrix = true;
-    it.format = d.format;
-    it.copy = d.copy;
-    const double n = static_cast<double>(d.N) * static_cast<double>(d.K) * (scope == Scope::Expert ? 1 : d.E);
-    double bytes = 0, scales = 0;
-    if (d.copy) {
-      bytes = static_cast<double>(lx_bf16x_row_bytes(static_cast<int>(d.K))) * d.N * (scope == Scope::Expert ? 1 : d.E);
-    } else {
-      switch (d.format) {
-        case LX_W_BF16: bytes = 2 * n; break;
-        case LX_W_BF16X: bytes = static_cast<double>(lx_bf16x_row_bytes(static_cast<int>(d.K))) * d.N; break;
-        case LX_W_INT8:
-        case LX_W_FP8: bytes = n; scales = 4.0 * d.N; break;
-        case LX_W_NVFP4: bytes = n / 2; scales = n / 16; break;
-      }
-    }
-    it.data = bytes;
-    it.scales = scales;
-    it.macs = n;
-    t.items.push_back(it);
-  };
-  for (const auto& [name, d] : m.decode_mats) {
-    int layer = -1;
-    if (name.rfind("layers.", 0) == 0) layer = std::atoi(name.c_str() + 7);
-    const bool expert = name.find("local_experts") != std::string::npos;
-    const bool per_pass_shared = name.find(".moe.") != std::string::npos && !expert &&
-                                 name.find("router") == std::string::npos;  // the MoE's dense parts run every pass
-    std::string group = name.find("connection") != std::string::npos ? "connections"
-                        : name.find(".moe.") != std::string::npos   ? "moe"
-                        : name.find("ngram") != std::string::npos   ? "n-gram memory"
-                        : name == "lm_head"                          ? "head"
-                                                                     : "mixer";
-    const double count = per_pass_shared ? m.P : 1.0;
-    add(name, group, layer, expert ? Scope::Expert : Scope::Shared, expert ? m.P : count, d);
-  }
-  return t;
+  // The matrices as this model holds them (their formats, their decode copies); one it does not hold is not read
+  // (traffic.cpp: CSA's indexer query within the base context, the routed experts when they are offloaded).
+  return count_decode_traffic(
+      cfg_,
+      [&m](const std::string& name, int64_t E, int64_t N, int64_t K) {
+        const auto it = m.decode_mats.find(name);
+        if (it == m.decode_mats.end()) return MatrixDesc{};
+        if (it->second.E != E || it->second.N != N || it->second.K != K)
+          throw std::runtime_error("decode traffic: " + name + " is not the shape its config gives");
+        return it->second;
+      },
+      context);
 }
 
 // ---- the factory ---------------------------------------------------------------------------
