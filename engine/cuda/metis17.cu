@@ -741,9 +741,12 @@ __global__ void __launch_bounds__(kMambaThreads) mamba3_serial_kernel(const floa
 // expressions in the same order, so the same bits). Everything that does not come from the products just before it
 // (the step's metadata, the slot's state, the parameters) is loaded before the programmatic wait, and the token's
 // controller row and zx values in one batch after it, so the kernel waits on memory twice instead of once per phase.
+// zx and ctrl are not __restrict__: their addresses are known before the wait (the metadata is), and ptxas moves a
+// read-only pointer's non-coherent loads above griddepcontrol.wait, which read the two products before they were
+// written whenever the dt product ran in this stream.
 template <typename OT>
-__global__ void __launch_bounds__(kMambaThreads) mamba3_decode_kernel(const float* __restrict__ zx, int ld_zx,
-                                                                      const float* __restrict__ ctrl, int ld_ctrl,
+__global__ void __launch_bounds__(kMambaThreads) mamba3_decode_kernel(const float* zx, int ld_zx,
+                                                                      const float* ctrl, int ld_ctrl,
                                                                       lx_m17_mamba prm, float* __restrict__ angle_st,
                                                                       float* __restrict__ ssm_st,
                                                                       float* __restrict__ k_st, float* __restrict__ v_st,

@@ -82,7 +82,9 @@ inline bool pdl_new_on() {
 }
 
 // A launch that may start while the previous kernel in its stream still runs (when pdl_on()). The kernel waits in
-// lx::pdl_wait() before its first read of what that kernel wrote, see the kernels of the decode path.
+// lx::pdl_wait() before its first read of what that kernel wrote, see the kernels of the decode path. What an earlier
+// kernel writes is not read through a const __restrict__ pointer: ptxas issues those loads as non-coherent ones and
+// may move them above the wait wherever their address is known before it (weights are what such pointers are for).
 template <typename... ExpT, typename... ActT>
 inline void launch_pdl(void (*kernel)(ExpT...), dim3 grid, dim3 block, size_t smem, cudaStream_t stream,
                        ActT&&... args) {
