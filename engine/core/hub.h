@@ -11,7 +11,8 @@
 
 namespace lx::hub {
 
-// What a name means: an alias ("praxis", "logos:fp8", "metis-1.7-preview") or a repository ("Lernex/Metis-1.6-Praxis").
+// What a name means: an alias ("praxis", "logos:fp8", "metis-1.7-logos-preview") or a repository
+// ("Lernex/Metis-1.6-Praxis").
 struct ModelRef {
   std::string repo;    // owner/name on the hub
   std::string alias;   // the alias it came from, or empty for a plain repository
@@ -22,9 +23,10 @@ struct ModelRef {
 ModelRef resolve(const std::string& name);
 
 struct Alias {
-  std::string name;   // praxis, logos, metis-1.7-preview
-  std::string title;  // Praxis, Logos, Metis-1.7 Preview
-  std::string bf16;   // the repository for the default format
+  std::string name;    // praxis, logos, metis-1.7-logos-preview
+  std::string title;   // Praxis, Logos, Metis-1.7 Logos Preview
+  std::string bf16;    // the repository for the default format
+  bool listed = true;  // offered by name; an unlisted alias still resolves, and dromos list shows it once installed
 };
 const std::vector<Alias>& aliases();
 

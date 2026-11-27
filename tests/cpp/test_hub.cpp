@@ -20,14 +20,40 @@ TEST_CASE("the format suffix picks the repository") {
   CHECK(resolve("praxis:nvfp4").alias == "praxis");
 }
 
-TEST_CASE("metis-1.7-preview is an alias with the same formats as the others") {
+TEST_CASE("metis-1.7-logos-preview names the public repositories, with the same formats as the others") {
+  CHECK(resolve("metis-1.7-logos-preview").repo == "Lernex/Metis-1.7-Logos-Preview");
+  CHECK(resolve("metis-1.7-logos-preview").alias == "metis-1.7-logos-preview");
+  CHECK(resolve("metis-1.7-logos-preview").format == "bf16");
+  CHECK(resolve("Metis-1.7-Logos-Preview:fp8").repo == "Lernex/Metis-1.7-Logos-Preview-FP8");
+  CHECK(resolve("metis-1.7-logos-preview:nvfp4").repo == "Lernex/Metis-1.7-Logos-Preview-NVFP4");
+  CHECK(resolve("metis-1.7-logos-preview:nvfp4").alias == "metis-1.7-logos-preview");
+  CHECK(resolve("metis-1.7-logos-preview:nvfp4").format == "nvfp4");
+  CHECK_THROWS_AS(resolve("metis-1.7-logos-preview:q4"), std::invalid_argument);
+}
+
+TEST_CASE("metis-1.7-preview still names the repositories Studio installed it from, and is no longer offered") {
   CHECK(resolve("metis-1.7-preview").repo == "Lernex/Metis-1.7-Preview");
   CHECK(resolve("metis-1.7-preview").alias == "metis-1.7-preview");
-  CHECK(resolve("metis-1.7-preview").format == "bf16");
   CHECK(resolve("Metis-1.7-Preview:fp8").repo == "Lernex/Metis-1.7-Preview-FP8");
   CHECK(resolve("metis-1.7-preview:nvfp4").repo == "Lernex/Metis-1.7-Preview-NVFP4");
-  CHECK(resolve("metis-1.7-preview:nvfp4").alias == "metis-1.7-preview");
-  CHECK_THROWS_AS(resolve("metis-1.7-preview:q4"), std::invalid_argument);
+  CHECK(lx::hub::install_dir(resolve("metis-1.7-preview:nvfp4").repo) ==
+        lx::hub::cache_root() / "Lernex" / "Metis-1.7-Preview-NVFP4");
+  int listed = 0, unlisted = 0;
+  for (const lx::hub::Alias& a : lx::hub::aliases()) {
+    if (a.name == "metis-1.7-preview") unlisted += a.listed ? 0 : 1;
+    if (a.name == "metis-1.7-logos-preview") listed += a.listed ? 1 : 0;
+  }
+  CHECK(listed == 1);
+  CHECK(unlisted == 1);
+  // An unknown name is answered with the aliases on offer: the public one, not the old one.
+  std::string offered;
+  try {
+    resolve("metis");
+  } catch (const std::invalid_argument& e) {
+    offered = e.what();
+  }
+  CHECK(offered.find("metis-1.7-logos-preview") != std::string::npos);
+  CHECK(offered.find("metis-1.7-preview") == std::string::npos);
 }
 
 TEST_CASE("an owner/name repository is taken as it is") {

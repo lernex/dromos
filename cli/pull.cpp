@@ -1,9 +1,11 @@
 // dromos pull MODEL: downloads a model into the cache, resumably and verified.
 // dromos list: the models dromos knows, and which of them are installed.
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 #include "cli/common.h"
 #include "core/hub.h"
@@ -21,7 +23,7 @@ std::string short_path(const std::filesystem::path& p) { return lx::platform::di
 int cmd_pull(int argc, char** argv) {
   if (argc != 2) {
     std::fprintf(stderr,
-                 "usage: dromos pull MODEL   (praxis, logos, metis-1.7-preview, praxis:fp8, logos:nvfp4, or owner/name)\n");
+                 "usage: dromos pull MODEL   (praxis, logos, metis-1.7-logos-preview, praxis:fp8, logos:nvfp4, or owner/name)\n");
     return 2;
   }
   const std::string name = argv[1];
@@ -59,16 +61,27 @@ int cmd_pull(int argc, char** argv) {
 int cmd_list(int argc, char** argv) {
   (void)argc;
   (void)argv;
-  std::printf("Models\n");
+  struct Row {
+    std::string label, repo, state;
+  };
+  std::vector<Row> rows;
+  size_t label_width = 0, repo_width = 0;
   for (const hub::Alias& a : hub::aliases()) {
     for (const char* format : {"bf16", "fp8", "nvfp4"}) {
       const std::string repo = hub::alias_repo(a, format);
       const std::filesystem::path dir = hub::install_dir(repo);
       const bool ok = hub::installed(dir);
+      // an alias no longer offered shows only where something is installed under it
+      if (!a.listed && !ok) continue;
       const std::string label = a.name + (std::string(format) == "bf16" ? "" : std::string(":") + format);
-      std::printf("  %-14s %-28s %s\n", label.c_str(), repo.c_str(),
-                  ok ? ("installed  " + short_path(dir)).c_str() : "not installed");
+      rows.push_back({label, repo, ok ? "installed  " + short_path(dir) : "not installed"});
+      label_width = std::max(label_width, label.size());
+      repo_width = std::max(repo_width, repo.size());
     }
   }
+  std::printf("Models\n");
+  for (const Row& r : rows)
+    std::printf("  %-*s  %-*s  %s\n", static_cast<int>(label_width), r.label.c_str(), static_cast<int>(repo_width),
+                r.repo.c_str(), r.state.c_str());
   return 0;
 }

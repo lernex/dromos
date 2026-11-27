@@ -172,7 +172,8 @@ ModelRef resolve(const std::string& name) {
   }
   if (colon == std::string::npos && valid_repo(name)) return ModelRef{name, "", ""};
   std::string known;
-  for (const Alias& a : aliases()) known += a.name + ", ";
+  for (const Alias& a : aliases())
+    if (a.listed) known += a.name + ", ";
   throw std::invalid_argument("unknown model '" + name + "': use " + known + "or owner/name on the hub");
 }
 
@@ -180,7 +181,10 @@ const std::vector<Alias>& aliases() {
   static const std::vector<Alias> list = {
       {"praxis", "Praxis", "Lernex/Metis-1.6-Praxis"},
       {"logos", "Logos", "Lernex/Metis-1.6-Logos"},
-      {"metis-1.7-preview", "Metis-1.7 Preview", "Lernex/Metis-1.7-Preview"},
+      {"metis-1.7-logos-preview", "Metis-1.7 Logos Preview", "Lernex/Metis-1.7-Logos-Preview"},
+      // The name Studio's installs of the preview were made under, Lernex's own repositories of it
+      // (Metis-1.7-Preview, -FP8 and -NVFP4): it resolves for them as it always has, and is no longer offered.
+      {"metis-1.7-preview", "Metis-1.7 Preview", "Lernex/Metis-1.7-Preview", false},
   };
   return list;
 }
