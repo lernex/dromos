@@ -263,14 +263,15 @@ def test_gemm_w_repeats_bit_for_bit(lx, name, wtype, math, oldest):
 def test_gemm_w_rows_do_not_depend_on_the_batch(lx, name, wtype, math, oldest):
     # The engine rule across batches: rows 0..63 have the same bits in a call of 64 rows as in a call of 512,
     # whichever tile variant runs the 64 (every K step is added in the same order on every tile), and rows of
-    # 1 to 256 through the default picks. N = 5120 has more than 35 tiles even at M = 1, so no size splits K:
-    # split-K (small M on sm_90+) is the one pick that changes a row's bits, see kernels.h. The bf16 kernel
-    # runs here with an f32 bias; with a bf16 one (or none) bf16 x bf16 goes to cuBLASLt, which picks its
+    # 1 to 256 through the default picks. N has more 32x128 tiles even at M = 1 than the split takes (one per SM at
+    # up to 512 rows) and fewer than an LM head's (three per SM in one row tile, gemm_w.cu split_for), so no size
+    # splits K: split-K (small M on sm_90+) is the one pick that changes a row's bits, see kernels.h. The bf16
+    # kernel runs here with an f32 bias; with a bf16 one (or none) bf16 x bf16 goes to cuBLASLt, which picks its
     # algorithm per M.
     have = native_arch(lx)
     if have < oldest:
         pytest.skip("not on this GPU")
-    N, K = 5120, 1024
+    N, K = 128 * (torch.cuda.get_device_properties(0).multi_processor_count + 8), 1024
     torch.manual_seed(5 + math)
     x = torch.randn(512, K, device="cuda").to(torch.bfloat16)
     w = quantize_weight(torch.randn(N, K, device="cuda") / K**0.5, wtype)

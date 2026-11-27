@@ -26,6 +26,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <utility>
 
@@ -87,18 +88,23 @@ constexpr int kPinRows = 512;
 // W4A16 kernels are bound by expanding the weight to bf16, so the narrow tile, which expands each weight
 // once per 32 rows on a single warp row, wins at every shape. The others want CTAs enough to fill the GPU
 // at small M, and the largest tiles once there are plenty.
+int sm_count() {
+  static const int sms = [] {
+    int dev = 0, n = 0;
+    cudaGetDevice(&dev);
+    cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev);
+    return n > 0 ? n : 1;
+  }();
+  return sms;
+}
+
 const char* default_tile(int kind, int M, int N) {
   if (kind == kW8I8 || kind == kW8F8 || kind == kW4A16) return "32x128_w1x4_s4_k128";
   if (kind == kW4A8) {
     // One CTA of each W4A8 tile fits an SM, and once the GPU is full they run at about 74, 81 and 86
     // TFLOPS: the pick is the fewest waves of tiles, weighted by that rate, which matches the measured
     // best at every Praxis shape from M = 64 to 8192.
-    static const int sms = [] {
-      int dev = 0, n = 0;
-      cudaGetDevice(&dev);
-      cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev);
-      return n > 0 ? n : 1;
-    }();
+    const int sms = sm_count();
     struct Option {
       const char* name;
       int bm;
@@ -144,12 +150,42 @@ const char* default_tile(int kind, int M, int N) {
 // 2-way from 8 each up to 24 tiles and 16 each up to 35; past that a split costs up to 11% (measured on
 // the RTX 5070 Ti, int8, fp8 and fp4, M 16 to 96, N 1024 to 4096, K 1024 to 8192). A split is a rank-ordered
 // sum over the cluster (gemm_tc.cuh); batch-invariant, run_family chooses it once per shape, so it keeps invariance.
-int split_for(int kind, int tiles, int k_tiles, int arch) {
+//
+// The products of a step of at most 512 rows (a decode step, or a prompt's step on Metis-1.7) on NVFP4 and FP8 weights
+// with bf16 rows (W4A16, W8F8) have their own rule, measured with the weights cold as a step reads them (each call on
+// its own copy, three times L2 in all; the rule above was read off weights L2 held). On the RTX 5070 Ti (70 SMs), M 12
+// to 64, N 256 to 131072 and K 256 to 5120 (every Metis-1.7 and Logos product in these formats among them), a split
+// pays once each CTA keeps a long enough K loop. Up to one tile per SM, a 2-way split ran 8 to 63% slower with 2 K
+// tiles (of 128) and anywhere from 23% faster to 25% slower with 4, took up to 35% off with 6 (one shape 1% slower)
+// and 4 to 62% from 8 on; at 17 tiles or fewer, 4 ways beat 2 by 2 to 30% from 10 K tiles. Past one tile per SM it
+// ran from 27% faster to 40% slower by shape at 72 to 202 tiles, but an LM head's shape, N in the tens of thousands,
+// is its own case: in one row tile (M up to 32) the 2-way split took 7 to 30% off from 256 tiles to 1024 (N 32768 to
+// 131072, K 1536 and 2560), and in two it ran from 1% faster to 9% slower. At 128 to 512 rows, on the Metis-1.7 shapes
+// that take the 32x128 tile there (N 512 to 2560, K 1280 to 2048), the limit of one tile per SM held: a 2-way split
+// took 28 to 38% off at 48 and 64 tiles, where the rule before took none past 35, and past it ran from 12% faster to
+// 24% slower. Batch-invariant runs, pinned at kPinRows, keep the rule above, so their bits do not move.
+// LX_GEMM_W_SPLIT2_TILES=N runs the rule above for these too, with its 2-way limit at N tiles (35: the rule before).
+int forced_split2_tiles() {
+  static const int forced = [] {
+    const char* e = std::getenv("LX_GEMM_W_SPLIT2_TILES");
+    return e && *e ? std::atoi(e) : -1;
+  }();
+  return forced;
+}
+
+int split_for(int kind, int rows, int tiles, int k_tiles, int arch) {
   if (arch < 90) return 1;
   const bool mixed = kind == kW8I8 || kind == kW8F8 || kind == kW4A16 || kind == kW4A8;
+  const int forced = forced_split2_tiles();
+  if (mixed && forced < 0 && rows <= kPinRows && (kind == kW4A16 || kind == kW8F8) && !lx::batch_invariant()) {
+    if (tiles <= 17 && k_tiles >= 10) return 4;
+    if (tiles <= sm_count() && k_tiles >= 6) return 2;
+    if (rows <= 32 && tiles >= 3 * sm_count() && k_tiles >= 12) return 2;
+    return 1;
+  }
   if (mixed) {
     if (tiles <= 17 && k_tiles >= 8) return 4;
-    if (tiles <= 35 && k_tiles >= 4) return 2;
+    if (tiles <= (forced >= 0 ? forced : 35) && k_tiles >= 4) return 2;
     return 1;
   }
   if (k_tiles >= 64 ? tiles <= 17 : (tiles <= 8 && k_tiles >= 32)) return 4;
@@ -173,7 +209,7 @@ int run_family(const DenseProb::Params& pp, const DenseEpi::Params& ep, cudaStre
       if (!std::strcmp(v[i].name, want)) pick = i;
     const int k_tile = lx::tc::Config<kKind, kArch, 32, 128, 1, 4, 4, (kKind == kF4 ? 64 : 128)>::kKTile;
     const int tiles = ((rows + 31) / 32) * ((pp.N + 127) / 128);
-    const int split = v[pick].bm == 32 ? split_for(kKind, tiles, (pp.K + k_tile - 1) / k_tile, arch) : 1;
+    const int split = v[pick].bm == 32 ? split_for(kKind, rows, tiles, (pp.K + k_tile - 1) / k_tile, arch) : 1;
     for (int i = 0; split > 1 && i < n; ++i)
       if (v[i].split == split && v[i].bm == 32) pick = i;
   }
