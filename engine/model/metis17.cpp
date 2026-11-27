@@ -100,6 +100,7 @@ bool bf16x_smaller(int64_t K) {
 constexpr int kStreams = 4;
 constexpr int kGemvRows = 8;  // decode-sized products run as GEMVs
 constexpr int kBatchRows = 64;  // the fused connections take a token for each of up to this many sequences
+constexpr int kDecodeExpertsMax = 64;  // the most tokens lx_moe_experts_decode takes on CUDA (moe_decode.cu)
 constexpr int kConnOut = 24;  // a connection's logits: 16 mix, 4 read, 4 write
 constexpr int kMaxSlots = 16;  // routed slots of a token (pass 1)
 // The products a decode step may run on a side stream beside the main one (Impl::side, a mask of these).
@@ -227,6 +228,13 @@ struct Metis17Model::Impl {
   // separate kernels.
   bool fused_connect = false;
   bool fuse_batch = true;
+  // The routed experts of a step of at most this many tokens run the decode kernels (lx_moe_experts_decode), a larger
+  // step the grouped GEMM. LX_M17_EXPERTS_DECODE sets another count, up to kDecodeExpertsMax (0: every step grouped).
+  int experts_decode = kGemvRows;
+  // A dense product of at most kGemvRows rows runs as a GEMV. Up to this many rows the products whose GEMM sits in its
+  // fixed cost (see linear) run as GEMVs too, kGemvRows rows a call, each call reading the weight again; the rest, and
+  // every larger product, take the GEMM. LX_M17_GEMV_ROWS sets another count (kGemvRows: GEMVs to kGemvRows alone).
+  int gemv_rows = kGemvRows;
   bool route_norm = false;    // lx_m17_route_norm, for the fused steps
   bool mamba_decode = false;  // lx_m17_mamba3_decode, for decode steps
   void *dt_side = nullptr, *dt_fork = nullptr, *dt_join = nullptr;
@@ -350,18 +358,35 @@ const float* f32_of(Impl& m, const ModelWeights& weights, const std::string& nam
 
 // ---- products ------------------------------------------------------------------------------
 
+// Whether a product past kGemvRows rows (up to m.gemv_rows) is cheaper as GEMVs of kGemvRows rows each than as one GEMM.
+// The GEMM costs about 7 us however small its weight (on the RTX 5070 Ti, NVFP4 and FP8, M 12 and 16), and a BF16X copy
+// would first be decoded whole (lx_bf16x_decode) for it; two GEMVs of a small weight cost less. Measured at 12 and 16
+// rows in NVFP4 and FP8, the Metis-1.7 shapes of at most 2M weights (the dt product, latent_down, q_down, compress,
+// shared_down) took 3.4 to 7.5 us as GEMVs against 6.2 to 7.5 as the GEMM, a tie at worst, and the larger ones (zx,
+// q_up, the shared expert's gate_up, the attention's out_proj, the head) lost by 5 to 30% at 16 rows.
+constexpr int64_t kChunkedGemvWeights = 2000000;
+bool chunked_gemv(const Proj& l) { return l.x16 || static_cast<int64_t>(l.N) * l.K <= kChunkedGemvWeights; }
+
 // y = x @ W^T (+ beta * y) for M rows: decode-sized products as weight-only GEMVs (the BF16X copy where there is one),
 // larger ones on the tensor-core GEMM in the prefill math (bf16 weights through cuBLASLt on a bf16 copy of an f32 x).
 void linear(Impl& m, const Proj& l, const void* x, lx_dtype x_dtype, int ld_x, void* y, lx_dtype y_dtype, int ld_y,
             int M, void* s, float beta = 0.0f) {
-  if (M <= kGemvRows) {
-    if (l.x16)
-      LX_CHECK(lx_gemv_bf16x(x, x_dtype, ld_x, l.x16, nullptr, LX_BF16, y, y_dtype, ld_y, M, l.N, l.K, 1.0f, beta, s));
-    else if (m.bf16x_kernels && l.w.type == LX_W_BF16)
-      LX_CHECK(lx_gemv_decode_bf16(x, x_dtype, ld_x, l.w.data, nullptr, LX_BF16, y, y_dtype, ld_y, M, l.N, l.K, 1.0f,
-                                   beta, s));
-    else
-      LX_CHECK(lx_gemv_w(x, x_dtype, ld_x, &l.w, nullptr, LX_BF16, y, y_dtype, ld_y, M, l.N, l.K, 1.0f, beta, s));
+  if (M <= kGemvRows || (M <= m.gemv_rows && chunked_gemv(l))) {
+    const size_t x_row = static_cast<size_t>(ld_x) * (x_dtype == LX_F32 ? 4 : 2);
+    const size_t y_row = static_cast<size_t>(ld_y) * (y_dtype == LX_F32 ? 4 : 2);
+    for (int r0 = 0; r0 < M; r0 += kGemvRows) {
+      const int r = std::min(kGemvRows, M - r0);
+      const void* xr = static_cast<const char*>(x) + r0 * x_row;
+      void* yr = static_cast<char*>(y) + r0 * y_row;
+      if (l.x16)
+        LX_CHECK(lx_gemv_bf16x(xr, x_dtype, ld_x, l.x16, nullptr, LX_BF16, yr, y_dtype, ld_y, r, l.N, l.K, 1.0f,
+                               beta, s));
+      else if (m.bf16x_kernels && l.w.type == LX_W_BF16)
+        LX_CHECK(lx_gemv_decode_bf16(xr, x_dtype, ld_x, l.w.data, nullptr, LX_BF16, yr, y_dtype, ld_y, r, l.N, l.K,
+                                     1.0f, beta, s));
+      else
+        LX_CHECK(lx_gemv_w(xr, x_dtype, ld_x, &l.w, nullptr, LX_BF16, yr, y_dtype, ld_y, r, l.N, l.K, 1.0f, beta, s));
+    }
     return;
   }
   lx_weight w = l.w;
@@ -386,8 +411,8 @@ void linear(Impl& m, const Proj& l, const void* x, lx_dtype x_dtype, int ld_x, v
 }
 
 // The routed experts of a layer for `slots` slots per token (ids < 0 are null slots), on the stacks as the model holds
-// them, or through the offload runtime.
-void routed_experts(Impl& m, const Impl::Layer& layer, int li, int T, int slots, void* s) {
+// them, or through the offload runtime. `decode`: the step holds a token of each of its sequences and nothing else.
+void routed_experts(Impl& m, const Impl::Layer& layer, int li, int T, int slots, bool decode, void* s) {
   const int Lat = m.Lat, I = m.Iexp;
   if (m.offload) {
     if (T <= kGemvRows)
@@ -396,16 +421,21 @@ void routed_experts(Impl& m, const Impl::Layer& layer, int li, int T, int slots,
       m.offload->prefill(li, m.ids, m.rw, m.latent, m.routed, T, s);
     return;
   }
-  if (T <= kGemvRows) {
+  // The lossless stacks' decode kernels take at most kGemvRows tokens; the stored formats' take m.experts_decode tokens
+  // of a decode step. A step that reads a prompt keeps the grouped GEMM past kGemvRows tokens: a prompt's tokens
+  // mostly choose the same experts, whose weights the grouped GEMM reads once and the decode kernels once a token.
+  const bool lossless = layer.gate_up_x16 || (m.bf16x_kernels && layer.gate_up.type == LX_W_BF16 &&
+                                              layer.down.type == LX_W_BF16);
+  if (lossless ? T <= kGemvRows : T <= m.experts_decode && (T <= kGemvRows || decode)) {
     if (layer.gate_up_x16)
       LX_CHECK(lx_moe_experts_bf16x(m.latent, m.ids, m.rw, layer.gate_up_x16, layer.down_x16, m.routed, m.moe_ws, T,
                                     Lat, I, slots, s));
-    else if (m.bf16x_kernels && layer.gate_up.type == LX_W_BF16 && layer.down.type == LX_W_BF16)
+    else if (lossless)
       LX_CHECK(lx_moe_experts_decode_bf16(m.latent, m.ids, m.rw, layer.gate_up.data, layer.down.data, m.routed,
                                           m.moe_ws, T, Lat, I, slots, s));
     else
-      LX_CHECK(lx_moe_experts_decode(m.latent, m.ids, m.rw, &layer.gate_up, &layer.down, m.routed, m.moe_ws, T, Lat,
-                                     I, slots, s));
+      LX_CHECK(lx_moe_experts_decode(m.latent, m.ids, m.rw, &layer.gate_up, &layer.down, m.routed,
+                                     T <= kGemvRows ? m.moe_ws : m.grouped_ws, T, Lat, I, slots, s));
     return;
   }
   lx_weight gu = layer.gate_up, dn = layer.down;
@@ -719,14 +749,35 @@ Metis17Model::Metis17Model(const std::string& dir, const MetisConfig& c, const M
   m.cast_bf = m.alloc<uint16_t>(T * m.cast_capacity);
   {
     const int slots = std::max(m.Slots, m.K0);
-    m.moe_ws = m.alloc<uint8_t>(static_cast<size_t>(
-        std::max(lx_moe_decode_workspace_bytes(kGemvRows, I, slots), lx_moe_bf16x_workspace_bytes(kGemvRows, I, slots))));
+    // The crossovers measured on the RTX 5070 Ti, Metis-1.7 decode at 1 to 64 streams (dromos bench, the best of
+    // interleaved rounds), are at the same count for the experts and the small products: 16 tokens in NVFP4, 12 in
+    // FP8. The decode experts beat the grouped GEMM to there (NVFP4 by 6% at 12 and 3% at 16, 4% behind at 24 and 9 to
+    // 16% from 32; FP8 by 1% at 12, 3% behind at 16), and so do GEMVs on the products chunked_gemv takes (NVFP4 by 6%
+    // at 12 and 2% at 16; FP8 by 3% at 12, 1% behind at 16). Other formats, other backends and batch-invariant runs
+    // keep both at kGemvRows, as before.
+    const char* invariant = std::getenv("LX_BATCH_INVARIANT");
+    if (lx_rt_backend() == LX_BACKEND_CUDA && !(invariant && *invariant && invariant[0] != '0') && !m.layers.empty()) {
+      const lx_wtype experts = m.layers.front().gate_up.type;
+      m.experts_decode = m.gemv_rows = experts == LX_W_NVFP4 ? 16 : experts == LX_W_FP8 ? 12 : kGemvRows;
+    }
+    if (const char* e = std::getenv("LX_M17_EXPERTS_DECODE"); e && *e)
+      m.experts_decode = std::clamp(std::atoi(e), 0, kDecodeExpertsMax);
+    if (const char* e = std::getenv("LX_M17_GEMV_ROWS"); e && *e)
+      m.gemv_rows = std::clamp(std::atoi(e), kGemvRows, kBatchRows);
+    m.moe_ws = m.alloc<uint8_t>(static_cast<size_t>(std::max(lx_moe_decode_workspace_bytes(kGemvRows, I, slots),
+                                                             lx_moe_bf16x_workspace_bytes(kGemvRows, I, slots))));
     int64_t ws = 0, grouped = 0;
     const int kmax = std::max({static_cast<int>(D4), 2 * H * Pm, 4096, 2048, Ish, Lat, width, D});
     for (lx_math math : {LX_MATH_BF16, m.dense_math, LX_MATH_FP8})
       ws = std::max(ws, lx_gemm_workspace_bytes(max_tokens, kmax, math));
     for (lx_math math : {LX_MATH_BF16, m.expert_math, LX_MATH_FP8})
       grouped = std::max(grouped, lx_moe_grouped_workspace_bytes(max_tokens, Lat, I, E, slots, math));
+    // The decode experts past kGemvRows tokens run in the grouped GEMM's workspace, which a step that takes them leaves
+    // unused.
+    if (m.experts_decode > kGemvRows) {
+      const int wide = std::min(static_cast<int>(T), m.experts_decode);
+      grouped = std::max(grouped, lx_moe_decode_workspace_bytes(wide, I, slots));
+    }
     m.gemm_ws = m.alloc<uint8_t>(static_cast<size_t>(std::max<int64_t>(ws, 256)));
     m.grouped_ws = m.alloc<uint8_t>(static_cast<size_t>(std::max<int64_t>(grouped, 256)));
   }
@@ -1027,11 +1078,12 @@ void attention_mixer(Impl& m, const Metis17Spec& x, const Impl::Mixer& mx, const
   linear(m, mx.out_proj, m.grp, LX_BF16, 2048, m.update, LX_F32, D, T, s);
 }
 
-// The MoE of a layer-pass into m.update. `beside` (a fused step): the routing and the latent's norm take one launch,
-// and in a step of at most kGemvRows tokens the router may run beside latent_down and the shared expert beside the
-// routed experts (m.side); with `deferred` the shared expert's down product goes to m.update2 for the next connection
-// to add (which waits for it), else it adds into m.update here.
-void moe(Impl& m, const Impl::Layer& layer, int l, int pass, int T, bool beside, bool deferred, void* s) {
+// The MoE of a layer-pass into m.update. `decode`: a token of each sequence (routed_experts). `beside` (a fused
+// step): the routing and the latent's norm take one launch, and in a step of at most kGemvRows tokens the router may
+// run beside latent_down and the shared expert beside the routed experts (m.side); with `deferred` the shared
+// expert's down product goes to m.update2 for the next connection to add (which waits for it), else it adds into
+// m.update here.
+void moe(Impl& m, const Impl::Layer& layer, int l, int pass, int T, bool decode, bool beside, bool deferred, void* s) {
   const int D = m.D, Lat = m.Lat, E = m.E;
   auto shared_up = [&](void* q) {
     linear(m, layer.shared_gu, m.h, LX_BF16, D, m.sgu, LX_F32, 2 * m.Ish, T, q);
@@ -1047,13 +1099,13 @@ void moe(Impl& m, const Impl::Layer& layer, int l, int pass, int T, bool beside,
     linear(m, layer.router[pass], m.h, LX_BF16, D, m.rlog, LX_F32, m.rlog_ld, T, s);
     LX_CHECK(lx_m17_route(m.rlog, m.rlog_ld, layer.sel_bias[pass], m.ids, m.rw, T, E, slots, m.K0, width,
                           layer.null_bias, s));
-    routed_experts(m, layer, l, T, width, s);
+    routed_experts(m, layer, l, T, width, decode, s);
     linear(m, layer.latent_up, m.routed, LX_F32, Lat, m.update, LX_F32, D, T, s);
     shared_up(s);
     linear(m, layer.shared_down, m.sact, LX_BF16, m.Ish, m.update, LX_F32, D, T, s, 1.0f);
     return;
   }
-  // Side streams only for GEMV-sized steps: past kGemvRows the products are GEMMs, which share the step's workspaces.
+  // Side streams only for GEMV-sized steps: past kGemvRows some products are GEMMs, which share the step's workspaces.
   const bool sides = T <= kGemvRows;
   const bool shared_side = sides && (m.side & kSideShared) != 0, router_side = sides && (m.side & kSideRouter) != 0;
   auto shared = [&](void* q) {
@@ -1080,7 +1132,7 @@ void moe(Impl& m, const Impl::Layer& layer, int l, int pass, int T, bool beside,
     LX_CHECK(lx_m17_route(m.rlog, m.rlog_ld, layer.sel_bias[pass], m.ids, m.rw, T, E, slots, m.K0, width,
                           layer.null_bias, s));
   }
-  routed_experts(m, layer, l, T, width, s);
+  routed_experts(m, layer, l, T, width, decode, s);
   linear(m, layer.latent_up, m.routed, LX_F32, Lat, m.update, LX_F32, D, T, s);
   if (shared_side) join(s, m.shared_join);
   if (!deferred) linear(m, layer.shared_down, m.sact, LX_BF16, m.Ish, m.update, LX_F32, D, T, s, 1.0f);
@@ -1156,7 +1208,7 @@ void Metis17Model::run(int T, int n_seq, bool all_rows, float* logits, int part,
       LX_CHECK(lx_m17_mhc_write(m.streams, m.write, m.update, nullptr, nullptr, nullptr, T, D, s));
       conn_read(m, layer.moe_conn[pass], moe_norm, m.write_moe, T, s);
     }
-    moe(m, layer, l, pass, T, fuse, fuse && !is_last(pass, l), s);
+    moe(m, layer, l, pass, T, T == n_seq, fuse, fuse && !is_last(pass, l), s);
     if (!fuse || is_last(pass, l)) apply(moe_write(pass, l));
   };
 

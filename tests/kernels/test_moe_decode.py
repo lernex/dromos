@@ -74,7 +74,7 @@ def make_inputs(T, E, L, I, top_k, seed, pool=None):
 
 
 @pytest.mark.parametrize("fmt", list(FORMATS))
-@pytest.mark.parametrize("T", [1, 2, 4, 8])
+@pytest.mark.parametrize("T", [1, 2, 4, 8, 16, 64])
 def test_metis_shapes(lx, T, fmt):
     L, I, top_k = METIS
     E = 32
@@ -139,9 +139,9 @@ def test_deterministic_and_token_independent(lx, fmt):
     assert torch.equal(head, first[:1])
 
 
-def test_rejects_more_than_eight_tokens(lx):
-    # The decode kernel is for a few tokens; larger steps belong to the grouped kernel.
-    T, E = 9, 8
+def test_rejects_more_than_64_tokens(lx):
+    # The decode kernel is for a decode step's tokens, up to 64 sequences; larger steps belong to the grouped kernel.
+    T, E = 65, 8
     L, I, top_k = METIS
     gu = stack_weight(W_BF16, E, 2 * I, L, seed=51)
     dn = stack_weight(W_BF16, E, L, I, seed=52)
@@ -224,16 +224,17 @@ def test_mixed_lossless_pair_is_refused(lx):
 @pytest.mark.parametrize("fmt", list(FORMATS))
 def test_rows_do_not_depend_on_the_batch(lx, fmt):
     # Batch invariance, as the GEMV rule has it: a token's row is the same bits whatever batch it is in. Each
-    # token of a batch of T (1 to 8) equals that token run alone at T = 1, on the Praxis expert stacks (E = 128).
+    # token of a batch of T (1 to 8, and decode steps of up to 64 sequences) equals that token run alone at T = 1, on
+    # the Praxis expert stacks (E = 128).
     L, I, top_k = METIS
     E = 128
     gu = stack_weight(FORMATS[fmt], E, 2 * I, L, seed=51, reference=False)
     dn = stack_weight(FORMATS[fmt], E, L, I, seed=52, reference=False)
-    latent, ids, weights = make_inputs(8, E, L, I, top_k, seed=53)
+    latent, ids, weights = make_inputs(64, E, L, I, top_k, seed=53)
     alone = torch.cat(
-        [run_decode(lx, latent[t : t + 1], ids[t : t + 1], weights[t : t + 1], gu, dn, I, top_k) for t in range(8)]
+        [run_decode(lx, latent[t : t + 1], ids[t : t + 1], weights[t : t + 1], gu, dn, I, top_k) for t in range(64)]
     )
-    for T in range(1, 9):
+    for T in [*range(1, 9), 12, 16, 33, 64]:
         out = run_decode(lx, latent[:T], ids[:T], weights[:T], gu, dn, I, top_k)
         for t in range(T):
             assert torch.equal(out[t], alone[t]), f"token {t} of a T={T} batch differs from the token alone"

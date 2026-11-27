@@ -2,9 +2,11 @@
 // run `translate.py save moe_decode.cu` to keep the change; do not edit the rules output by hand.
 // Few-token latent mixture of experts on any weight format (kernels.h, lx_moe_experts_decode).
 //
-// The contract of lx_moe_experts, for T <= 8 tokens, with the expert weights read in their stored format
-// (wformat.cuh): decode is bound by the expert weights, so each pass streams the chosen experts' rows
-// once, one warp per row, 8 bytes per lane per step. Two stages, no atomics, every output written once:
+// The contract of lx_moe_experts, for up to 64 tokens (kernels.h asks other backends for 8), with the expert weights
+// read in their stored format (wformat.cuh): decode is bound by the expert weights, so each pass streams the chosen
+// experts' rows once per (token, slot) pair, one warp per row, 8 bytes per lane per step. Past a few tokens pairs share
+// experts and read them again, which the grouped GEMM does not, so a model takes this kernel up to its measured
+// crossover (metis17.cpp, experts_decode). Two stages, no atomics, every output written once:
 //   1. gate/up: one warp per intermediate row i of a (token, k) pair. The warp reads gate row i and up
 //      row I + i of the pair's expert and writes bf16(silu(gate) * up) to the pair's row of the workspace.
 //   2. down: one warp per output row l of a token, summed over the token's top_k experts in registers.
@@ -38,7 +40,7 @@ using bf16 = __hip_bfloat16;
 
 constexpr int kThreads = 256;  // 8 warps per block, one row per warp
 constexpr int kWarps = kThreads / 32;
-constexpr int kMaxT = 8;       // the decode contract: a few tokens
+constexpr int kMaxT = 64;      // the decode contract: a few tokens here, up to a decode step of 64 sequences
 constexpr int kMaxTopK = 16;  // Metis-1.7's second pass routes 16 slots
 
 template <int F>

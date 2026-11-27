@@ -687,8 +687,9 @@ LX_API int lx_quantize_act(const void* x, lx_dtype x_dtype, int ld_x, lx_math ma
 
 // Routed experts on any weight format (contract of lx_moe_experts; gate_up [E, 2I, L],
 // down [E, L, I] as lx_weight stacks). Two implementations with one contract:
-//   lx_moe_experts_decode  few tokens (T <= 8): one pass over the chosen experts' weights,
-//                          weight-only, f32 math. Workspace: lx_moe_decode_workspace_bytes.
+//   lx_moe_experts_decode  few tokens (T <= 8; CUDA and HIP take up to 64): one pass over the chosen
+//                          experts' weights per (token, slot) pair, weight-only, f32 math. Workspace:
+//                          lx_moe_decode_workspace_bytes.
 //   lx_moe_experts_grouped any T: tokens grouped by expert, a tensor-core grouped GEMM per
 //                          stage with the given math. Workspace: lx_moe_grouped_workspace_bytes.
 //                          The top_k weighted rows of a token are summed in a fixed order, so a token's bits
