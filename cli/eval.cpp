@@ -17,6 +17,9 @@
 // first N tokens, and then all streams step together one token per step. So the decode steps carry K rows, the batch
 // the decode GEMMs see when K streams decode, and the logits are those of K concurrent sequences. The stream that
 // starts prompt p writes NAME.f32; the replicas write NAME.rS.f32 (they must match their first stream to the bit).
+// Eval runs batch-invariant. LX_BATCH_INVARIANT=0, set by the caller, gives each step the kernels picked for its rows
+// instead, as a K-stream decode outside eval runs them, so their KL can be read (replicas still match their first
+// stream, which shares every step with them).
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -138,8 +141,10 @@ int cmd_eval(int argc, char** argv) {
     nlohmann::json prompts, rows;
     std::ifstream(args[1]) >> prompts;
     if (!rows_path.empty()) std::ifstream(rows_path) >> rows;
-    // Eval runs batch-invariant, so K concurrent streams (LX_EVAL_STREAMS) give each prompt the bits one stream does.
-    lx::platform::set_env("LX_BATCH_INVARIANT", "1");
+    // Eval runs batch-invariant, so K concurrent streams (LX_EVAL_STREAMS) give each prompt the bits one stream does,
+    // unless the caller asked for each step's own picks with LX_BATCH_INVARIANT=0.
+    const char* invariant = std::getenv("LX_BATCH_INVARIANT");
+    if (!(invariant && invariant[0] == '0')) lx::platform::set_env("LX_BATCH_INVARIANT", "1");
     const char* streams_env = std::getenv("LX_EVAL_STREAMS");
     const int streams = streams_env != nullptr ? std::max(0, std::atoi(streams_env)) : 0;
 
