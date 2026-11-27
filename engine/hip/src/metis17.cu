@@ -242,21 +242,22 @@ __device__ __forceinline__ void connect_coefs(const float* proj, float ss, int D
 
 // lx_m17_connect: one token per cluster of kConnCluster blocks, block `rank` owning columns [rank W, rank W + W) of
 // every stream, one column per thread. The controller's rows for the block's columns load before the predecessor
-// finishes (they are weights); the token's sums cross the cluster twice through distributed shared memory: the
-// controller row and sum of squares, then the read's sum of squares. Every block forms the coefficients itself from the
-// same partials in the same order.
+// finishes (they are weights); the token's sums cross the cluster once through distributed shared memory: the
+// controller row, the sum of squares and the streams' Gram matrix. Every block forms the coefficients itself from the
+// same partials in the same order, and the read's sum of squares as the quadratic form of its weights on the Gram
+// matrix, sum_ij c_i c_j G_ij = sum_d (sum_i c_i x_id)^2, so the read needs no second crossing of the cluster.
 constexpr int kConnCluster = 8;
 constexpr int kConnMaxThreads = 256;  // one column per thread: D <= 2048
-constexpr int kConnSums = 25;         // the 24 controller dots and the sum of squares
+constexpr int kConnGram = 10;         // G_ij for i <= j of the 4 streams
+constexpr int kConnSums = 25 + kConnGram;  // the 24 controller dots, the sum of squares and the Gram matrix
 
 __global__ void __launch_bounds__(kConnMaxThreads) LX_CLUSTER_DIMS(kConnCluster)
 connect_kernel(float* __restrict__ streams, lx_m17_connect_args a, int D, int W) {
   lx::pdl_trigger();
   __shared__ float red[kConnMaxThreads / 32][kConnSums];
   __shared__ float part[kConnCluster][kConnSums];
-  __shared__ float part2[kConnCluster];
   __shared__ float coef[24];
-  __shared__ float scratch[32];
+  __shared__ float read_rinv;
   const int rank = static_cast<int>(lx::cluster_block_rank());
   const int t = blockIdx.x / kConnCluster;
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
@@ -328,6 +329,11 @@ connect_kernel(float* __restrict__ streams, lx_m17_connect_args a, int D, int W)
 #pragma unroll
     for (int s = 0; s < kS; ++s) ss = fmaf(x[s], x[s], ss);
     acc[24] = own ? ss : 0.0f;
+    int g = 25;
+#pragma unroll
+    for (int i = 0; i < kS; ++i)
+#pragma unroll
+      for (int j = i; j < kS; ++j) acc[g++] = own ? x[i] * x[j] : 0.0f;
   }
 #pragma unroll
   for (int j = 0; j < kConnSums; ++j) acc[j] = lx::warp_sum(acc[j]);
@@ -361,6 +367,19 @@ connect_kernel(float* __restrict__ streams, lx_m17_connect_args a, int D, int W)
 #pragma unroll
       for (int s = 0; s < kS; ++s) a.write_out[static_cast<int64_t>(t) * kS + s] = a.scale * coef[20 + s];
     }
+    // the read's sum of squares: c^T G c over the cluster's Gram sums, each off-diagonal entry twice
+    float total = 0.0f;
+    int g = 25;
+#pragma unroll
+    for (int i = 0; i < kS; ++i)
+#pragma unroll
+      for (int j = i; j < kS; ++j, ++g) {
+        float v = 0.0f;
+#pragma unroll
+        for (int r = 0; r < kConnCluster; ++r) v += part[r][g];
+        total = fmaf((i == j ? 1.0f : 2.0f) * coef[16 + i] * coef[16 + j], v, total);
+      }
+    read_rinv = rsqrtf(fmaxf(total, 0.0f) / static_cast<float>(D) + a.eps);
   }
   __syncthreads();
 
@@ -377,16 +396,7 @@ connect_kernel(float* __restrict__ streams, lx_m17_connect_args a, int D, int W)
       row[o * D + d] = m;
     }
   }
-  const float bs = lx::block_sum(own ? src * src : 0.0f, scratch);
-  if (tid < kConnCluster) *lx::cluster_peer(&part2[rank], tid) = bs;
-  lx::cluster_sync();
-  float total = 0.0f;
-#pragma unroll
-  for (int r = 0; r < kConnCluster; ++r) total += part2[r];
-  if (own) {
-    const float rinv = rsqrtf(total / static_cast<float>(D) + a.eps);
-    static_cast<bf16*>(a.h)[static_cast<int64_t>(t) * D + d] = __float2bfloat16(src * rinv * nw);
-  }
+  if (own) static_cast<bf16*>(a.h)[static_cast<int64_t>(t) * D + d] = __float2bfloat16(src * read_rinv * nw);
 }
 
 __global__ void final_kernel(const float* __restrict__ streams, const float* __restrict__ gate,
