@@ -503,6 +503,7 @@ std::shared_ptr<JsonProgram> Engine::Impl::json_program(const JsonFormat& format
 // ---- the scheduler thread ------------------------------------------------------------------
 
 void Engine::Impl::loop() {
+  publish_stats();  // what the store on disk holds is known before the first request
   while (true) {
     std::deque<std::shared_ptr<Sequence>> arrived;
     std::set<uint64_t> cancels;
@@ -521,6 +522,7 @@ void Engine::Impl::loop() {
           } catch (const std::exception& e) {
             std::fprintf(stderr, "dromos: a prefix snapshot was not written: %s\n", e.what());
           }
+          publish_stats();
           continue;
         }
       } else {

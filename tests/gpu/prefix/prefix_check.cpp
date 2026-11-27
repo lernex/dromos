@@ -6,8 +6,8 @@
 //   LX_BATCH_INVARIANT=1 dromos_prefix_check MODEL_DIR [N] [REPEATS]     the same, with the batch-invariant maths
 //
 // N tokens are generated per request (16 by default). The system turn's instructions are a paragraph REPEATS times
-// (30 by default, about 2,700 tokens of prompt with the tools); 150 puts every prompt past 8,000 tokens, where
-// Metis-1.7's rope depends on where each step ends (METIS17.md, "Past the base context").
+// (30 by default, about 2,700 tokens of prompt with the tools); 150 puts every prompt near 7,000 tokens, past the 4,096
+// where Metis-1.7's rope starts to depend on where each step ends (METIS17.md, "Past the base context").
 //
 // The prompts are a Studio-shaped conversation rendered by the model's own chat template: a system turn of
 // instructions and tool definitions, then turns. Engine A (cache on, a store on disk in a fresh folder) runs
