@@ -3,6 +3,7 @@ reference semantics (tools/m17_ref.py), and the routed-expert kernels' null slot
 
 import ctypes
 import math
+import os
 
 import pytest
 import torch
@@ -548,6 +549,51 @@ def test_attention(lx, kind, chunks):
         out[at : at + n] = o
         at += n
     close(out, want, atol=2e-3, rtol=2e-3)
+
+
+@pytest.mark.parametrize("kind", ["hca", "csa"])
+def test_attention_split(lx, kind):
+    """A decode token on a cluster of blocks (each a share of its keys, the softmaxes merged in a fixed order) against
+    a block per token, and the token's bits alone and beside another sequence's token."""
+    g = torch.Generator(DEVICE).manual_seed(41 + (kind == "csa"))
+    layer = AttnLayer(kind, g)
+    cache = layer.cache(2, 4096)
+    T0 = 600
+    rows = {}
+    for slot in (0, 1):
+        proj = torch.randn(T0 + 1, layer.width, device=DEVICE, generator=g)
+        qfull = torch.randn(T0 + 1, 4096, device=DEVICE, generator=g)
+        rows[slot] = (proj, qfull)
+        step = StepMeta([(slot, 0, T0)])
+        pr = proj[:T0].contiguous()
+        q_lat = torch.empty(T0, 512, dtype=torch.bfloat16, device=DEVICE)
+        key = torch.empty(T0, 256, dtype=torch.bfloat16, device=DEVICE)
+        lx("m17_attn_prep", pr, layer.width, layer.q_norm, layer.kv_norm, 1e-6, q_lat, key, T0)
+        lx("m17_attn_pool", pr, layer.width, ctypes.byref(cache), ctypes.byref(step.s), 1, T0 // layer.ratio + 1, 1e-6)
+        lx("m17_attn_store", pr, layer.width, key, ctypes.byref(cache), ctypes.byref(step.s), T0)
+
+    def decode(slots, split):
+        os.environ["LX_M17_ATTN_SPLIT"] = "1" if split else "0"
+        try:
+            n = len(slots)
+            step = StepMeta([(s, T0, 1) for s in slots])
+            pr = torch.cat([rows[s][0][T0:] for s in slots]).contiguous()
+            q = torch.cat([rows[s][1][T0:] for s in slots]).contiguous()
+            q_lat = torch.empty(n, 512, dtype=torch.bfloat16, device=DEVICE)
+            key = torch.empty(n, 256, dtype=torch.bfloat16, device=DEVICE)
+            lx("m17_attn_prep", pr, layer.width, layer.q_norm, layer.kv_norm, 1e-6, q_lat, key, n)
+            lx("m17_attn_pool", pr, layer.width, ctypes.byref(cache), ctypes.byref(step.s), n, 1, 1e-6)
+            o = torch.empty(n, 4096, device=DEVICE)
+            lx("m17_attention", q, layer.q_head_norm, 1e-6, key, ctypes.byref(cache), layer.sink, layer.rope, 128, None,
+               0, ctypes.byref(step.s), o, n)
+            return o
+        finally:
+            del os.environ["LX_M17_ATTN_SPLIT"]
+
+    both = decode([0, 1], True)
+    assert torch.equal(both[0], decode([0], True)[0]), "a token's bits depend on the other sequence"
+    assert torch.equal(both[1], decode([1], True)[0]), "a token's bits depend on the other sequence"
+    close(both, decode([0, 1], False), atol=1e-5, rtol=1e-4)
 
 
 # ---- past the base context: YaRN and CSA's indexer -----------------------------------------------

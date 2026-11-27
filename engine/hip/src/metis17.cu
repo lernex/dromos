@@ -1016,21 +1016,23 @@ __device__ __forceinline__ void yarn(const float* rope, int len, int i, float& f
 constexpr int kAttnThreads = 512;  // a warp per head
 constexpr int kTile = 32;          // keys per shared-memory tile
 
-// One block per token: the 16 heads share every key, so the block loads each tile of keys once, ropes it, and every warp
-// scores its head against it with an online softmax.
-__global__ void __launch_bounds__(kAttnThreads) attention_kernel(const float* __restrict__ qfull,
-                                                                 const bf16* __restrict__ q_head_norm, float eps,
-                                                                 const bf16* __restrict__ key_new, lx_m17_cache c,
-                                                                 const float* __restrict__ sink,
-                                                                 const float* __restrict__ rope, int horizon,
-                                                                 const int32_t* __restrict__ selected, int top_k,
-                                                                 lx_m17_step step, float* __restrict__ out) {
-  lx::pdl_trigger();
-  lx::pdl_wait();
-  __shared__ float tile[kTile][kDh];
+constexpr int kAttnSplit = 8;      // blocks per token in the split kernel: a cluster sharing the token's keys
+
+// One token's attention on a block, or on block `rank` of S that share the token: the 16 heads share every key, so the
+// block loads each tile of keys once, ropes it, and every warp scores its head against it with an online softmax. With
+// S > 1 the block takes tiles rank, rank + S, ... of the token's keys, and the cluster merges the S partial softmaxes in
+// rank order through distributed shared memory, block r finishing heads r, r + S, ...
+template <int S>
+__device__ __forceinline__ void attention_body(int t, int rank, const float* __restrict__ qfull,
+                                               const bf16* __restrict__ q_head_norm, float eps,
+                                               const bf16* __restrict__ key_new, const lx_m17_cache& c,
+                                               const float* __restrict__ sink, const float* __restrict__ rope,
+                                               int horizon, const int32_t* __restrict__ selected, int top_k,
+                                               const lx_m17_step& step, float* __restrict__ out) {
+  __shared__ __align__(16) float tile[kTile][kDh];
   __shared__ int tile_pos[kTile];
   __shared__ float fw[32], fb[32], msw, msb;
-  const int t = blockIdx.x, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int seq = step.tok_seq[t], p = step.tok_pos[t];
   const int t0 = step.cu[seq], start = step.start[seq];
   const int end = start + (step.cu[seq + 1] - t0);  // the sequence's length after this step
@@ -1094,7 +1096,7 @@ __global__ void __launch_bounds__(kAttnThreads) attention_kernel(const float* __
   for (int i = 0; i < 8; ++i) acc[i] = 0.0f;
   const float scale = rsqrtf(static_cast<float>(kDh));
 
-  for (int k0 = 0; k0 < total; k0 += kTile) {
+  for (int k0 = rank * kTile; k0 < total; k0 += S * kTile) {
     const int nk = min(kTile, total - k0);
     __syncthreads();  // the previous tile is consumed
     // load: thread -> key tid / 16, dims [16 (tid % 16), + 16)
@@ -1156,14 +1158,78 @@ __global__ void __launch_bounds__(kAttnThreads) attention_kernel(const float* __
       m = mn;
     }
   }
-  // the sink joins the softmax with no value
-  const float sk = sink[warp];
-  const float mn = fmaxf(m, sk);
-  const float f = expf(m - mn);
-  l = l * f + expf(sk - mn);
-  float* o = out + (static_cast<int64_t>(t) * kHeads + warp) * kDh + lane * 8;
+  if constexpr (S == 1) {
+    // the sink joins the softmax with no value
+    const float sk = sink[warp];
+    const float mn = fmaxf(m, sk);
+    const float f = expf(m - mn);
+    l = l * f + expf(sk - mn);
+    float* o = out + (static_cast<int64_t>(t) * kHeads + warp) * kDh + lane * 8;
 #pragma unroll
-  for (int i = 0; i < 8; ++i) o[i] = acc[i] * f / l;
+    for (int i = 0; i < 8; ++i) o[i] = acc[i] * f / l;
+  } else {
+    // The block's partial softmax per head into shared memory (the tile buffer, now free), then the merge.
+    __shared__ float part_m[kHeads], part_l[kHeads];
+    __syncthreads();
+    float* part = &tile[0][0];  // [kHeads][kDh]
+#pragma unroll
+    for (int i = 0; i < 8; ++i) part[warp * kDh + lane * 8 + i] = acc[i];
+    if (lane == 0) part_m[warp] = m, part_l[warp] = l;
+    lx::cluster_sync();
+    if (warp < kHeads / S) {
+      const int h = rank + warp * S;
+      float mm = -INFINITY, ll = 0.0f, a[8];
+#pragma unroll
+      for (int i = 0; i < 8; ++i) a[i] = 0.0f;
+      for (int r = 0; r < S; ++r) {
+        const float ms = *lx::cluster_peer(&part_m[h], r);
+        if (ms == -INFINITY) continue;  // a block with no keys of this token
+        const float ls = *lx::cluster_peer(&part_l[h], r);
+        const float4* pa = reinterpret_cast<const float4*>(lx::cluster_peer(part + h * kDh + lane * 8, r));
+        const float4 p0 = pa[0], p1 = pa[1];
+        const float pv[8] = {p0.x, p0.y, p0.z, p0.w, p1.x, p1.y, p1.z, p1.w};
+        const float mn = fmaxf(mm, ms), f = expf(mm - mn), g = expf(ms - mn);
+        ll = ll * f + ls * g;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) a[i] = fmaf(pv[i], g, a[i] * f);
+        mm = mn;
+      }
+      const float sk = sink[h];
+      const float mn = fmaxf(mm, sk);
+      const float f = expf(mm - mn);
+      ll = ll * f + expf(sk - mn);
+      float* o = out + (static_cast<int64_t>(t) * kHeads + h) * kDh + lane * 8;
+#pragma unroll
+      for (int i = 0; i < 8; ++i) o[i] = a[i] * f / ll;
+    }
+    lx::cluster_sync();  // the peers' partials stay until every block has read them
+  }
+}
+
+__global__ void __launch_bounds__(kAttnThreads) attention_kernel(const float* __restrict__ qfull,
+                                                                 const bf16* __restrict__ q_head_norm, float eps,
+                                                                 const bf16* __restrict__ key_new, lx_m17_cache c,
+                                                                 const float* __restrict__ sink,
+                                                                 const float* __restrict__ rope, int horizon,
+                                                                 const int32_t* __restrict__ selected, int top_k,
+                                                                 lx_m17_step step, float* __restrict__ out) {
+  lx::pdl_trigger();
+  lx::pdl_wait();
+  attention_body<1>(blockIdx.x, 0, qfull, q_head_norm, eps, key_new, c, sink, rope, horizon, selected, top_k, step,
+                    out);
+}
+
+// A token on a cluster of kAttnSplit blocks: a decode step's few tokens fill the GPU, where a block per token waited
+// on its keys one tile at a time on a handful of SMs.
+__global__ void __launch_bounds__(kAttnThreads) LX_CLUSTER_DIMS(kAttnSplit)
+attention_split_kernel(const float* __restrict__ qfull, const bf16* __restrict__ q_head_norm, float eps,
+                       const bf16* __restrict__ key_new, lx_m17_cache c, const float* __restrict__ sink,
+                       const float* __restrict__ rope, int horizon, const int32_t* __restrict__ selected, int top_k,
+                       lx_m17_step step, float* __restrict__ out) {
+  lx::pdl_trigger();
+  lx::pdl_wait();
+  attention_body<kAttnSplit>(blockIdx.x / kAttnSplit, static_cast<int>(lx::cluster_block_rank()), qfull, q_head_norm,
+                             eps, key_new, c, sink, rope, horizon, selected, top_k, step, out);
 }
 
 // The rings after the step: a token among its sequence's last 128 writes its key to the window ring, and one among the
@@ -1692,9 +1758,27 @@ extern "C" int lx_m17_attention(const float* qfull, const void* q_head_norm, flo
   if (T <= 0) return 0;
   if (!qfull || !q_head_norm || !key || !cache || !sink || !rope || !step || !out)
     return static_cast<int>(hipErrorInvalidValue);
-  lx::launch_pdl(attention_kernel, dim3(T), dim3(kAttnThreads), 0, static_cast<hipStream_t>(stream), qfull,
-                 static_cast<const bf16*>(q_head_norm), eps, static_cast<const bf16*>(key), *cache, sink, rope, horizon,
-                 selected, top_k, *step, out);
+  // A cluster per token where the GPU has clusters and the step has fewer tokens than the GPU holds blocks of the
+  // kernel at once (decode): there a block per token leaves SMs idle. A prefill step fills the GPU a block per token,
+  // which is about 9% faster at 512 tokens than the cluster's merge. Batch-invariant runs (lx::batch_invariant) take
+  // the cluster at every step, so a token's bits do not depend on its step; LX_M17_ATTN_SPLIT=0 keeps a block per token.
+  static const int resident = [] {
+    int dev = 0, sms = 0, threads = 0;
+    hipGetDevice(&dev);
+    hipDeviceGetAttribute(&sms, hipDeviceAttributeMultiprocessorCount, dev);
+    hipDeviceGetAttribute(&threads, hipDeviceAttributeMaxThreadsPerMultiProcessor, dev);
+    return std::max(1, sms) * std::max(1, threads / kAttnThreads);
+  }();
+  const bool split = lx_arch() >= lx::kNoClusterArch && !lx::pdl_env_off("LX_M17_ATTN_SPLIT") &&
+                     (T < resident || lx::batch_invariant());
+  if (split)
+    lx::launch_pdl(attention_split_kernel, dim3(T * kAttnSplit), dim3(kAttnThreads), 0, static_cast<hipStream_t>(stream),
+                   qfull, static_cast<const bf16*>(q_head_norm), eps, static_cast<const bf16*>(key), *cache, sink, rope,
+                   horizon, selected, top_k, *step, out);
+  else
+    lx::launch_pdl(attention_kernel, dim3(T), dim3(kAttnThreads), 0, static_cast<hipStream_t>(stream), qfull,
+                   static_cast<const bf16*>(q_head_norm), eps, static_cast<const bf16*>(key), *cache, sink, rope,
+                   horizon, selected, top_k, *step, out);
   return status();
 }
 
