@@ -99,6 +99,7 @@ bool bf16x_smaller(int64_t K) {
 
 constexpr int kStreams = 4;
 constexpr int kGemvRows = 8;  // decode-sized products run as GEMVs
+constexpr int kBatchRows = 64;  // the fused connections take a token for each of up to this many sequences
 constexpr int kConnOut = 24;  // a connection's logits: 16 mix, 4 read, 4 write
 constexpr int kMaxSlots = 16;  // routed slots of a token (pass 1)
 // The products a decode step may run on a side stream beside the main one (Impl::side, a mask of these).
@@ -218,10 +219,13 @@ struct Metis17Model::Impl {
   int32_t *d_tokens = nullptr, *d_cu = nullptr;
 
   // ---- decode steps: fused connections and side streams ------------------------------------
-  // A decode step (at most kGemvRows tokens) runs each hyper-connection's write and the read after it as one launch,
-  // lx_m17_connect, and the products that share an input beside each other: the dt product beside zx, the router beside
-  // latent_down, and the shared expert beside the routed experts (its update joins at the next connection).
+  // A decode step (at most kGemvRows tokens, or a token for each of up to kBatchRows sequences) runs each
+  // hyper-connection's write and the read after it as one launch, lx_m17_connect, and the products that share an input
+  // beside each other: the dt product beside zx, the router beside latent_down, and the shared expert beside the routed
+  // experts (its update joins at the next connection). LX_M17_FUSE_BATCH=0 keeps the decode steps past kGemvRows on the
+  // separate kernels.
   bool fused_connect = false;
+  bool fuse_batch = true;
   bool route_norm = false;    // lx_m17_route_norm, for the fused steps
   bool mamba_decode = false;  // lx_m17_mamba3_decode, for decode steps
   void *dt_side = nullptr, *dt_fork = nullptr, *dt_join = nullptr;
@@ -678,7 +682,7 @@ Metis17Model::Metis17Model(const std::string& dir, const MetisConfig& c, const M
   m.write = m.alloc<float>(T * kStreams);
   m.write_moe = m.alloc<float>(T * kStreams);
   m.update = m.alloc<float>(T * D);
-  m.update2 = m.alloc<float>(std::min<size_t>(T, kGemvRows) * D);  // decode steps only
+  m.update2 = m.alloc<float>(std::min<size_t>(T, kBatchRows) * D);  // fused steps only
   m.h = m.alloc<uint16_t>(T * D);
   m.ng_kv = m.alloc<float>(T * 2 * D);
   m.zx = m.alloc<float>(T * 2 * H * Pm);
@@ -749,6 +753,7 @@ Metis17Model::Metis17Model(const std::string& dir, const MetisConfig& c, const M
                  lx_m17_route_norm(nullptr, 0, nullptr, nullptr, nullptr, 0, 0, 0, 0, 0, 0.0f, nullptr, nullptr, 0.0f,
                                    nullptr, m.Lat, nullptr) == 0;
   m.mamba_decode = !fuse_off && lx::dispatch::has("lx_m17_mamba3_decode");
+  if (const char* e = std::getenv("LX_M17_FUSE_BATCH"); e && e[0] == '0') m.fuse_batch = false;
   if (const char* e = std::getenv("LX_M17_SIDE"); e && *e) m.side = std::atoi(e) & (kSideDt | kSideRouter | kSideShared);
   if (m.fused_connect) {
     for (void** q : {&m.dt_side, &m.router_side, &m.shared_side}) check(lx_rt_stream_create(q), "stream create");
@@ -970,7 +975,7 @@ void join(void* s, void* join_event) { check(lx_rt_stream_wait(s, join_event), "
 
 void mamba_mixer(Impl& m, const Impl::Mixer& mx, Impl::MambaState& st, int T, int n_seq, bool beside, void* s) {
   const int D = m.D, HP = m.H * m.Pm;
-  if (beside && (m.side & kSideDt)) {
+  if (beside && T <= kGemvRows && (m.side & kSideDt)) {
     fork(s, m.dt_side, m.dt_fork, m.dt_join,
          [&](void* side) { linear(m, mx.dt, m.h, LX_BF16, D, m.mctrl, LX_F32, m.ctrl_w, T, side); });
     linear(m, mx.zx, m.h, LX_BF16, D, m.zx, LX_F32, 2 * HP, T, s);
@@ -1020,10 +1025,10 @@ void attention_mixer(Impl& m, const Metis17Spec& x, const Impl::Mixer& mx, const
   linear(m, mx.out_proj, m.grp, LX_BF16, 2048, m.update, LX_F32, D, T, s);
 }
 
-// The MoE of a layer-pass into m.update. `beside` (a decode step): the router may run beside latent_down and the shared
-// expert beside the routed experts (m.side), and the routing and the latent's norm take one launch; with `deferred` the
-// shared expert's down product goes to m.update2 for the next connection to add (which waits for it), else it adds
-// into m.update here.
+// The MoE of a layer-pass into m.update. `beside` (a fused step): the routing and the latent's norm take one launch,
+// and in a step of at most kGemvRows tokens the router may run beside latent_down and the shared expert beside the
+// routed experts (m.side); with `deferred` the shared expert's down product goes to m.update2 for the next connection
+// to add (which waits for it), else it adds into m.update here.
 void moe(Impl& m, const Impl::Layer& layer, int l, int pass, int T, bool beside, bool deferred, void* s) {
   const int D = m.D, Lat = m.Lat, E = m.E;
   auto shared_up = [&](void* q) {
@@ -1046,7 +1051,9 @@ void moe(Impl& m, const Impl::Layer& layer, int l, int pass, int T, bool beside,
     linear(m, layer.shared_down, m.sact, LX_BF16, m.Ish, m.update, LX_F32, D, T, s, 1.0f);
     return;
   }
-  const bool shared_side = (m.side & kSideShared) != 0, router_side = (m.side & kSideRouter) != 0;
+  // Side streams only for GEMV-sized steps: past kGemvRows the products are GEMMs, which share the step's workspaces.
+  const bool sides = T <= kGemvRows;
+  const bool shared_side = sides && (m.side & kSideShared) != 0, router_side = sides && (m.side & kSideRouter) != 0;
   auto shared = [&](void* q) {
     shared_up(q);
     if (deferred) linear(m, layer.shared_down, m.sact, LX_BF16, m.Ish, m.update2, LX_F32, D, T, q);
@@ -1089,10 +1096,10 @@ void Metis17Model::run(int T, int n_seq, bool all_rows, float* logits, int part,
   const size_t MTD4 = static_cast<size_t>(m.max_tokens) * D4;
   auto p0 = [&](int l) { return m.p0 + static_cast<size_t>(l) * MTD4; };
 
-  // A decode step (fuse) defers each write to the connection after it (lx_m17_connect), so the write of the MoE of the
+  // A fused step (fuse) defers each write to the connection after it (lx_m17_connect), so the write of the MoE of the
   // layer-pass before (pass, l) is the first thing the mixer's connection does; otherwise each write runs where it ends
   // its op. The last layer-pass's write runs alone before the final state.
-  const bool fuse = m.fused_connect && T <= kGemvRows;
+  const bool fuse = m.fused_connect && (T <= kGemvRows || (m.fuse_batch && T == n_seq && T <= kBatchRows));
   auto is_last = [&](int pass, int l) { return pass == m.P - 1 && l == L - 1; };
   // The MoE write of layer-pass (pass, l): its update, the save of pass 0's streams for the highway, the highway's add for
   // the next layer of pass 1 (pass 0's last layer adds layer 0's, which pass 1 reads first), and pass 0's mean output.
