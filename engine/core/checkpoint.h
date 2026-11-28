@@ -5,6 +5,7 @@
 // 16 GB) still loads into a smaller format.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <map>
@@ -19,6 +20,41 @@
 #include "model/metis.h"
 
 namespace lx {
+
+// Many buffers carved from one device allocation. The driver hands out memory in 2 MiB pages, so a buffer of its own
+// per tensor holds up to 2 MiB more than its bytes; a piece of an arena holds its bytes rounded to 256 (16 at least).
+// A piece of 4 KiB or more is rounded to 4 KiB and starts on a 4 KiB boundary: carved at 256 bytes, Metis-1.7 FP8's
+// weights and buffers decoded 1% slower at 24 streams on the RTX 5070 Ti than as allocations of their own (a step
+// of 22.27 ms against 22.04), and on 4 KiB boundaries they run as fast as those did. Large pieces fill the arena
+// from the front and small ones from the back, so its size is the sum of its pieces' in any order.
+struct DeviceArena {
+  static constexpr size_t kLarge = 4096;
+  static size_t piece(size_t bytes) {
+    const size_t b = bytes < 16 ? 16 : bytes;
+    return b >= kLarge ? (b + kLarge - 1) / kLarge * kLarge : (b + 255) / 256 * 256;
+  }
+  std::byte* base = nullptr;
+  size_t size = 0, front = 0, back = 0;
+  void open(void* p, size_t bytes) {
+    base = static_cast<std::byte*>(p);
+    size = bytes;
+    front = 0;
+    back = bytes;
+  }
+  // `bytes` of the arena, or nullptr when it has no room for them.
+  void* take(size_t bytes) {
+    const size_t n = piece(bytes);
+    if (!base || front + n > back) return nullptr;
+    if (n >= kLarge) {
+      void* p = base + front;
+      front += n;
+      return p;
+    }
+    back -= n;
+    return base + back;
+  }
+  size_t used() const noexcept { return front + (size - back); }
+};
 
 struct LoadOptions {
   // The format the large projections are held in. Explicit only: nothing picks a lossy format for the
@@ -56,6 +92,18 @@ class ModelWeights {
   static std::map<std::string, lx_wtype> held_formats(const std::filesystem::path& dir, const MetisConfig& config,
                                                       lx_wtype target);
 
+  // What load gives a Metis-1.7 folder in `target`, read from its headers for the plan's accounting: the format each
+  // projection is held in (as held_formats), and the device bytes the load allocates: the plain tensors' buffer and
+  // the projections' arena, each as the allocations it makes. The lossless target's encodings, whose size the data
+  // decides, are counted at rows * lx_bf16x_row_bytes(K). skip_experts leaves the routed expert stacks out, as
+  // LoadOptions::skip_experts does.
+  struct Layout {
+    std::map<std::string, lx_wtype> held;
+    std::vector<size_t> allocations;  // the load's device allocations, in bytes
+  };
+  static Layout layout(const std::filesystem::path& dir, const MetisConfig& config, lx_wtype target,
+                       bool skip_experts = false);
+
   // Throws std::runtime_error for a request the loader refuses (NVFP4 from a folder that is not NVFP4:
   // round-to-nearest fails its KL, so the message names the GPTQ NVFP4 checkpoint of that model).
   static ModelWeights load(const std::filesystem::path& dir, const MetisConfig& config, const LoadOptions& options);
@@ -92,6 +140,8 @@ class ModelWeights {
   std::pair<size_t, size_t> expert_bytes(const std::string& name) const;
 
   lx_wtype format() const noexcept { return format_; }
+  // Every projection's format as held, loaded or skipped, by projection_format's names.
+  const std::map<std::string, lx_wtype>& held() const noexcept { return formats_; }
   size_t device_bytes() const noexcept;
   // The most device memory the load held at once: the final buffers plus the conversion scratch.
   size_t peak_device_bytes() const noexcept { return peak_bytes_; }

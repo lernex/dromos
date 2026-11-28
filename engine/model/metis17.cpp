@@ -108,6 +108,30 @@ constexpr int kSideDt = 1;      // the dt product beside zx
 constexpr int kSideRouter = 2;  // the router beside latent_down
 constexpr int kSideShared = 4;  // the shared expert beside the routed experts
 
+// A buffer's share of the model's arena (DeviceArena::piece).
+size_t arena_piece(size_t bytes) { return DeviceArena::piece(bytes); }
+
+// How many tokens a decode step may have and still run its routed experts on the decode kernels (lx_moe_experts_decode,
+// a larger step the grouped GEMM), and how many rows the products chunked_gemv takes run as GEMVs (see linear).
+// The crossovers measured on the RTX 5070 Ti, Metis-1.7 decode at 1 to 64 streams (dromos bench, the best of
+// interleaved rounds), are at the same count for the experts and the small products: 16 tokens in NVFP4, 12 in FP8.
+// The decode experts beat the grouped GEMM to there (NVFP4 by 6% at 12 and 3% at 16, 4% behind at 24 and 9 to 16% from
+// 32; FP8 by 1% at 12, 3% behind at 16), and so do GEMVs on the products chunked_gemv takes (NVFP4 by 6% at 12 and 2%
+// at 16; FP8 by 3% at 12, 1% behind at 16). Other formats, other backends and batch-invariant runs keep both at
+// kGemvRows. LX_M17_EXPERTS_DECODE (0: every step grouped, up to kDecodeExpertsMax) and LX_M17_GEMV_ROWS set others.
+struct DecodeRows {
+  int experts = kGemvRows, gemv = kGemvRows;
+};
+DecodeRows decode_rows(lx_wtype experts) {
+  DecodeRows r;
+  const char* invariant = std::getenv("LX_BATCH_INVARIANT");
+  if (lx_rt_backend() == LX_BACKEND_CUDA && !(invariant && *invariant && invariant[0] != '0'))
+    r.experts = r.gemv = experts == LX_W_NVFP4 ? 16 : experts == LX_W_FP8 ? 12 : kGemvRows;
+  if (const char* e = std::getenv("LX_M17_EXPERTS_DECODE"); e && *e) r.experts = std::clamp(std::atoi(e), 0, kDecodeExpertsMax);
+  if (const char* e = std::getenv("LX_M17_GEMV_ROWS"); e && *e) r.gemv = std::clamp(std::atoi(e), kGemvRows, kBatchRows);
+  return r;
+}
+
 }  // namespace
 
 // A projection: one weight [N, K] as ModelWeights holds it, and the lossless BF16X copy decode reads instead of a
@@ -255,13 +279,29 @@ struct Metis17Model::Impl {
   bool census = false;
   std::map<int, std::pair<std::vector<double>, std::vector<int>>> census_by_streams;
 
+  // Everything the model allocates lives in one arena (DeviceArena) that Metis17Model::footprint sizes: the 300-odd
+  // buffers of their own the model used to take held up to 2 MiB more each than their bytes, which no plan of the bytes
+  // saw. A piece the arena has no room for (a lossless copy with more overflow records than footprint counts) gets an
+  // allocation of its own.
+  DeviceArena arena;
+  size_t outside = 0;
+  void reserve(size_t bytes) {
+    void* p = nullptr;
+    const std::string what = "device allocation of " + std::to_string(bytes) + " bytes (the model's arena)";
+    check(lx_rt_alloc(&p, static_cast<int64_t>(bytes)), what.c_str());
+    allocations.push_back(p);
+    arena.open(p, bytes);
+  }
   template <typename T>
   T* alloc(size_t count, size_t elem = sizeof(T)) {
+    // zeroed: lx_rt_alloc zeroed the arena, and nothing took this piece before
+    if (void* p = arena.take(count * elem)) return static_cast<T*>(p);
     void* p = nullptr;
     const int64_t bytes = static_cast<int64_t>(std::max<size_t>(count * elem, 16));
     const std::string what = "device allocation of " + std::to_string(bytes) + " bytes";
     check(lx_rt_alloc(&p, bytes), what.c_str());
     allocations.push_back(p);
+    outside += static_cast<size_t>(bytes);
     return static_cast<T*>(p);
   }
   ~Impl() {
@@ -316,15 +356,12 @@ Proj make_proj(Impl& m, const ModelWeights& weights, const std::string& name, in
   return p;
 }
 
-// A bf16 copy of an f32 matrix [N, K] (the routers: the reference multiplies them in bf16), as a projection.
+// A router [N, K] as a projection: the loader holds it in bf16 (the reference multiplies it in bf16; the folders store
+// it in f32, which the loader rounds).
 Proj bf16_proj(Impl& m, const ModelWeights& weights, const std::string& name, int64_t N, int64_t K) {
-  const float* src = static_cast<const float*>(need(weights, name, LX_F32, {N, K}));
-  void* dst = m.alloc<uint16_t>(static_cast<size_t>(N * K));
-  LX_CHECK(lx_copy2d(src, LX_F32, static_cast<int>(K), dst, LX_BF16, static_cast<int>(K), static_cast<int>(N),
-                     static_cast<int>(K), nullptr));
-  LX_CHECK(lx_rt_stream_sync(nullptr));
+  const void* w = need(weights, name, LX_BF16, {N, K});
   const std::string key = name.substr(0, name.size() - 7);  // without ".weight"
-  Proj p = from_weight(m, lx_weight{LX_W_BF16, dst, nullptr, 1.0f, nullptr}, key, N, K);
+  Proj p = from_weight(m, lx_weight{LX_W_BF16, w, nullptr, 1.0f, nullptr}, key, N, K);
   m.decode_mats[key] = MatrixDesc{LX_W_BF16, p.x16 != nullptr, 1, N, K};
   return p;
 }
@@ -457,6 +494,213 @@ void routed_experts(Impl& m, const Impl::Layer& layer, int li, int T, int slots,
 
 }  // namespace
 
+// ---- the footprint -------------------------------------------------------------------------
+
+size_t Metis17Model::Footprint::copy_bytes() const {
+  size_t total = 0;
+  for (const auto& [unit, copy] : copies) total += copy.bytes;
+  return total;
+}
+
+// Every allocation the constructor makes, in the same terms (arena_piece), walked in its order. A change to what the
+// constructor allocates changes this with it: tests/unit/memory_test.cpp builds the model and checks the arena held
+// exactly this.
+Metis17Model::Footprint Metis17Model::footprint(const MetisConfig& c, const std::map<std::string, lx_wtype>& held,
+                                                const ModelFormats& formats, int max_slots, int kv_capacity,
+                                                int max_tokens, bool offloaded, const ModelWeights* weights) {
+  if (!c.metis17) throw std::logic_error("Metis17Model::footprint needs a Metis-1.7 config");
+  const Metis17Spec& x = c.m17;
+  Footprint f;
+  size_t& b = f.bytes;
+  auto add = [&](size_t bytes) { b += arena_piece(bytes); };
+  auto format_of = [&](const std::string& key) {
+    const auto it = held.find(key);
+    return it == held.end() ? LX_W_BF16 : it->second;
+  };
+  const size_t D = static_cast<size_t>(c.hidden_size), L = static_cast<size_t>(c.num_hidden_layers);
+  const int P = c.num_passes;
+  const size_t V = static_cast<size_t>(c.vocab_size), E = static_cast<size_t>(c.n_routed_experts);
+  const size_t Lat = static_cast<size_t>(c.latent_dim), I = static_cast<size_t>(c.expert_intermediate_size);
+  const size_t Ish = static_cast<size_t>(c.shared_expert_intermediate_size), Pm = static_cast<size_t>(x.mamba_head_dim);
+  const size_t H = static_cast<size_t>(c.hidden_size * x.mamba_expand / x.mamba_head_dim), N = static_cast<size_t>(x.mamba_d_state);
+  const size_t R = static_cast<size_t>(x.mamba_d_state * x.mamba_rope_fraction) / 2, ctrl_w = 2 * N + 3 * H + R;
+  const size_t D4 = static_cast<size_t>(kStreams) * D, width = static_cast<size_t>(x.ngram_width());
+  const size_t S = static_cast<size_t>(max_slots), T = static_cast<size_t>(max_tokens);
+  const bool loom_on = x.loom_highway && P > 1;
+  const bool long_context = kv_capacity > x.rope_base_context &&
+                            std::find(x.layer_kinds.begin(), x.layer_kinds.end(), Metis17Spec::kCsa) != x.layer_kinds.end();
+  size_t unpack = 0, cast = 0;
+  // A lossless copy's bytes: its rows, and with the weights at hand the overflow records their data asks for
+  // (lx_bf16x_bytes, what encode_bf16x allocates); without them, the rows alone.
+  auto copy_size = [&](const void* w, size_t rows, size_t k) {
+    if (w)
+      if (const int64_t exact = lx_bf16x_bytes(w, static_cast<int64_t>(rows), static_cast<int>(k), nullptr); exact > 0)
+        return arena_piece(static_cast<size_t>(exact));
+    return arena_piece(rows * static_cast<size_t>(lx_bf16x_row_bytes(static_cast<int>(k))));
+  };
+  // The device weight a copy is made from: a projection, a group of a stack (out_group), or a router (a plain tensor).
+  auto source = [&](const std::string& key, int group) -> const void* {
+    if (!weights) return nullptr;
+    if (group >= 0) return weights->projection_expert(key, group).data;
+    if (const lx_weight* w = weights->projection(key)) return w->data;
+    return weights->find(key + ".weight").data;
+  };
+  // from_weight: a projection's lossless copy, and what its format asks of the scratch.
+  auto proj = [&](const std::string& key, const std::string& unit, size_t n, size_t k, int group = -1) {
+    const lx_wtype t = format_of(key);
+    if (bf16x_copy_made(formats, unit) && t == LX_W_BF16 && bf16x_smaller(static_cast<int64_t>(k))) {
+      Footprint::Copy& copy = f.copies[unit];
+      copy.bytes += copy_size(source(key, group), n, k);
+      copy.source += n * k * 2;
+    }
+    if (t == LX_W_BF16X) unpack = std::max(unpack, n * k * 2);
+    cast = std::max(cast, k);
+  };
+  // ---- weights ----
+  add(static_cast<size_t>(kStreams) * D * 2);  // zero_se
+  proj("lm_head", "lm_head", V, D);
+  proj("ngram_memory.w_k", "ngram_memory.w_k", D, width);
+  proj("ngram_memory.w_v", "ngram_memory.w_v", D, width);
+  if (loom_on) add(L * 2 * D * 4);
+  add(64 * 4);  // rope
+  size_t proj_width = 0, unpack_experts = 0;
+  for (size_t l = 0; l < L; ++l) {
+    const std::string p = "layers." + std::to_string(l) + ".";
+    const int kind = x.layer_kinds[l];
+    for (int pass = 0; pass < P; ++pass) {
+      const std::string a = p + (pass ? "pass_mixer" : "mixer");
+      for (int conn = 0; conn < 2; ++conn) add(kConnOut * 4), add(3 * 4);  // make_conn: base, alpha
+      // f32_of copies nothing: the published folders store the biases, D and the sinks in f32.
+      if (kind == Metis17Spec::kMamba3) {
+        proj(a + ".zx_proj", a + ".zx_proj", 2 * H * Pm, D);
+        proj(a + ".dt_proj", a + ".dt_proj", ctrl_w, D);
+        proj(a + ".out_proj", a + ".out_proj", D, H * Pm);
+      } else {
+        const bool csa = kind == Metis17Spec::kCsa;
+        const size_t C = csa ? 4 * 256 : 2 * 256;
+        proj_width = std::max(proj_width, 768 + C + (csa ? 256 : 0) + (csa && long_context ? 1024 + 16 : 0));
+        proj(a + ".q_down", a + ".q_down", 512, D);
+        proj(a + ".window_kv", a + ".window_kv", 256, D);
+        proj(a + ".compress_proj", a + ".compress_proj", C, D);
+        if (csa) proj(a + ".indexer_kv_proj", a + ".indexer_kv_proj", 256, D);
+        if (csa && long_context) {
+          proj(a + ".indexer_q_proj", a + ".indexer_q_proj", 1024, 512);
+          proj(a + ".indexer_head_weights", a + ".indexer_head_weights", 16, D);
+        }
+        proj(a + ".q_up", a + ".q_up", 16 * 256, 512);
+        for (int g = 0; g < 4; ++g) proj(a + ".out_group", a + ".out_group", 512, 1024, g);
+        proj(a + ".out_proj", a + ".out_proj", D, 4 * 512);
+      }
+    }
+    const std::string moe = p + "moe.";
+    proj(moe + "latent_down", moe + "latent_down", Lat, D);
+    proj(moe + "latent_up", moe + "latent_up", D, Lat);
+    proj(moe + "shared_expert.gate_up", moe + "shared_expert.gate_up", 2 * Ish, D);
+    proj(moe + "shared_expert.down", moe + "shared_expert.down", D, Ish);
+    proj(moe + "router", moe + "router", E + 1, D);  // held in bf16 (bf16_proj)
+    if (P > 1) proj(moe + "pass_router", moe + "pass_router", E + 1, D);
+    if (!offloaded) {
+      const lx_wtype g = format_of(moe + "local_experts.gate_up"), d = format_of(moe + "local_experts.down");
+      const std::string unit = moe + "local_experts";
+      if (bf16x_copy_made(formats, unit) && g == LX_W_BF16 && d == LX_W_BF16) {
+        Footprint::Copy& copy = f.copies[unit];
+        copy.bytes += copy_size(source(moe + "local_experts.gate_up", -1), E * 2 * I, Lat);
+        copy.bytes += copy_size(source(moe + "local_experts.down", -1), E * Lat, I);
+        copy.source += (E * 2 * I * Lat + E * Lat * I) * 2;
+      }
+      size_t u = 0;
+      if (g == LX_W_BF16X) u += (E * 2 * I * Lat * 2 + 255) / 256 * 256;
+      if (d == LX_W_BF16X) u += E * Lat * I * 2;
+      unpack_experts = std::max(unpack_experts, u);
+    }
+  }
+  unpack = std::max(unpack, unpack_experts);
+  if (unpack) add(unpack);
+  // ---- state ----
+  for (int pass = 0; pass < P; ++pass)
+    for (size_t l = 0; l < L; ++l) {
+      const int kind = x.layer_kinds[l];
+      if (kind == Metis17Spec::kMamba3) {
+        add(S * H * R * 4);
+        add(S * H * Pm * N * 4);
+        add(S * H * N * 4);
+        add(S * H * Pm * 4);
+      } else {
+        const bool csa = kind == Metis17Spec::kCsa;
+        const size_t ratio = static_cast<size_t>(csa ? x.csa_ratio : x.hca_ratio);
+        const size_t ring = csa ? 8 : static_cast<size_t>(x.hca_ratio);
+        const size_t raw_width = (csa ? 4 * 256 : 2 * 256) + (csa ? 256 : 0);
+        const size_t cap = static_cast<size_t>(kv_capacity) / ratio + 1;
+        add(S * 128 * 256 * 2);
+        add(S * ring * raw_width * 4);
+        add(S * cap * 256 * 2);
+        if (csa) add(S * cap * 64 * 2);
+        if (csa && long_context) add(S * 1040 * 4);
+      }
+    }
+  // ---- the n-gram memory's rows ----
+  add(T * width * 2);
+  // ---- scratch ----
+  add(T * D4 * 4);                        // streams
+  if (loom_on) add(L * T * D4 * 4);       // p0
+  add(T * D * 4);                         // p0_exit
+  add(T * kConnOut * 4);                  // ctrl
+  add(T * kStreams * 4);                  // write
+  add(T * kStreams * 4);                  // write_moe
+  add(T * D * 4);                         // update
+  add(std::min<size_t>(T, kBatchRows) * D * 4);  // update2
+  add(T * D * 2);                         // h
+  add(T * 2 * D * 4);                     // ng_kv
+  add(T * 2 * H * Pm * 4);                // zx
+  add(T * ctrl_w * 4);                    // mctrl
+  add(T * H * Pm * 2);                    // y
+  if (proj_width > 0) {
+    add(T * proj_width * 4);
+    add(T * 512 * 2);
+    add(T * 256 * 2);
+    add(T * 4096 * 4);
+    add(T * 4096 * 4);
+    add(T * 2048 * 2);
+  }
+  if (long_context) {
+    add(T * static_cast<size_t>(x.csa_top_k) * 4);
+    add((T / 16 + 2 * S) * (static_cast<size_t>(kv_capacity) / static_cast<size_t>(x.csa_ratio) + 1) * 4);
+  }
+  add(T * Lat * 4);                       // lat
+  add(T * Lat * 2);                       // latent
+  add(T * ((E + 1 + 7) / 8 * 8) * 4);     // rlog
+  add(T * kMaxSlots * 4);                 // ids
+  add(T * kMaxSlots * 4);                 // rw
+  add(T * Lat * 4);                       // routed
+  add(T * 2 * Ish * 4);                   // sgu
+  add(T * Ish * 2);                       // sact
+  add(S * D4 * 4);                        // last_streams
+  add(S * D * 4);                         // last_exit
+  add(T * D * 4);                         // final_rows
+  add(T * D * 2);                         // hidden
+  cast = std::max(cast, D4);
+  add(T * cast * 2);                      // cast_bf
+  {
+    const int slots = std::max(x.expert_slots, c.num_experts_per_tok);
+    const int i = static_cast<int>(I), lat = static_cast<int>(Lat), e = static_cast<int>(E), t = max_tokens;
+    const DecodeRows rows = decode_rows(offloaded ? LX_W_BF16 : format_of("layers.0.moe.local_experts.gate_up"));
+    add(static_cast<size_t>(std::max(lx_moe_decode_workspace_bytes(kGemvRows, i, slots),
+                                     lx_moe_bf16x_workspace_bytes(kGemvRows, i, slots))));
+    int64_t ws = 0, grouped = 0;
+    const int kmax = std::max({static_cast<int>(D4), static_cast<int>(2 * H * Pm), 4096, 2048, static_cast<int>(Ish),
+                               lat, static_cast<int>(width), static_cast<int>(D)});
+    for (lx_math math : {LX_MATH_BF16, formats.prefill_math, LX_MATH_FP8})
+      ws = std::max(ws, lx_gemm_workspace_bytes(t, kmax, math));
+    for (lx_math math : {LX_MATH_BF16, formats.expert_math, LX_MATH_FP8})
+      grouped = std::max(grouped, lx_moe_grouped_workspace_bytes(t, lat, i, e, slots, math));
+    if (rows.experts > kGemvRows) grouped = std::max(grouped, lx_moe_decode_workspace_bytes(std::min(t, rows.experts), i, slots));
+    add(static_cast<size_t>(std::max<int64_t>(ws, 256)));
+    add(static_cast<size_t>(std::max<int64_t>(grouped, 256)));
+  }
+  add((3 * T + (S + 1) + 3 * S) * 4);     // the step's metadata
+  return f;
+}
+
 // ---- construction --------------------------------------------------------------------------
 
 Metis17Model::Metis17Model(const std::string& dir, const MetisConfig& c, const ModelWeights& weights,
@@ -526,6 +770,9 @@ Metis17Model::Metis17Model(const std::string& dir, const MetisConfig& c, const M
                                "selected blocks (docs/METIS17.md)");
     m.top_k = x.csa_top_k;
   }
+
+  // One arena for every allocation below, sized by footprint, which walks them in the same terms.
+  m.reserve(footprint(c, weights.held(), formats, max_slots, kv_capacity, max_tokens, experts != nullptr, &weights).total());
 
   // ---- weights ----
   m.embed = need(weights, "embed_tokens.weight", LX_BF16, {V, D});
@@ -749,21 +996,9 @@ Metis17Model::Metis17Model(const std::string& dir, const MetisConfig& c, const M
   m.cast_bf = m.alloc<uint16_t>(T * m.cast_capacity);
   {
     const int slots = std::max(m.Slots, m.K0);
-    // The crossovers measured on the RTX 5070 Ti, Metis-1.7 decode at 1 to 64 streams (dromos bench, the best of
-    // interleaved rounds), are at the same count for the experts and the small products: 16 tokens in NVFP4, 12 in
-    // FP8. The decode experts beat the grouped GEMM to there (NVFP4 by 6% at 12 and 3% at 16, 4% behind at 24 and 9 to
-    // 16% from 32; FP8 by 1% at 12, 3% behind at 16), and so do GEMVs on the products chunked_gemv takes (NVFP4 by 6%
-    // at 12 and 2% at 16; FP8 by 3% at 12, 1% behind at 16). Other formats, other backends and batch-invariant runs
-    // keep both at kGemvRows, as before.
-    const char* invariant = std::getenv("LX_BATCH_INVARIANT");
-    if (lx_rt_backend() == LX_BACKEND_CUDA && !(invariant && *invariant && invariant[0] != '0') && !m.layers.empty()) {
-      const lx_wtype experts = m.layers.front().gate_up.type;
-      m.experts_decode = m.gemv_rows = experts == LX_W_NVFP4 ? 16 : experts == LX_W_FP8 ? 12 : kGemvRows;
-    }
-    if (const char* e = std::getenv("LX_M17_EXPERTS_DECODE"); e && *e)
-      m.experts_decode = std::clamp(std::atoi(e), 0, kDecodeExpertsMax);
-    if (const char* e = std::getenv("LX_M17_GEMV_ROWS"); e && *e)
-      m.gemv_rows = std::clamp(std::atoi(e), kGemvRows, kBatchRows);
+    const DecodeRows rows = decode_rows(m.layers.empty() ? LX_W_BF16 : m.layers.front().gate_up.type);
+    m.experts_decode = rows.experts;
+    m.gemv_rows = rows.gemv;
     m.moe_ws = m.alloc<uint8_t>(static_cast<size_t>(std::max(lx_moe_decode_workspace_bytes(kGemvRows, I, slots),
                                                              lx_moe_bf16x_workspace_bytes(kGemvRows, I, slots))));
     int64_t ws = 0, grouped = 0;
@@ -817,6 +1052,8 @@ Metis17Model::Metis17Model(const std::string& dir, const MetisConfig& c, const M
 }
 
 Metis17Model::~Metis17Model() { delete impl_; }
+
+Metis17Model::Arena Metis17Model::arena() const { return Arena{impl_->arena.size, impl_->arena.used(), impl_->outside}; }
 
 NgramMemory& Metis17Model::ngram() { return *impl_->ngram; }
 

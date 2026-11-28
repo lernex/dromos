@@ -9,14 +9,18 @@
 #include <cctype>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <map>
+#include <set>
 #include <stdexcept>
 
 #include "core/checkpoint.h"
 #include "core/safetensors.h"
 #include "cuda/kernels.h"  // LX_SPEC_MAX_PENDING
+#include "model/metis17.h"
 #include "model/traffic.h"
 #include "lx_build_info.h"  // LX_BUILT_ARCHS, written by CMake
+#include "runtime/engine.h"  // kMaxTopLogprobs
 #include "runtime/offload_plan.h"
 
 namespace lx::runtime {
@@ -631,6 +635,7 @@ CheckpointInfo inspect_checkpoint(const std::string& model_dir) {
   CheckpointInfo info;
   info.bytes = set.total_bytes();
   info.stored = ModelWeights::stored_format(model_dir);  // the loader's own reading of the folder
+  info.dir = model_dir;
   char buf[160];
   std::snprintf(buf, sizeof buf, "%s checkpoint, %s on disk", format_name(info.stored).c_str(), gb(info.bytes).c_str());
   info.description = buf;
@@ -761,18 +766,28 @@ struct Bytes17 {
   double decode_weights = 0;  // bytes one decode step of one stream reads from the weights
   size_t copies = 0;          // the BF16X decode copies of the BF16-held projections and stacks
 };
-Bytes17 bytes17(const MetisConfig& c, lx_wtype target, bool bf16x) {
+// The copy unit a projection's BF16X copy belongs to (Metis17Model::footprint): the projection, or a layer's routed
+// experts (both stacks).
+std::string copy_unit17(const std::string& key, Kind kind) {
+  return kind == Kind::Experts ? key.substr(0, key.rfind('.')) : key;
+}
+// `held` is each projection's format as the load holds it (the recipe's where it names none), and `dropped` the copy
+// units the plan leaves out.
+Bytes17 bytes17(const MetisConfig& c, lx_wtype target, bool bf16x, const std::map<std::string, lx_wtype>* held = nullptr,
+                const std::set<std::string>* dropped = nullptr) {
   Bytes17 b;
   const double per_expert_reads = experts_read17(c) / c.n_routed_experts;  // per layer: the stack's share read
   each_projection17(c, [&](const std::string& key, Kind kind, int64_t E, int64_t N, int64_t K, double reads) {
-    const lx_wtype f = projection_format17(target, key);
-    const size_t held = projection_bytes(f, E * N, K, kind == Kind::Experts ? E : 0);
+    const auto it = held ? held->find(key) : std::map<std::string, lx_wtype>::const_iterator();
+    const lx_wtype f = held && it != held->end() ? it->second : projection_format17(target, key);
+    const size_t bytes = projection_bytes(f, E * N, K, kind == Kind::Experts ? E : 0);
     size_t copy = 0;
-    if (bf16x && f == LX_W_BF16 && target != LX_W_BF16X && (kind == Kind::Experts || bf16x_smaller(K)))
+    if (bf16x && f == LX_W_BF16 && target != LX_W_BF16X && (kind == Kind::Experts || bf16x_smaller(K)) &&
+        !(dropped && dropped->count(copy_unit17(key, kind))))
       copy = projection_bytes(LX_W_BF16X, E * N, K);
-    (kind == Kind::Experts ? b.wb.experts : b.wb.projections) += held;
+    (kind == Kind::Experts ? b.wb.experts : b.wb.projections) += bytes;
     b.copies += copy;
-    const double decode = static_cast<double>(copy ? copy : held);
+    const double decode = static_cast<double>(copy ? copy : bytes);
     b.decode_weights += kind == Kind::Experts ? decode * per_expert_reads : decode * reads;
   });
   const Metis17Spec& x = c.m17;
@@ -785,7 +800,7 @@ Bytes17 bytes17(const MetisConfig& c, lx_wtype target, bool bf16x) {
   for (int64_t l = 0; l < L; ++l) {
     plain += 2 * bf16_bytes(2 * D);                                // mixer and MoE norms
     plain += 2 * static_cast<size_t>(P) * (bf16_bytes(24 * 4 * D) + 3 * bf16_bytes(24) + f32_bytes(24) + f32_bytes(3));
-    plain += static_cast<size_t>(P) * (f32_bytes((E + 1) * D) + bf16_bytes((E + 1) * D));  // routers and their bf16
+    plain += static_cast<size_t>(P) * bf16_bytes((E + 1) * D);    // the routers, which the load holds in bf16
     plain += 4 * f32_bytes(E) + f32_bytes(2) + bf16_bytes(c.latent_dim);  // selection biases, null bias, latent norm
     if (x.layer_kinds[static_cast<size_t>(l)] == Metis17Spec::kMamba3)
       plain += static_cast<size_t>(P) * (2 * f32_bytes(H * N) + 2 * f32_bytes(H) + 2 * bf16_bytes(N) + bf16_bytes(HP));
@@ -868,25 +883,139 @@ size_t scratch17(const MetisConfig& c, int tokens, int slots, const lx::ModelFor
   return b;
 }
 
+// ---- Metis-1.7's memory, exactly ---------------------------------------------------------------
+// The driver hands out device memory in pages of 2 MiB: an allocation of its own takes whole pages (on the RTX 5070 Ti
+// a buffer of 1 MiB to 2 MiB took 2 MiB, and 300-odd buffers of their own held 0.3 GB that a count of bytes never saw).
+// The load and the model each take an arena or two, so the plan counts each allocation in pages.
+constexpr size_t kDevicePage = 2 * kMiB;
+size_t pages(size_t bytes) { return (bytes + kDevicePage - 1) / kDevicePage * kDevicePage; }
+
+// The engine's buffers for `slots` sequences of `context` (runtime/engine.cpp): each slot's sampling rows (the logits,
+// the seen and output counts, the work row), its parameters, pick and logprob, the top logprobs, the prompt's scratch
+// and the grammar masks, each an allocation of its own.
+size_t engine_bytes17(const MetisConfig& c, int slots, int context) {
+  const size_t S = static_cast<size_t>(slots), V = static_cast<size_t>(c.vocab_size);
+  size_t b = 4 * pages(S * V * 4);
+  b += pages(S * sizeof(lx_sampling)) + 2 * pages(S * 4) + 2 * pages(S * static_cast<size_t>(kMaxTopLogprobs) * 4);
+  b += pages(static_cast<size_t>(context) * 4) + pages(S * 4) + pages(S * ((V + 31) / 32) * 4);
+  return b;
+}
+
+// What a resident Metis-1.7 plan allocates in one target: the load (ModelWeights::layout, from the folder's headers),
+// the model (Metis17Model::footprint) and the engine (engine_bytes17), each allocation in whole pages. The BF16X decode
+// copies are the model's, by unit, for the plan to keep or leave out. With no folder (a config alone, as the tests
+// give), the load holds the recipe's formats (projection_format17) and bytes17's count of the bytes.
+// What it does not count, the CUDA context aside (the free memory is read with it), kReserveBytes holds back: the
+// lazily loaded kernels, the decode steps' captured graphs and the cuBLASLt workspace, about 0.2 GB together on the RTX
+// 5070 Ti at 32 streams.
+struct Memory17 {
+  const MetisConfig* c = nullptr;
+  lx::ModelFormats formats;  // the model's, the copies on when the plan may keep them
+  std::map<std::string, lx_wtype> held;
+  size_t weights = 0;  // the load's allocations, in pages
+  std::map<std::string, Metis17Model::Footprint::Copy> copies;
+  int context = 0, step = 0;
+  // Everything, for `slots` sequences with `copy_bytes` of the copies kept, at the plan's context or `at`.
+  size_t total(int slots, size_t copy_bytes, int at = 0) const {
+    const int ctx = at > 0 ? at : context;
+    const Metis17Model::Footprint f = Metis17Model::footprint(*c, held, formats, slots, ctx, step, false);
+    return weights + pages(f.bytes + copy_bytes + overflow_allowance(copy_bytes)) + engine_bytes17(*c, slots, ctx);
+  }
+  // The copies' overflow records depend on the weights, which the plan does not read (Metis17Model::footprint): it
+  // allows 1/4096 of the copies' bytes for them. Metis-1.7's folders hold 2 KB of them in 1 GB of copies.
+  static size_t overflow_allowance(size_t copy_bytes) { return copy_bytes / 4096; }
+};
+
+Memory17 memory17(const MetisConfig& c, const CheckpointInfo& ck, lx_wtype target, const lx::ModelFormats& formats,
+                  int context, int step) {
+  Memory17 m;
+  m.c = &c;
+  m.formats = formats;
+  m.context = context;
+  m.step = step;
+  if (!ck.dir.empty()) {
+    const ModelWeights::Layout l = ModelWeights::layout(ck.dir, c, target);
+    m.held = l.held;
+    for (const size_t a : l.allocations) m.weights += pages(a);
+  } else {
+    each_projection17(c, [&](const std::string& key, Kind, int64_t, int64_t, int64_t, double) {
+      m.held[key] = projection_format17(target, key);
+    });
+    m.weights = pages(bytes17(c, target, false, &m.held).wb.total());
+  }
+  m.copies = Metis17Model::footprint(c, m.held, formats, 1, context, step, false).copies;
+  return m;
+}
+
+// The copies, in the order the room goes to them (CopyUnit): the ones read every step first, by the decode bytes each
+// saves per byte it holds. The MoE's dense products are read by both passes, every other projection by its own pass
+// once (the head and the n-gram memory's once a step), and a layer's routed experts by the share of them the planned
+// sequences touch in each pass.
+std::vector<CopyUnit> copy_units17(const MetisConfig& c, const std::map<std::string, Metis17Model::Footprint::Copy>& copies,
+                                   int sequences) {
+  const double passes = c.num_passes, k = c.num_experts_per_tok, E = c.n_routed_experts;
+  const double touched = 1.0 - std::pow(1.0 - k / E, std::max(1, sequences));
+  std::vector<CopyUnit> units;
+  for (const auto& [unit, copy] : copies) {
+    const bool experts = unit.find("local_experts") != std::string::npos;
+    const bool router = unit.size() >= 6 && unit.compare(unit.size() - 6, 6, "router") == 0;
+    const double reads = experts ? passes * touched : unit.find(".moe.") != std::string::npos && !router ? passes : 1.0;
+    const double saved = (static_cast<double>(copy.source) - static_cast<double>(copy.bytes)) * reads;
+    units.push_back(CopyUnit{unit, copy.bytes, saved, !experts});
+  }
+  std::sort(units.begin(), units.end(), [](const CopyUnit& a, const CopyUnit& b) {
+    if (a.every_step != b.every_step) return a.every_step;
+    if (a.density() != b.density()) return a.density() > b.density();
+    return a.unit < b.unit;
+  });
+  return units;
+}
+
+// What a copy unit is, for the notes.
+std::string copy_label17(const MetisConfig& c, const std::string& u) {
+  if (u == "lm_head") return "the LM head";
+  if (u.rfind("ngram_memory.", 0) == 0) return "n-gram projections";
+  if (u.find("local_experts") != std::string::npos) return "routed experts";
+  if (u.find("shared_expert") != std::string::npos) return "shared experts";
+  if (u.find("latent_") != std::string::npos) return "latent projections";
+  if (u.size() >= 6 && u.compare(u.size() - 6, 6, "router") == 0) return "routers";
+  const int l = u.rfind("layers.", 0) == 0 ? std::atoi(u.c_str() + 7) : -1;
+  if (l >= 0 && l < static_cast<int>(c.m17.layer_kinds.size()) && c.m17.layer_kinds[static_cast<size_t>(l)] == Metis17Spec::kMamba3)
+    return "Mamba-3 projections";
+  return "attention projections";
+}
+
 }  // namespace
 
 // Metis-1.7's plan: resident in the format asked for (or stored), as many sequences as fit at the context asked for,
 // steps of kMinStepTokens (pass 0's saved streams cost 0.6 MB a token). The n-gram tables stay on the host.
 // Every format, for dromos doctor: its bytes, whether the useful sequences fit beside it, and its decode ceiling.
-std::vector<FormatOption> options17(const DeviceInfo& d, const MetisConfig& c, lx_wtype stored, int step, int useful,
-                                    size_t per_slot, const lx::ModelFormats& plain_formats, size_t budget, int context) {
+std::vector<FormatOption> options17(const DeviceInfo& d, const MetisConfig& c, const CheckpointInfo& ck, int step,
+                                    int useful, size_t per_slot, size_t budget, int context, bool fast_math) {
   std::vector<FormatOption> out;
+  const lx_wtype stored = ck.stored;
   for (const lx_wtype f : {LX_W_BF16, LX_W_BF16X, LX_W_INT8, LX_W_FP8, LX_W_NVFP4}) {
     FormatOption o;
     o.format = f;
     o.loadable = can_load(f, stored, c, &o.load);
     if (f == LX_W_BF16X && !o.loadable && stored != LX_W_BF16) continue;
-    const Bytes17 fb = bytes17(c, f, false);
-    o.weight_bytes = fb.wb.total();
-    o.fits = o.weight_bytes + scratch17(c, step, useful, plain_formats, context) + useful * per_slot < budget;
-    if (d.bandwidth_gbs > 0)
-      o.decode_ceiling_tps = d.bandwidth_gbs * 1e9 * decode_efficiency(d, f, false) /
-                             (fb.decode_weights + 2.0 * static_cast<double>(state17(c)));
+    const lx::ModelFormats formats = model_formats(f, d, false, fast_math);
+    if (o.loadable) {  // what the load would hold, counted as the plan counts it
+      const Memory17 m = memory17(c, ck, f, formats, context, step);
+      o.weight_bytes = m.weights;
+      o.fits = m.total(useful, 0) <= budget;
+      const Bytes17 fb = bytes17(c, f, false, &m.held);
+      if (d.bandwidth_gbs > 0)
+        o.decode_ceiling_tps = d.bandwidth_gbs * 1e9 * decode_efficiency(d, f, false) /
+                               (fb.decode_weights + 2.0 * static_cast<double>(state17(c)));
+    } else {  // the recipe's, from another folder
+      const Bytes17 fb = bytes17(c, f, false);
+      o.weight_bytes = fb.wb.total();
+      o.fits = o.weight_bytes + scratch17(c, step, useful, formats, context) + useful * per_slot < budget;
+      if (d.bandwidth_gbs > 0)
+        o.decode_ceiling_tps = d.bandwidth_gbs * 1e9 * decode_efficiency(d, f, false) /
+                               (fb.decode_weights + 2.0 * static_cast<double>(state17(c)));
+    }
     o.maths = maths_text(model_formats(f, d, false));
     const std::string fast = maths_text(model_formats(f, d, false, true));
     o.fast_maths = fast == o.maths ? std::string("-") : fast;
@@ -993,52 +1122,71 @@ Plan make_plan_metis17(const DeviceInfo& d, const MetisConfig& c, const Checkpoi
   const int context_cap = std::max(c.max_position_embeddings, c.m17.rope_base_context);
   const int context = std::clamp(req.context > 0 ? req.context : kDefaultContext, 16, context_cap);
   const size_t per_slot = state17(c) + position17(c) * static_cast<size_t>(context);
-  const lx::ModelFormats plain_formats = model_formats(target, d, false, req.fast_math);
   const bool copies_ok = req.bf16x && bf16x_available() && bf16x_copies_pay(d) && target != LX_W_BF16X;
-  const Bytes17 without = bytes17(c, target, false), with = bytes17(c, target, copies_ok);
-  const int cap = req.sequences > 0 ? req.sequences : kMaxSlots;
-  auto fit = [&](const Bytes17& b) {
-    const size_t fixed = b.wb.total() + b.copies + scratch17(c, step, 0, plain_formats, context);
-    if (budget <= fixed) return 0;
-    int slots = static_cast<int>(std::min<size_t>((budget - fixed) / per_slot, static_cast<size_t>(cap)));
-    while (slots > 0 && fixed + scratch17(c, step, slots, plain_formats, context) -
-                                scratch17(c, step, 0, plain_formats, context) +
-                                static_cast<size_t>(slots) * per_slot > budget)
-      --slots;
-    return slots;
+  const lx::ModelFormats plain_formats = model_formats(target, d, false, req.fast_math);
+  // Everything the load, the model and the engine allocate, counted as they allocate it (Memory17).
+  const Memory17 mem = memory17(c, ck, target, model_formats(target, d, copies_ok, req.fast_math), context, step);
+  auto fits = [&](int slots, size_t copy_bytes) { return mem.total(slots, copy_bytes) <= budget; };
+  auto most = [&](int n, size_t copy_bytes) {
+    while (n > 0 && !fits(n, copy_bytes)) --n;
+    return n;
   };
-  // The copies are kept when the useful sequences still fit beside them.
   const int useful = req.sequences > 0 ? std::min(req.sequences, kUsefulSlots) : kUsefulSlots;
-  bool copies = copies_ok && with.copies > 0 && fit(with) >= useful;
-  const Bytes17& chosen = copies ? with : without;
-  const int slots = fit(chosen);
   // Not resident usefully: the routed experts go to the offload runtime in the same format (BF16 is 24.3 GB, more than
   // a 16 GB card holds), before anything narrower is considered.
   const bool offloadable = !d.cpu && (target == LX_W_BF16 || target == LX_W_INT8 || target == LX_W_FP8);
-  if (offloadable && fit(without) < useful) {
-    Plan p = make_offload_plan_metis17(d, c, ck, req, context, without, per_slot);
-    p.options = options17(d, c, stored, step, useful, per_slot, plain_formats, budget, context);
+  if (offloadable && most(useful, 0) < useful) {
+    Plan p = make_offload_plan_metis17(d, c, ck, req, context, bytes17(c, target, false, &mem.held), per_slot);
+    p.options = options17(d, c, ck, step, useful, per_slot, budget, context, req.fast_math);
     return p;
   }
+  // The sequences first: the ones asked for, or the useful count when the plan sizes them.
+  int slots = most(req.sequences > 0 ? req.sequences : useful, 0);
   if (slots < 1) {
-    const size_t need = without.wb.total() + scratch17(c, step, 1, plain_formats, context) + per_slot;
-    std::string why = format_name(target) + " needs " + gb(need) + " for one sequence of " + std::to_string(context) +
-                      " tokens; " + gb(budget) + " is free for the model";
+    std::string why = format_name(target) + " needs " + gb(mem.total(1, 0)) + " for one sequence of " +
+                      std::to_string(context) + " tokens; " + gb(budget) + " is free for the model";
     for (const lx_wtype f : {LX_W_INT8, LX_W_FP8, LX_W_NVFP4}) {
       if (f == target || !can_load(f, stored, c)) continue;
-      const size_t fb = bytes17(c, f, false).wb.total();
-      if (fb + scratch17(c, step, 1, plain_formats, context) + per_slot < budget)
-        why += "\n  " + format_name(f) + " fits (" + gb(fb) + "): --weights " + weights_flag(f);
+      const Memory17 other = memory17(c, ck, f, model_formats(f, d, false, req.fast_math), context, step);
+      if (other.total(1, 0) <= budget) why += "\n  " + format_name(f) + " fits (" + gb(other.weights) + "): --weights " + weights_flag(f);
     }
     throw std::runtime_error("Metis-1.7 does not run on " + std::string(this_device(d)) + " as " + format_name(target) +
                              ":\n  " + why);
   }
+  // Then the BF16X decode copies, in the room the sequences leave, the copy that saves the most decode bytes per byte it
+  // holds first (copy_units17). One that does not fit is left out and named in the notes: a copy never takes a sequence.
+  std::set<std::string> dropped;
+  std::vector<CopyUnit> left_out;
+  size_t copy_bytes = 0, dropped_bytes = 0, kept_units = 0;
+  const std::vector<CopyUnit> units = copies_ok ? copy_units17(c, mem.copies, slots) : std::vector<CopyUnit>{};
+  for (const CopyUnit& u : units) {
+    if (fits(slots, copy_bytes + u.bytes)) {
+      copy_bytes += u.bytes;
+      ++kept_units;
+    } else {
+      dropped.insert(u.unit);
+      left_out.push_back(u);
+      dropped_bytes += u.bytes;
+    }
+  }
+  // When the plan sizes them, the sequences past the useful count take what the copies leave.
+  if (req.sequences <= 0)
+    while (slots < kMaxSlots && fits(slots + 1, copy_bytes)) ++slots;
+  const bool copies = copy_bytes > 0;
+  if (!copies && !units.empty()) {  // every copy left out: none is made
+    dropped.clear();
+    for (const CopyUnit& u : units) dropped.insert(u.unit);
+  }
+  const size_t total = mem.total(slots, copy_bytes);
+  const Bytes17 chosen = bytes17(c, target, copies, &mem.held, &dropped);
+
   Plan p;
   p.stored = stored;
   p.weights = target;
   p.recipe = recipe_for(target);
   p.convert_at_load = stored != target;
   p.bf16x_decode = copies;
+  p.bf16x_dropped = copies ? dropped : std::set<std::string>{};
   p.prefill_math = plain_formats.prefill_math;
   p.batch_math = p.prefill_math;
   p.expert_math = plain_formats.expert_math;
@@ -1046,30 +1194,66 @@ Plan make_plan_metis17(const DeviceInfo& d, const MetisConfig& c, const Checkpoi
   p.kv_capacity = context;
   p.max_step_tokens = step;
   p.prefill_chunk = std::max(1, step - slots);
-  p.weight_bytes = chosen.wb.total() + (copies ? chosen.copies : 0);
-  p.bf16x_bytes = copies ? chosen.copies : 0;
+  p.weight_bytes = mem.weights + copy_bytes;
+  p.bf16x_bytes = copy_bytes;
   p.state_bytes = state17(c) * static_cast<size_t>(slots);
   p.kv_bytes = position17(c) * static_cast<size_t>(context) * static_cast<size_t>(slots);
-  p.scratch_bytes = scratch17(c, step, slots, plain_formats, context);
+  // The rest of the model's arena and the engine's buffers: every byte the plan counts is in one of the four.
+  const size_t counted = p.weight_bytes + p.state_bytes + p.kv_bytes;
+  p.scratch_bytes = total > counted ? total - counted : 0;
   p.budget_bytes = budget;
   p.offload.vram_budget = req.vram_budget;
   p.offload.ram_budget = req.ram_budget;
-  set_prefix_budget(p, d, budget, p.weight_bytes + p.state_bytes + p.kv_bytes + p.scratch_bytes, false);
+  set_prefix_budget(p, d, budget, total, false);
   // One stream's decode: the weights it reads, and its state read and written.
   const double active = chosen.decode_weights + 2.0 * static_cast<double>(state17(c)) +
                         static_cast<double>(position17(c)) * kUsefulContext;
   if (d.bandwidth_gbs > 0) p.decode_ceiling_tps = d.bandwidth_gbs * 1e9 * decode_efficiency(d, target, copies) / active;
   p.reason = !asked ? std::string("the format the file stores")
                     : target == stored ? std::string("as asked, the format the file stores") : "as asked: " + how + " at load";
-  p.options = options17(d, c, stored, step, useful, per_slot, plain_formats, budget, context);
+  p.options = options17(d, c, ck, step, useful, per_slot, budget, context, req.fast_math);
   auto& n = p.notes;
   n.push_back("Metis-1.7: holding the weights as " + format_name(target) + ", " + p.reason + ".");
   n.push_back("Weights " + gb(p.weight_bytes) + (copies ? " with lossless BF16X decode copies (" + gb(p.bf16x_bytes) + ")" : "") + ".");
+  if (!left_out.empty()) {
+    const std::string seqs = std::to_string(slots) + (slots == 1 ? " sequence" : " sequences");
+    n.push_back(copies ? "Decode reads lossless BF16X copies of " + std::to_string(kept_units) + " of " +
+                             std::to_string(units.size()) + " of the BF16 tensors; the rest (" + gb(dropped_bytes) +
+                             ") read the BF16 weights, as their copies do not fit beside the " + seqs + "."
+                       : "BF16X decode copies left out: their " + gb(dropped_bytes) + " does not fit beside the " + seqs +
+                             "; decode reads the BF16 weights.");
+    std::map<std::string, std::pair<size_t, size_t>> by_label;  // label: copy units, bytes
+    for (const CopyUnit& u : left_out) {
+      auto& e = by_label[copy_label17(c, u.unit)];
+      e.first += 1;
+      e.second += u.bytes;
+    }
+    std::string list;
+    for (const auto& kv : by_label) {
+      if (!list.empty()) list += ", ";
+      list += kv.first + (kv.second.first > 1 ? " x" + std::to_string(kv.second.first) : std::string()) + " (" +
+              mb(kv.second.second) + ")";
+    }
+    if (copies) n.push_back("  Copies left out, for want of room beside the " + seqs + ": " + list + ".");
+  }
   n.push_back("Dense products multiply in " + math_name(p.prefill_math, d) + "; routed experts in " +
               math_name(p.expert_math, d) + ".");
+  std::string asked_for;
+  if (req.sequences > slots) {
+    // What the sequences asked for would need: the longest context they fit at, the copies left out.
+    int lo = 0, hi = context;
+    while (lo < hi) {
+      const int mid = (lo + hi + 1) / 2;
+      if (mid >= 16 && mem.total(req.sequences, 0, mid) <= budget) lo = mid;
+      else hi = mid - 1;
+    }
+    asked_for = ": " + std::to_string(req.sequences) + " were asked for, " +
+                (lo >= 16 ? "which fit at up to " + std::to_string(lo) + " tokens each"
+                          : "more than this GPU holds at any context");
+  }
   n.push_back((slots == 1 ? std::string("One sequence, ") : "Up to " + std::to_string(slots) + " sequences, ") +
               std::to_string(context) + (slots == 1 ? " tokens (" : " tokens each (") + gb(p.state_bytes + p.kv_bytes) +
-              " of state and cache).");
+              " of state and cache)" + asked_for + ".");
   n.push_back(context_note17(c, context));
   n.push_back("A step takes up to " + std::to_string(step) + " tokens; prompts are prefilled " +
               std::to_string(p.prefill_chunk) + " tokens at a time.");
@@ -1081,8 +1265,7 @@ Plan make_plan_metis17(const DeviceInfo& d, const MetisConfig& c, const Checkpoi
                   mb(static_cast<size_t>(active)).c_str(), p.decode_ceiling_tps);
     n.push_back(buf);
   }
-  n.push_back("Memory: " + gb(p.weight_bytes + p.state_bytes + p.kv_bytes + p.scratch_bytes) + " planned of " +
-              gb(budget) + " available.");
+  n.push_back("Memory: " + gb(total) + " planned of " + gb(budget) + " available.");
   return p;
 }
 

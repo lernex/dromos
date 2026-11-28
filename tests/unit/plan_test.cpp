@@ -16,6 +16,7 @@
 #include "core/checkpoint.h"
 #include "core/config.h"
 #include "core/safetensors.h"
+#include "model/metis17.h"
 #include "model/traffic.h"
 #include "doctest.h"
 #include "runtime/offload_plan.h"
@@ -808,4 +809,151 @@ TEST_CASE("the prefix cache on unified memory: a quarter of what the plan leaves
   const Plan card = make_plan(simulated("RTX 5070 Ti 16GB", 120, 16, 896, 70), praxis(), nvfp4_checkpoint(), PlanRequest{});
   CHECK(card.prefix_host_bytes == 4 * kGiB);
   CHECK(card.prefix_device_bytes > 2 * kGiB);
+}
+
+namespace {
+
+// Metis-1.7's published config (docs/METIS17.md, as tests/unit/traffic_test.cpp holds it).
+const MetisConfig& metis17() {
+  static const MetisConfig c = parse_config(R"({
+    "model_type": "metis17", "vocab_size": 131072, "hidden_size": 1536, "num_hidden_layers": 24,
+    "layer_types": ["mamba3", "mamba3", "mamba3", "hca", "mamba3", "mamba3", "mamba3", "csa",
+                    "mamba3", "mamba3", "mamba3", "hca", "mamba3", "mamba3", "mamba3", "csa",
+                    "mamba3", "mamba3", "mamba3", "hca", "mamba3", "mamba3", "mamba3", "csa"],
+    "num_passes": 2, "max_passes": 2, "rms_norm_eps": 1e-06, "tie_word_embeddings": false,
+    "max_position_embeddings": 1048576, "pad_token_id": 1, "eos_token_id": [11, 0],
+    "mamba_expand": 2, "mamba_d_state": 128, "mamba_head_dim": 64, "mamba_n_groups": 1, "mamba_rope_fraction": 0.5,
+    "mamba_chunk_size": 64, "mamba_norm_eps": 1e-05, "num_attention_heads": 16, "num_key_value_heads": 1,
+    "head_dim": 256, "attention_query_rank": 512, "attention_output_groups": 4, "attention_group_rank": 512,
+    "attention_rope_dims": 64, "rope_theta": 100000.0, "rope_base_context": 4096, "attention_window": 128,
+    "hca_ratio": 128, "csa_ratio": 4, "csa_top_k": 512, "csa_select_stride": 16, "csa_compressed_horizon": 128,
+    "indexer_heads": 16, "indexer_head_dim": 64, "n_streams": 4, "mhc_sinkhorn_iterations": 20, "mhc_dynamic": true,
+    "residual_scale": 0.5, "loom_highway": true, "latent_dim": 512, "n_routed_experts": 320,
+    "num_experts_per_tok": 8, "expert_slots": 16, "expert_intermediate_size": 896,
+    "shared_expert_intermediate_size": 1280,
+    "ngram_memory": {"orders": [2, 3], "tables_per_order": 8, "rows_per_table": 48828125, "value_dim": 64,
+                     "hash_seeds": [2654435761, 2246822519, 3266489917, 668265263, 374761393, 3550635117,
+                                    4251991749, 3043081225],
+                     "hash_multiplier": 1000003, "injection_layers": [2, 6], "trits_per_byte": 5}})",
+                                            "metis17 test config");
+  return c;
+}
+
+PlanRequest streams(lx_wtype w, int sequences, int context) {
+  PlanRequest r;
+  r.weights = w;
+  r.sequences = sequences;
+  r.context = context;
+  return r;
+}
+
+size_t planned(const Plan& p) { return p.weight_bytes + p.state_bytes + p.kv_bytes + p.scratch_bytes; }
+
+// The recipe's formats for a target, by the loader's names (what a plan with no folder holds).
+std::map<std::string, lx_wtype> recipe17(lx_wtype target) {
+  std::map<std::string, lx_wtype> held;
+  for (const char* m : {"mixer", "pass_mixer"})
+    for (int l = 0; l < 24; ++l)
+      for (const char* k : {"zx_proj", "dt_proj", "out_proj", "q_down", "window_kv", "compress_proj", "q_up",
+                            "out_group", "indexer_kv_proj", "indexer_q_proj", "indexer_head_weights"})
+        held["layers." + std::to_string(l) + "." + m + "." + k] = projection_format17(target, std::string("layers.0.") + m + "." + k);
+  for (int l = 0; l < 24; ++l)
+    for (const char* k : {"latent_down", "latent_up", "shared_expert.gate_up", "shared_expert.down",
+                          "local_experts.gate_up", "local_experts.down"})
+      held["layers." + std::to_string(l) + ".moe." + k] = projection_format17(target, std::string("layers.0.moe.") + k);
+  held["lm_head"] = projection_format17(target, "lm_head");
+  return held;
+}
+
+}  // namespace
+
+TEST_CASE("Metis-1.7's plan never promises more than the budget holds, at every count") {
+  const DeviceInfo d = simulated("RTX 5070 Ti 16GB", 120, 16, 896, 70);
+  for (const lx_wtype w : {LX_W_FP8, LX_W_NVFP4}) {
+    int last = 0;
+    for (const int n : {1, 8, 16, 24, 28, 32, 48, 64}) {
+      const Plan p = make_plan(d, metis17(), checkpoint(w), streams(w, n, 784));
+      INFO(format_name(w) << " at " << n << " sequences: " << p.max_slots << " held, " << planned(p) << " of "
+                          << p.budget_bytes);
+      REQUIRE(!p.offload.enabled);
+      CHECK(planned(p) <= p.budget_bytes);
+      CHECK(p.max_slots <= n);
+      CHECK(p.max_slots >= last);  // more asked for never holds fewer
+      last = p.max_slots;
+    }
+  }
+}
+
+TEST_CASE("Metis-1.7's BF16X copies never take a sequence: they go before any is refused") {
+  const DeviceInfo d = simulated("RTX 5070 Ti 16GB", 120, 16, 896, 70);
+  for (const lx_wtype w : {LX_W_FP8, LX_W_NVFP4}) {
+    for (const int n : {4, 24, 32, 48, 64}) {
+      PlanRequest plain = streams(w, n, 784);
+      plain.bf16x = false;
+      const Plan with = make_plan(d, metis17(), checkpoint(w), streams(w, n, 784));
+      const Plan without = make_plan(d, metis17(), checkpoint(w), plain);
+      INFO(format_name(w) << " at " << n);
+      CHECK(with.max_slots == without.max_slots);
+      // what the copies hold is what the plan without them leaves, at most
+      CHECK(with.bf16x_bytes <= without.budget_bytes - planned(without) + 2 * 1024 * 1024);  // its arena's last page
+      if (!with.bf16x_dropped.empty()) CHECK(with.bf16x_decode);  // a partial set names what it leaves out
+    }
+  }
+  // At one sequence every copy fits.
+  const Plan one = make_plan(d, metis17(), checkpoint(LX_W_FP8), streams(LX_W_FP8, 1, 784));
+  CHECK(one.bf16x_decode);
+  CHECK(one.bf16x_dropped.empty());
+}
+
+TEST_CASE("Metis-1.7: more sequences than fit are refused up front, with the context they would fit at") {
+  // 16 GB holds NVFP4's 64 sequences at a few thousand tokens each, not at 65,536.
+  const DeviceInfo d = simulated("RTX 5070 Ti 16GB", 120, 16, 896, 70);
+  const Plan p = make_plan(d, metis17(), checkpoint(LX_W_NVFP4), streams(LX_W_NVFP4, 64, 65536));
+  REQUIRE(p.max_slots < 64);
+  CHECK(planned(p) <= p.budget_bytes);
+  std::string note;
+  for (const std::string& n : p.notes)
+    if (n.find("were asked for") != std::string::npos) note = n;
+  INFO(note);
+  REQUIRE(note.find("64 were asked for, which fit at up to ") != std::string::npos);
+  // the context the note names holds the 64, and one more token does not
+  const int at = std::stoi(note.substr(note.find("fit at up to ") + 13));
+  CHECK(make_plan(d, metis17(), checkpoint(LX_W_NVFP4), streams(LX_W_NVFP4, 64, at)).max_slots == 64);
+  CHECK(make_plan(d, metis17(), checkpoint(LX_W_NVFP4), streams(LX_W_NVFP4, 64, at + 1)).max_slots < 64);
+}
+
+TEST_CASE("Metis-1.7's footprint: state per slot, copies by unit, and only the copies the formats make") {
+  const MetisConfig& c = metis17();
+  const std::map<std::string, lx_wtype> held = recipe17(LX_W_NVFP4);
+  const ModelFormats plain = model_formats(LX_W_NVFP4, simulated("RTX 5070 Ti 16GB", 120, 16, 896, 70), false);
+  ModelFormats copies = plain;
+  copies.bf16x_decode = true;
+  const Metis17Model::Footprint a = Metis17Model::footprint(c, held, plain, 8, 784, 512, false);
+  const Metis17Model::Footprint b = Metis17Model::footprint(c, held, plain, 9, 784, 512, false);
+  CHECK(a.copies.empty());
+  // a slot's state: 36 Mamba-3 layers of angles, state, B and x; 12 attention layers' windows, rings and blocks
+  const size_t mamba = 48 * (32 + 64 * 128 + 128 + 64) * 4;
+  CHECK(b.bytes - a.bytes > 36 * mamba);
+  CHECK(b.bytes - a.bytes < 36 * mamba + 12 * 400000);
+  const Metis17Model::Footprint f = Metis17Model::footprint(c, held, copies, 8, 784, 512, false);
+  CHECK(f.bytes == a.bytes);  // the copies are counted apart
+  if (lx_bf16x_row_bytes(1024) > 0) {
+    // the NVFP4 recipe keeps the Mamba-3 out_proj, dt_proj, the latent products and the routers BF16, zx_proj FP8
+    REQUIRE(f.copies.count("layers.0.mixer.out_proj"));
+    REQUIRE(f.copies.count("layers.0.moe.router"));
+    CHECK(!f.copies.count("layers.0.mixer.zx_proj"));  // FP8: no copy
+    CHECK(!f.copies.count("layers.0.moe.local_experts"));  // NVFP4: none
+    const Metis17Model::Footprint::Copy& out = f.copies.at("layers.0.mixer.out_proj");
+    CHECK(out.source == 1536 * 3072 * 2);
+    CHECK(out.bytes < out.source * 4 / 5);  // about 12.1 bits a weight
+    // a unit the plan leaves out is not made
+    ModelFormats some = copies;
+    some.bf16x_dropped = {"layers.0.mixer.out_proj"};
+    const Metis17Model::Footprint g = Metis17Model::footprint(c, held, some, 8, 784, 512, false);
+    CHECK(!g.copies.count("layers.0.mixer.out_proj"));
+    CHECK(g.copy_bytes() == f.copy_bytes() - out.bytes);
+  }
+  // offloaded, the expert stacks make no copies and no unpack room
+  const Metis17Model::Footprint o = Metis17Model::footprint(c, held, copies, 8, 784, 512, true);
+  for (const auto& [unit, copy] : o.copies) CHECK(unit.find("local_experts") == std::string::npos);
 }

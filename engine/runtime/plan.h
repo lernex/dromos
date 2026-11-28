@@ -56,6 +56,9 @@ struct CheckpointInfo {
   lx_wtype stored = LX_W_BF16;  // the format of the large projections in the file (ModelWeights::stored_format)
   size_t bytes = 0;             // the file's tensor bytes
   std::string description;      // plain language: "BF16 checkpoint, 6.2 GB on disk"
+  // The folder, when the plan may read its headers (inspect_checkpoint sets it): a Metis-1.7 plan counts what the load
+  // holds there (ModelWeights::layout). Empty, the plan counts the recipe's formats and bytes.
+  std::string dir;
 };
 CheckpointInfo inspect_checkpoint(const std::string& model_dir);
 

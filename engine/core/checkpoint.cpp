@@ -302,6 +302,10 @@ struct CheckpointBuilder {
 
   size_t live = 0, peak = 0;
   DeviceBuffer scratch_bf16, scratch_data, scratch_scale;
+  // Every projection's buffers but the lossless encodings (whose size the data decides) live in one arena
+  // (DeviceArena): a buffer of its own per tensor held up to 2 MiB more than its bytes, 164 MB over Metis-1.7 FP8's 345
+  // tensors, which a plan of the bytes never saw.
+  DeviceArena arena;
 
   CheckpointBuilder(const SafetensorsSet& s, const MetisConfig& c, lx_wtype t, lx_wtype st, ModelWeights& o)
       : set(s), config(c), target(t), stored(st), out(o) {}
@@ -314,6 +318,38 @@ struct CheckpointBuilder {
   DeviceBuffer device(size_t bytes) {
     grow(bytes);
     return DeviceBuffer(bytes);
+  }
+
+  // `bytes` of the arena (open_arena sized it for every take of the load).
+  void* take(size_t bytes) {
+    void* p = arena.take(bytes);
+    if (!p) throw std::logic_error("the weights' arena is smaller than the projections it holds");
+    return p;
+  }
+
+  // What as_is or convert takes from the arena for `p`: its data, its scales and an NVFP4 stack's globals. The lossless
+  // target takes nothing from it (convert_lossless).
+  static size_t arena_bytes(const Projection& p) {
+    if (p.dst == LX_W_BF16X) return 0;
+    const bool globals = p.dst == LX_W_NVFP4 && p.stack;
+    const auto piece = DeviceArena::piece;
+    if (p.dst == p.src)
+      return piece(p.data->bytes) + (p.scale ? piece(p.scale->bytes) : 0) +
+             (globals ? piece(static_cast<size_t>(p.E) * 4) : 0);
+    const size_t rows = static_cast<size_t>(p.E * p.N), scale = scale_row_bytes(p.dst, p.K);
+    return piece(rows * row_bytes(p.dst, p.K)) + (scale ? piece(rows * scale) : 0) +
+           (globals ? piece(static_cast<size_t>(p.E) * 4) : 0);
+  }
+
+  void open_arena(size_t bytes) {
+    if (bytes == 0) return;
+    DeviceBuffer b = device(bytes);
+    arena.open(b.data(), bytes);
+    out.buffers_.push_back(std::move(b));
+  }
+
+  void close_arena() const {
+    if (arena.used() != arena.size) throw std::logic_error("the weights' arena holds more than its projections took");
   }
 
   // The scale and global tensors of a quantized projection, against the layouts of "Weight formats"
@@ -451,6 +487,10 @@ struct CheckpointBuilder {
     // The lossless target encodes a stack whole, so its scratch holds the largest stack; the others go an
     // expert at a time.
     for (const Projection& p : list) {
+      // A projection held as the file stores it is copied as it is; only a conversion, and the gather table a
+      // quantized 1.6 folder dequantizes, go through the scratch. Metis-1.7 FP8 loads as stored, so it takes none
+      // (it took 403 MB for its head, beside the weights, until the load was done).
+      if (p.dst == p.src && !(p.key == "embedding" && p.src != LX_W_BF16)) continue;
       if (p.key != "embedding")
         bf16 = std::max<size_t>(bf16, static_cast<size_t>(target == LX_W_BF16X ? p.E : 1) * p.N * p.K * 2);
       if (p.src == LX_W_BF16) continue;
@@ -465,30 +505,26 @@ struct CheckpointBuilder {
   // Holds a projection in the format it is stored in: the file's bytes, copied.
   lx_weight as_is(const Projection& p) {
     const std::vector<float> g = globals(p);
-    DeviceBuffer data = device(p.data->bytes);
-    upload(data.data(), p.data->data, p.data->bytes, p.key);
+    void* data = take(p.data->bytes);
+    upload(data, p.data->data, p.data->bytes, p.key);
     lx_weight w{};
     w.type = p.src;
-    w.data = data.data();
-    out.buffers_.push_back(std::move(data));
+    w.data = data;
     if (p.scale) {
-      DeviceBuffer s = device(p.scale->bytes);
-      upload(s.data(), p.scale->data, p.scale->bytes, p.key + ".weight_scale");
-      w.scale = s.data();
-      out.buffers_.push_back(std::move(s));
+      void* s = take(p.scale->bytes);
+      upload(s, p.scale->data, p.scale->bytes, p.key + ".weight_scale");
+      w.scale = s;
     }
     w.global = g[0];
     if (p.src == LX_W_NVFP4 && p.stack) w.expert_global = upload_globals(g);
     return w;
   }
 
-  // The per-expert globals on the device (NVFP4 stacks); a copy is kept with the buffers.
+  // The per-expert globals on the device (NVFP4 stacks), in the arena.
   const float* upload_globals(const std::vector<float>& g) {
-    DeviceBuffer d = device(g.size() * sizeof(float));
-    upload(d.data(), g.data(), g.size() * sizeof(float), "expert globals");
-    const float* ptr = static_cast<const float*>(d.data());
-    out.buffers_.push_back(std::move(d));
-    return ptr;
+    void* d = take(g.size() * sizeof(float));
+    upload(d, g.data(), g.size() * sizeof(float), "expert globals");
+    return static_cast<const float*>(d);
   }
 
   // Converts a projection to its target format, one expert at a time. `bf16_source` (a device matrix)
@@ -522,12 +558,10 @@ struct CheckpointBuilder {
   lx_weight convert(const Projection& p, const void* bf16_source) {
     if (p.dst == LX_W_BF16X) return convert_lossless(p, bf16_source);
     const size_t per_row = row_bytes(p.dst, p.K), per_scale = scale_row_bytes(p.dst, p.K);
-    DeviceBuffer data = device(static_cast<size_t>(p.E * p.N) * per_row);
-    DeviceBuffer scale = per_scale ? device(static_cast<size_t>(p.E * p.N) * per_scale) : DeviceBuffer();
+    auto* d = static_cast<std::byte*>(take(static_cast<size_t>(p.E * p.N) * per_row));
+    auto* s = per_scale ? static_cast<std::byte*>(take(static_cast<size_t>(p.E * p.N) * per_scale)) : nullptr;
     const std::vector<float> src_globals = globals(p);
     std::vector<float> dst_globals(static_cast<size_t>(p.E), 1.0f);
-    auto* d = static_cast<std::byte*>(data.data());
-    auto* s = static_cast<std::byte*>(scale.data());
     for (int64_t e = 0; e < p.E; ++e) {
       const void* bf16 = bf16_source;
       if (!bf16) {
@@ -550,25 +584,32 @@ struct CheckpointBuilder {
     }
     lx_weight w{};
     w.type = p.dst;
-    w.data = data.data();
-    w.scale = scale.data();
+    w.data = d;
+    w.scale = s;
     w.global = dst_globals[0];
     if (p.dst == LX_W_NVFP4 && p.stack) w.expert_global = upload_globals(dst_globals);
-    out.buffers_.push_back(std::move(data));
-    if (scale.size()) out.buffers_.push_back(std::move(scale));
     return w;
   }
 
   // The plain tensors (BF16 and F32, not projections), uploaded in one buffer, plus the gather table.
-  void load_plain() {
-    std::vector<const TensorInfo*> plain;
+  // The plain tensors (BF16 and F32, not projections), in name order. Metis-1.7's routers are F32 in its folders and
+  // the model multiplies them in bf16 (the reference casts them), so they are held as bf16, rounded here: the f32
+  // tensors stayed on the device unread beside the model's bf16 copies of them (95 MB in each format).
+  struct PlainTensor {
+    const TensorInfo* t = nullptr;
+    bool to_bf16 = false;
+    size_t bytes() const { return to_bf16 ? t->bytes / 2 : t->bytes; }
+  };
+  std::vector<PlainTensor> plain_tensors() const {
+    std::vector<PlainTensor> plain;
     for (const auto& [name, t] : set.tensors()) {
       if (config.metis17) {
         if (skipped17(name) || is_scale_name(name)) continue;
         if (t.dtype != DType::BF16 && t.dtype != DType::F32) continue;
         const std::string key = ends_with_part(name, "weight") && name.size() > 7 ? name.substr(0, name.size() - 7) : name;
         if (is_projection_key17(key)) continue;
-        plain.push_back(&t);
+        const bool router = ends_with_part(name, "moe.router.weight") || ends_with_part(name, "moe.pass_router.weight");
+        plain.push_back(PlainTensor{&t, router && t.dtype == DType::F32});
         continue;
       }
       if (is_scale_name(name) || contains(name, "ngram") || name == "lm_head.weight") continue;
@@ -577,21 +618,57 @@ struct CheckpointBuilder {
       if (name != "embedding.weight" && ends_with_part(name, "weight") && name.size() > 7 &&
           is_projection_key(name.substr(0, name.size() - 7)))
         continue;
-      plain.push_back(&t);
+      plain.push_back(PlainTensor{&t, false});
     }
+    return plain;
+  }
+
+  // The plain tensors, uploaded in one buffer, plus the gather table.
+  size_t plain_bytes() const {
     size_t total = 0;
-    for (const TensorInfo* t : plain) total += align256(t->bytes);
+    for (const PlainTensor& p : plain_tensors()) total += align256(p.bytes());
+    return total;
+  }
+
+  // Round to the nearest bf16, ties to even, as __float2bfloat16_rn does on the device (which made the model's bf16
+  // router copies until the load held them so): the same bits, a NaN the canonical 0x7fff.
+  static uint16_t bf16_rne(float f) {
+    uint32_t u;
+    std::memcpy(&u, &f, 4);
+    if ((u & 0x7f800000u) == 0x7f800000u && (u & 0x007fffffu)) return 0x7fffu;
+    u += 0x7fffu + ((u >> 16) & 1u);
+    return static_cast<uint16_t>(u >> 16);
+  }
+
+  void load_plain() {
+    const std::vector<PlainTensor> plain = plain_tensors();
+    size_t total = 0;
+    for (const PlainTensor& p : plain) total += align256(p.bytes());
     DeviceBuffer buffer = device(total);
     auto* base = static_cast<std::byte*>(buffer.data());
     size_t offset = 0;
-    for (const TensorInfo* t : plain) {
-      upload(base + offset, t->data, t->bytes, t->name);
+    std::vector<uint16_t> rounded;
+    for (const PlainTensor& p : plain) {
+      const TensorInfo* t = p.t;
+      if (p.to_bf16) {
+        const size_t n = t->bytes / 4;
+        rounded.resize(n);
+        const auto* src = static_cast<const std::byte*>(t->data);  // the file's bytes: no alignment is promised
+        for (size_t i = 0; i < n; ++i) {
+          float f;
+          std::memcpy(&f, src + 4 * i, 4);
+          rounded[i] = bf16_rne(f);
+        }
+        upload(base + offset, rounded.data(), n * 2, t->name);
+      } else {
+        upload(base + offset, t->data, t->bytes, t->name);
+      }
       WeightView v;
       v.data = base + offset;
-      v.dtype = t->dtype == DType::BF16 ? LX_BF16 : LX_F32;
+      v.dtype = t->dtype == DType::BF16 || p.to_bf16 ? LX_BF16 : LX_F32;
       v.shape = t->shape;
       out.plain_.emplace(t->name, std::move(v));
-      offset += align256(t->bytes);
+      offset += align256(p.bytes());
     }
     out.buffers_.push_back(std::move(buffer));
   }
@@ -610,12 +687,16 @@ struct CheckpointBuilder {
     if (table == out.plain_.end() || table->second.dtype != LX_BF16)
       throw std::runtime_error("the folder has no BF16 embed_tokens.weight");
     size_scratch(held);
+    size_t arena_total = 0;
+    for (const Projection& p : held) arena_total += arena_bytes(p);
+    open_arena(arena_total);
     for (const Projection& p : list) {
       out.shapes_.emplace(p.key, ModelWeights::Shape{p.E, p.N, p.K, p.stack});
       out.formats_.emplace(p.key, p.dst);
       if (skip_experts && is_expert(p.key)) continue;
       out.projections_.emplace(p.key, p.dst == p.src ? as_is(p) : convert(p, nullptr));
     }
+    close_arena();
     if (!out.projections_.count("lm_head")) throw std::runtime_error("the folder has no lm_head.weight");
     out.peak_bytes_ = peak;
   }
@@ -655,6 +736,11 @@ struct CheckpointBuilder {
       out.buffers_.push_back(std::move(table));
     }
 
+    // The arena: every held projection, and the tied head unless it reads the gather table.
+    size_t arena_total = head->dst == LX_W_BF16 ? 0 : arena_bytes(*head);
+    for (const Projection& p : held)
+      if (p.key != "embedding") arena_total += arena_bytes(p);
+    open_arena(arena_total);
     for (const Projection& p : list) {
       if (p.key == "embedding") continue;
       out.shapes_.emplace(p.key, ModelWeights::Shape{p.E, p.N, p.K, p.stack});
@@ -675,6 +761,7 @@ struct CheckpointBuilder {
       // Converted from the gather table, which is already on the device as bf16.
       h = convert(*head, gather);
     }
+    close_arena();
     out.projections_.emplace("lm_head", h);
     out.shapes_.emplace("lm_head", ModelWeights::Shape{1, head->N, head->K, false});
     out.formats_.emplace("lm_head", h.type);
@@ -708,6 +795,27 @@ std::map<std::string, lx_wtype> ModelWeights::held_formats(const std::filesystem
   std::map<std::string, lx_wtype> held;
   for (const Projection& p : builder.projections()) held[p.key] = p.dst;
   return held;
+}
+
+ModelWeights::Layout ModelWeights::layout(const std::filesystem::path& dir, const MetisConfig& config, lx_wtype target,
+                                          bool skip_experts) {
+  if (!config.metis17) throw std::logic_error("ModelWeights::layout reads Metis-1.7 folders");
+  const SafetensorsSet set = SafetensorsSet::open(dir);
+  ModelWeights unused;
+  CheckpointBuilder builder(set, config, target, stored_format_of(set), unused);
+  builder.skip_experts = skip_experts;
+  Layout l;
+  l.allocations.push_back(builder.plain_bytes());
+  size_t arena = 0;
+  for (const Projection& p : builder.projections()) {
+    l.held[p.key] = p.dst;
+    if (skip_experts && is_expert(p.key)) continue;
+    if (p.dst == LX_W_BF16X)  // convert_lossless: a buffer of its own
+      l.allocations.push_back(static_cast<size_t>(p.E * p.N) * static_cast<size_t>(lx_bf16x_row_bytes(static_cast<int>(p.K))));
+    arena += CheckpointBuilder::arena_bytes(p);
+  }
+  if (arena) l.allocations.push_back(arena);
+  return l;
 }
 
 const lx_weight* ModelWeights::projection(const std::string& name) const {

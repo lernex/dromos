@@ -7,6 +7,7 @@
 // memory's values, which the host reads from its memory-mapped tables while the device runs the layers before them.
 #pragma once
 
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
@@ -47,6 +48,32 @@ class Metis17Model : public Model {
 
   // The n-gram memory, for measurement (its gather statistics).
   NgramMemory& ngram();
+
+  // The device memory a model of this shape allocates: every buffer of the constructor, each on a 256-byte boundary
+  // in one arena (no allocation of its own, so none rounds up to the driver's 2 MiB pages), with the lossless BF16X
+  // decode copies apart by the unit each belongs to (bf16x_copy_made), so a plan can leave some out. `held` is each
+  // projection's format as the weights hold it (ModelWeights::held, or ModelWeights::layout before a load). With
+  // `weights` (on the device) a copy is counted exactly, its overflow records too (a row with more outliers than its
+  // patch slots, lx_bf16x_bytes); without them, at rows * lx_bf16x_row_bytes(K), which leaves the records out.
+  struct Footprint {
+    struct Copy {
+      size_t bytes = 0;   // the copies' share of the arena
+      size_t source = 0;  // the bf16 weights they decode to
+    };
+    size_t bytes = 0;                     // everything but the copies
+    std::map<std::string, Copy> copies;  // by unit
+    size_t copy_bytes() const;
+    size_t total() const { return bytes + copy_bytes(); }
+  };
+  static Footprint footprint(const MetisConfig& config, const std::map<std::string, lx_wtype>& held,
+                             const ModelFormats& formats, int max_slots, int kv_capacity, int max_tokens,
+                             bool offloaded, const ModelWeights* weights = nullptr);
+  // What the model took: the arena footprint sized, the bytes it handed out, and the bytes of any allocation of its
+  // own a piece the arena had no room for took (0 when footprint counted every allocation).
+  struct Arena {
+    size_t size = 0, used = 0, outside = 0;
+  };
+  Arena arena() const;
 
   struct Impl;
 

@@ -204,7 +204,7 @@ Dromos reads these; anything else in the file (a vision tower, a drafter) is ign
 | `layers.N.{mixer,pass_mixer}.{zx_proj,dt_proj,out_proj}.weight`, `B_bias`, `C_bias`, `D`, `dt_bias`, `{B,C,gate}_norm.weight` | | Mamba-3 layers |
 | `layers.N.{mixer,pass_mixer}.{q_down,window_kv,compress_proj,out_proj}.weight`, `q_up`, `out_group`, `q_norm`, `q_head_norm`, `kv_norm`, `compress_pos_bias`, `sink` | | HCA and CSA layers |
 | `layers.N.{mixer,pass_mixer}.{indexer_kv_proj,indexer_q_proj,indexer_head_weights}.weight`, `indexer_norm.weight`, `indexer_pos_bias` | | CSA layers |
-| `layers.N.moe.{router,pass_router}.weight` | [E + 1, D] F32 | the last row is the null logit |
+| `layers.N.moe.{router,pass_router}.weight` | [E + 1, D] F32 | the last row is the null logit; held in bf16 (the reference multiplies in bf16) |
 | `layers.N.moe.{selection_bias,pass_selection_bias}`, `null_bias` | [E], [2] F32 | |
 | `layers.N.moe.{latent_down,latent_up}.weight`, `latent_norm.weight` | | |
 | `layers.N.moe.shared_expert.{gate_up,down}.weight` | [2Is, D], [D, Is] | |
@@ -293,3 +293,31 @@ from a BF16 file at load.
 
 The mHC Sinkhorn runs `mhc_sinkhorn_iterations` sweeps: 20, which is what every post-training stage ran. The
 architecture manifest's 8 is not what the weights were trained with.
+
+## Memory
+
+The plan counts what a resident run allocates before anything is loaded, allocation by allocation, each in the
+driver's 2 MiB pages (`runtime/plan.cpp`, `Memory17`):
+
+- **The load:** one buffer for the plain tensors and one arena for the projections, in the formats the folder holds
+  (`ModelWeights::layout`, from the headers). The FP8 folder keeps its latent, shared-expert and Mamba-3 out_proj
+  products in BF16, where FP8's recipe has FP8, so a count of the recipe was 1 GB short there.
+- **The model:** one arena for every buffer its constructor makes (`Metis17Model::footprint` walks the same list): the
+  BF16X decode copies by unit, each slot's state and cache, and a step's scratch.
+- **The engine:** each slot's sampling rows, the masks and the prompt's scratch.
+
+`tests/unit/memory_test.cpp` loads both folders, builds the model a plan gives them, and checks the device memory each
+takes against the plan's count to the page. What nothing allocates by name (the CUDA context aside, which the free
+figure already excludes) is what the plan's reserve holds back: the lazily loaded kernels, the captured decode graphs
+and the cuBLASLt workspace, about 0.2 GB at 32 streams.
+
+The routers are F32 in the folders and the load rounds them to bf16, the precision the model multiplies them in: 47 MB
+on the device, where the file's F32 tensors and the model's bf16 copies of them held 142 MB.
+
+When the sequences asked for do not fit beside every BF16X copy, copies go first, the one that saves the fewest decode
+bytes per byte it holds first (the LM head's, read once a step, before the MoE's dense products, read by both passes),
+and the notes name them. A copy serves only the decode steps that run as GEMVs (8 tokens, 12 in FP8 and 16 in NVFP4
+for the products small enough), so at 24 streams and more leaving copies out costs no speed at that count. When the
+count does not fit even without copies, the plan holds what fits and says how many were asked for and the context they
+would fit at. On the RTX 5070 Ti, the FP8 folder holds 32 sequences of 8,192 tokens (0.30 GB of its 1.0 GB of copies
+kept), and the NVFP4 folder 64 of them with every copy.
