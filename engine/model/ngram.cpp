@@ -241,13 +241,12 @@ bool NgramMemory::cached(int ti, int64_t row) const {
   return tags_[line_of(tag)] == tag;
 }
 
-void NgramMemory::decode_row(int ti, int64_t row, uint16_t* out, bool use_cache) {
-  // The cache is read and written by the calling thread alone (decode-sized gathers); a prefill's parallel gather
-  // decodes past it.
+void NgramMemory::decode_row(int ti, int64_t row, uint16_t* out) {
+  // A gather's rows are split over its jobs by cache line, so each line is read and written by one thread.
   const uint64_t tag = static_cast<uint64_t>(ti) * static_cast<uint64_t>(rows_) + static_cast<uint64_t>(row);
   const size_t line = line_of(tag);
   uint16_t* held = lines_.data() + line * value_dim_;
-  if (use_cache && tags_[line] == tag) {
+  if (tags_[line] == tag) {
     std::memcpy(out, held, static_cast<size_t>(value_dim_) * 2);
     rows_cached_.fetch_add(1, std::memory_order_relaxed);
     return;
@@ -267,10 +266,8 @@ void NgramMemory::decode_row(int ti, int64_t row, uint16_t* out, bool use_cache)
     }
   }
   rows_read_.fetch_add(1, std::memory_order_relaxed);
-  if (use_cache) {
-    std::memcpy(held, out, static_cast<size_t>(value_dim_) * 2);
-    tags_[line] = tag;
-  }
+  std::memcpy(held, out, static_cast<size_t>(value_dim_) * 2);
+  tags_[line] = tag;
 }
 
 void NgramMemory::run_parallel(int jobs, const std::function<void(int)>& job) {
@@ -300,44 +297,60 @@ void NgramMemory::run_parallel(int jobs, const std::function<void(int)>& job) {
 void NgramMemory::gather(const Context* tokens, int count, uint16_t* out) {
   const auto t0 = Clock::now();
   const int n_tab = static_cast<int>(tables_.size());
-  // Every row of the step first, so the disk sees all of them at once.
-  constexpr int kChunk = 16;
-  std::vector<int64_t> rows(static_cast<size_t>(count) * n_tab);
-  for (int i = 0; i < count; ++i)
-    for (int ti = 0; ti < n_tab; ++ti) rows[static_cast<size_t>(i) * n_tab + ti] = row_of(ti, tokens[i]);
-  // Advise the kernel of every row the cache will not serve: with the pages asked for together, a cold disk reads them
-  // in one batch rather than one fault at a time. Rows the cache holds (a decode's frequent n-grams) cost no syscall.
-  int misses = 0;
+  const size_t total = static_cast<size_t>(count) * n_tab;
+  // Every row of the step first, and how many of them the cache cannot serve.
+  std::vector<int64_t> rows(total);
+  size_t misses = 0;
   for (int i = 0; i < count; ++i)
     for (int ti = 0; ti < n_tab; ++ti) {
-      const int64_t r = rows[static_cast<size_t>(i) * n_tab + ti];
-      if (r >= 0 && !(count <= kChunk && cached(ti, r))) ++misses;
+      const int64_t r = row_of(ti, tokens[i]);
+      rows[static_cast<size_t>(i) * n_tab + ti] = r;
+      if (r >= 0 && !cached(ti, r)) ++misses;
     }
-  if (misses > 1)
-    for (int i = 0; i < count; ++i)
-      for (int ti = 0; ti < n_tab; ++ti) {
-        const int64_t r = rows[static_cast<size_t>(i) * n_tab + ti];
-        if (r >= 0 && !(count <= kChunk && cached(ti, r))) advise(ti, r);
+  // The rows to read split over the threads once there are enough of them to pay for the hand-off (a few tokens'
+  // worth), for decode steps of many streams as for prefill: a read is two advice calls and a decode, so a 24-stream
+  // step's 384 rows on one thread cost as much as the layers the gather hides behind. Jobs own cache lines (line %
+  // jobs): a row and any other row of the step that shares its line go to one thread, in step order, so the cache needs
+  // no lock and serves every gather. At most one job per thread, so the jobs start together and each advises the kernel
+  // of its rows before it decodes any: the disk still sees the step's reads at once.
+  constexpr size_t kRowsPerJob = 32;
+  const int jobs = static_cast<int>(std::min<size_t>(workers_.size() + 1, std::max<size_t>(1, misses / kRowsPerJob)));
+  std::vector<uint32_t> order;  // row indices, grouped by job
+  std::vector<uint32_t> first(static_cast<size_t>(jobs) + 1, 0);
+  if (jobs > 1) {
+    std::vector<uint8_t> owner(total);
+    for (size_t k = 0; k < total; ++k) {
+      const int ti = static_cast<int>(k % static_cast<size_t>(n_tab));
+      const int64_t r = rows[k];
+      const uint64_t tag = static_cast<uint64_t>(ti) * static_cast<uint64_t>(rows_) + static_cast<uint64_t>(r < 0 ? 0 : r);
+      owner[k] = static_cast<uint8_t>(line_of(tag) % static_cast<size_t>(jobs));
+      ++first[owner[k] + 1u];
+    }
+    for (int j = 0; j < jobs; ++j) first[static_cast<size_t>(j) + 1] += first[static_cast<size_t>(j)];
+    order.resize(total);
+    std::vector<uint32_t> at(first.begin(), first.end() - 1);
+    for (size_t k = 0; k < total; ++k) order[at[owner[k]]++] = static_cast<uint32_t>(k);
+  }
+  auto job = [&](int j) {
+    const size_t a = jobs > 1 ? first[static_cast<size_t>(j)] : 0, b = jobs > 1 ? first[static_cast<size_t>(j) + 1] : total;
+    auto index = [&](size_t q) { return jobs > 1 ? static_cast<size_t>(order[q]) : q; };
+    // Advise the kernel of every row the cache will not serve: with the pages asked for together, a cold disk reads
+    // them in one batch rather than one fault at a time. Rows the cache holds (a decode's frequent n-grams) cost no
+    // syscall, and a lone row gains nothing from it.
+    if (misses > 1)
+      for (size_t q = a; q < b; ++q) {
+        const size_t k = index(q);
+        const int ti = static_cast<int>(k % static_cast<size_t>(n_tab));
+        if (rows[k] >= 0 && !cached(ti, rows[k])) advise(ti, rows[k]);
       }
-  auto token_rows = [&](int i, bool use_cache) {
-    for (int ti = 0; ti < n_tab; ++ti) {
-      uint16_t* dst = out + (static_cast<size_t>(i) * n_tab + ti) * value_dim_;
-      const int64_t r = rows[static_cast<size_t>(i) * n_tab + ti];
-      if (r < 0) std::memset(dst, 0, static_cast<size_t>(value_dim_) * 2);
-      else decode_row(ti, r, dst, use_cache);
+    for (size_t q = a; q < b; ++q) {
+      const size_t k = index(q);
+      uint16_t* dst = out + k * static_cast<size_t>(value_dim_);
+      if (rows[k] < 0) std::memset(dst, 0, static_cast<size_t>(value_dim_) * 2);
+      else decode_row(static_cast<int>(k % static_cast<size_t>(n_tab)), rows[k], dst);
     }
   };
-  // A decode step's handful of tokens decodes on the calling thread (a thread hand-off costs more than its rows);
-  // a prefill step's rows split over the workers in chunks of tokens.
-  if (count <= kChunk) {
-    for (int i = 0; i < count; ++i) token_rows(i, true);
-  } else {
-    const int chunks = (count + kChunk - 1) / kChunk;
-    run_parallel(chunks, [&](int c) {
-      const int a = c * kChunk, b = std::min(count, a + kChunk);
-      for (int i = a; i < b; ++i) token_rows(i, false);
-    });
-  }
+  run_parallel(jobs, job);
   nanos_.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - t0).count()),
                    std::memory_order_relaxed);
 }

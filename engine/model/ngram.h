@@ -4,7 +4,8 @@
 // GPU: the file is memory-mapped read-only, the CPU decodes exactly the rows a step needs, and only the decoded values
 // (16 rows of 64, 2 KB of bf16 per token) cross to the device. What makes that fast on a cold disk is asking for every
 // row of a step at once: the gather first advises the kernel of all its pages (one batch of reads in flight instead of
-// one fault at a time), large gathers split over a few threads, and a small cache keeps the rows decode keeps reading.
+// one fault at a time), a step with many rows to read splits them over a few threads, and a small cache keeps the rows
+// decode keeps reading.
 #pragma once
 
 #include <atomic>
@@ -68,7 +69,7 @@ class NgramMemory {
   };
   // The row of table `ti` for one token, or -1 when the token has too little history for the table's order.
   int64_t row_of(int ti, const Context& c) const;
-  void decode_row(int ti, int64_t row, uint16_t* out, bool use_cache);
+  void decode_row(int ti, int64_t row, uint16_t* out);
   bool cached(int ti, int64_t row) const;
   static size_t line_of(uint64_t tag);
   void advise(int ti, int64_t row) const;
@@ -86,7 +87,7 @@ class NgramMemory {
   std::vector<uint64_t> tags_;
   std::vector<uint16_t> lines_;
 
-  // The gather's threads, for steps with many rows (prefill).
+  // The gather's threads, for steps with many rows to read.
   std::vector<std::thread> workers_;
   std::mutex mu_;
   std::condition_variable work_cv_, done_cv_;

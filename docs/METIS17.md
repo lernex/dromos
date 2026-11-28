@@ -233,8 +233,13 @@ buffer reaches the device, where `ngram_memory.w_k` and `w_v` project it.
   SSD sees one batch of reads in flight rather than one fault at a time. On Linux the advice is `MADV_WILLNEED`, which
   queues the reads and returns. macOS serves `MADV_WILLNEED` by reading the range inside the call, one page after
   another, so there the advice is `fcntl(F_RDADVISE)` on a descriptor of the file, which queues the reads into the
-  same unified buffer cache the mapping reads. Prefill gathers of more than 16 tokens split over up to 8 threads. A
-  65,536-row direct-mapped cache keeps the decoded rows that decode keeps reading.
+  same unified buffer cache the mapping reads. A 65,536-row direct-mapped cache keeps the decoded rows that decode
+  keeps reading.
+- **Threads.** A step with 64 or more rows to read (four tokens' worth) splits them over up to 8 threads besides the
+  caller, by cache line: a thread owns the lines its rows fall in, so every gather, decode or prefill, reads and fills
+  the cache without a lock, and each thread advises the kernel of its rows before it decodes any. Until 0.2.0 a step
+  of more than 16 tokens took a prefill path instead: every row's advice on the calling thread first, then the decode
+  in chunks of 16 tokens past the cache.
 - **Read-ahead.** While the device runs a prompt's step, the engine hands the model the prompt's next chunk
   (`Model::read_ahead`), and a thread of the n-gram memory advises the kernel of that chunk's pages, so a long cold
   prompt reads its rows behind the step before instead of in front of its own. Decode has nothing to read ahead: the
@@ -253,6 +258,17 @@ server (Patriot P400L NVMe, DRAM-less), with random token ids, which is the wors
 Warm, the gather costs less than the layers it hides behind (a decode step at one stream is about 3.8 ms; layers 0
 and 1 take about 0.25 ms). Cold, a decode token can wait on the disk, and a long cold prefill is bounded by the
 drive's random reads.
+
+A decode step of many streams gathers one token of each. Warm, on the same server, over the prompts' text (`dromos
+ngram MODEL_DIR prompts.json`), mean per step:
+
+| streams | 8 | 16 | 24 | 32 | 64 |
+|---|---|---|---|---|---|
+| before 0.2.0 | 83 us | 174 us | 396 us | 547 us | 864 us |
+| split by cache line (0.2.0) | 53 us | 82 us | 114 us | 156 us | 292 us |
+
+Layers 0 and 1 take about 0.9 ms at 24 streams, so the gather stays behind them; in Metis-1.7 FP8's decode at 24
+streams it went from 0.53 ms to 0.19 ms (p50). A 512-token prefill gather went from 5.5 ms to 0.55 ms warm.
 
 On a 16 GB M5 MacBook Air (internal SSD, 16 KB pages), where the weights leave the tables little page cache, so most
 rows are read cold, the same measurement before and after the read advice moved to `F_RDADVISE`:

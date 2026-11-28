@@ -125,16 +125,19 @@ TEST_CASE("the n-gram gather decodes the rows the hash names, with or without re
   const Tables t = write_folder(dir, s, 5000);
   const int tables = s.ngram_tables();
 
-  for (const int count : {1, 12, 600}) {  // a decode step, a small batch, a prefill step split over the workers
+  // a decode step, a small batch, decode steps of 24 and 64 streams and a prefill step, the last three split over the
+  // workers by cache line
+  for (const int count : {1, 12, 24, 64, 600}) {
     lx::NgramMemory plain(dir, s);
     REQUIRE(plain.width() == tables * kDim);
     const auto ctx = contexts(plain, count);
     std::vector<uint16_t> a(static_cast<size_t>(count) * plain.width());
     plain.gather(ctx.data(), count, a.data());
-    int checked = 0;
+    int checked = 0, present = 0;
     for (int i = 0; i < count; ++i)
       for (int ti = 0; ti < tables; ++ti) {
         const int64_t r = row_of(s, ti, ctx[static_cast<size_t>(i)]);
+        present += r >= 0;
         for (int j = 0; j < kDim; ++j) {
           const uint16_t got = a[(static_cast<size_t>(i) * tables + ti) * kDim + j];
           const uint16_t want = r < 0 ? 0 : expected(t, ti, r, j);
@@ -144,11 +147,31 @@ TEST_CASE("the n-gram gather decodes the rows the hash names, with or without re
       }
     CHECK(checked == count * tables * kDim);
 
+    // the same step again on the same reader: the cache serves its rows (a token with too short a history has none),
+    // with the same values
+    const uint64_t cached = plain.stats().cached;
+    std::vector<uint16_t> again(a.size());
+    plain.gather(ctx.data(), count, again.data());
+    CHECK((plain.stats().cached > cached) == (present > 0));
+    CHECK(std::memcmp(a.data(), again.data(), 2 * a.size()) == 0);
+
     lx::NgramMemory ahead(dir, s);
     ahead.read_ahead(ctx.data(), count);
     std::vector<uint16_t> b(a.size());
     ahead.gather(ctx.data(), count, b.data());
     CHECK(std::memcmp(a.data(), b.data(), 2 * a.size()) == 0);
+  }
+
+  {  // one context in every token of a step: rows that share their cache lines, on one job each, in step order
+    lx::NgramMemory mem(dir, s);
+    const auto ctx = contexts(mem, 8);
+    std::vector<lx::NgramMemory::Context> same(64, ctx[7]);
+    std::vector<uint16_t> one(static_cast<size_t>(mem.width())), all(same.size() * mem.width());
+    mem.gather(&ctx[7], 1, one.data());
+    lx::NgramMemory fresh(dir, s);
+    fresh.gather(same.data(), static_cast<int>(same.size()), all.data());
+    for (size_t i = 0; i < same.size(); ++i)
+      if (std::memcmp(all.data() + i * mem.width(), one.data(), 2 * one.size()) != 0) FAIL_CHECK("token " << i);
   }
 
   {  // torn down with read-ahead waiting

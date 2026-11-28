@@ -9,7 +9,8 @@
 //   warm RAM    every page in the page cache, the decoded-row cache empty (a fresh table reader)
 //   row cache   the same tokens again on the same reader
 // each as a decode step (one token at a time: the latency that adds to a token unless the device hides it behind the
-// layers before the first injection) and as a prefill step (512 tokens in one gather: its throughput). Where the page
+// layers before the first injection; warm, also one token of each of 8 to 64 streams, as a batched step reads them)
+// and as a prefill step (512 tokens in one gather: its throughput). Where the page
 // cache can be dropped, a last pass reads each prefill step ahead (NgramMemory::read_ahead) 250 ms before its gather,
 // standing in for the device's work on the step before, which serving reads ahead behind (a 512-token prefill step is
 // about 1 s on an M5 and 0.1 s on the RTX 5070 Ti).
@@ -100,6 +101,18 @@ Timing decode_pass(lx::NgramMemory& mem, const std::vector<lx::NgramMemory::Cont
   return summarize(us);
 }
 
+// One token of each of `streams` sequences a gather, as a batched decode step reads them: microseconds per step.
+Timing step_pass(lx::NgramMemory& mem, const std::vector<lx::NgramMemory::Context>& ctx, size_t streams,
+                 std::vector<uint16_t>& out) {
+  std::vector<double> us;
+  for (size_t at = 0; at + streams <= ctx.size(); at += streams) {
+    const auto t0 = Clock::now();
+    mem.gather(ctx.data() + at, static_cast<int>(streams), out.data());
+    us.push_back(us_since(t0));
+  }
+  return summarize(us);
+}
+
 // 512 tokens a gather, as a prefill step reads them: microseconds per step.
 Timing prefill_pass(lx::NgramMemory& mem, const std::vector<lx::NgramMemory::Context>& ctx, std::vector<uint16_t>& out) {
   std::vector<double> us;
@@ -161,6 +174,13 @@ int cmd_ngram(int argc, char** argv) {
     const Timing warm_p = prefill_pass(*mem, rest, out);
     // the row cache: the same tokens again on the same reader
     const Timing hit_d = decode_pass(*mem, rest, out);
+    // batched decode steps, warm, each on a fresh reader
+    const size_t widths[] = {8, 16, 24, 32, 64};
+    Timing step_d[5];
+    for (int w = 0; w < 5; ++w) {
+      mem = std::make_unique<lx::NgramMemory>(dir, config.m17);
+      step_d[w] = step_pass(*mem, half, widths[w], out);
+    }
     // cold again, each prefill step read ahead first
     Timing ahead_p;
     if (can_evict) {
@@ -187,6 +207,9 @@ int cmd_ngram(int argc, char** argv) {
     std::printf("warm RAM (page cache, no decoded rows)\n");
     std::printf("  decode   one token: p50 %8.1f us   p99 %8.1f us   mean %8.1f us\n", warm_d.p50, warm_d.p99, warm_d.mean);
     std::printf("  prefill  512 tokens: p50 %8.1f us   (%.2f us a token)\n", warm_p.p50, warm_p.p50 / 512);
+    for (int w = 0; w < 5; ++w)
+      std::printf("  decode   %2zu streams: p50 %8.1f us   p99 %8.1f us   mean %8.1f us\n", widths[w], step_d[w].p50,
+                  step_d[w].p99, step_d[w].mean);
     std::printf("row cache (the same tokens again)\n");
     std::printf("  decode   one token: p50 %8.1f us   p99 %8.1f us   mean %8.1f us\n", hit_d.p50, hit_d.p99, hit_d.mean);
     if (can_evict) {
