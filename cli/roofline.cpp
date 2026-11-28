@@ -177,14 +177,16 @@ void print_components(const DecodeTraffic& traffic, const char* title, int strea
 
   // Each layer's total over its passes, three to a line. Attention layers are the ones with an attention component.
   std::map<int, std::pair<double, bool>> layers;  // layer -> (bytes, attention)
+  bool mamba3 = false;                             // Metis-1.7's mixers are Mamba-3, 1.6's Mamba-2
   for (const TrafficItem& it : traffic.items) {
     if (it.layer < 0) continue;
     auto& entry = layers[it.layer];
     entry.first += traffic.item_bytes(it, 1);
     if (it.name.rfind("attention", 0) == 0) entry.second = true;
+    if (it.name.rfind("Mamba-3", 0) == 0) mamba3 = true;
   }
   if (!layers.empty()) {
-    std::printf("\n  layers, MB per token over their passes (A attention, M Mamba-2)\n   ");
+    std::printf("\n  layers, MB per token over their passes (A attention, M %s)\n   ", mamba3 ? "Mamba-3" : "Mamba-2");
     int column = 0;
     for (const auto& [layer, entry] : layers) {
       std::printf(" %2d %s %8.2f", layer, entry.second ? "A" : "M", entry.first / 1e6);
