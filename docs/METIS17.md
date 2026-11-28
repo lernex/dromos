@@ -250,8 +250,9 @@ server (Patriot P400L NVMe, DRAM-less), with random token ids, which is the wors
 | warm RAM (page cache) | 31 us / 33 us / 51 us | 15 us |
 | decoded-row cache | 17 us / 17 us / 19 us | |
 
-Warm, the gather costs less than the layers it hides behind (a decode step is about 6 ms; layers 0 and 1 take about
-0.25 ms). Cold, a decode token can wait on the disk, and a long cold prefill is bounded by the drive's random reads.
+Warm, the gather costs less than the layers it hides behind (a decode step at one stream is about 3.8 ms; layers 0
+and 1 take about 0.25 ms). Cold, a decode token can wait on the disk, and a long cold prefill is bounded by the
+drive's random reads.
 
 On a 16 GB M5 MacBook Air (internal SSD, 16 KB pages), where the weights leave the tables little page cache, so most
 rows are read cold, the same measurement before and after the read advice moved to `F_RDADVISE`:
