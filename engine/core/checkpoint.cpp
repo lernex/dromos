@@ -237,6 +237,7 @@ struct Nvfp4Checkpoint {
 constexpr Nvfp4Checkpoint kNvfp4[] = {
     {"praxis", "Lernex/Metis-1.6-Praxis-NVFP4"},
     {"logos", "Lernex/Metis-1.6-Logos-NVFP4"},
+    {"metis-1.7", "Lernex/Metis-1.7-Logos-Preview-NVFP4"},
 };
 
 std::string nvfp4_repo(const MetisConfig& config) {
