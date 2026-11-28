@@ -48,7 +48,9 @@ int cmd_prefill(int argc, char** argv) {
                                  std::to_string(config.vocab_size) + ": they were tokenized for another model");
     // The prompt goes through in steps as the engine's plan takes it: steps of 512 tokens on Metis-1.7 (its plan's
     // step, which pass 0's saved streams size), and of at most 2048 on Metis-1.6, the largest step its plan gives
-    // (kMaxStepTokens, runtime/plan.cpp). LX_PREFILL_CHUNK sets another.
+    // (kMaxStepTokens, runtime/plan.cpp). A larger step runs, and is slower: on the RTX 5070 Ti, Logos read 4,096
+    // tokens 0.5 to 0.9% faster in two steps of 2,048 than in one, and 8,192 tokens 0.4 to 0.6% faster than in steps
+    // of 4,096 (NVFP4 and FP8, the best of interleaved rounds). LX_PREFILL_CHUNK sets another.
     int chunk = config.metis17 ? 512 : 2048;
     if (const char* e = std::getenv("LX_PREFILL_CHUNK"); e && *e) chunk = std::max(1, std::atoi(e));
     chunk = std::min(chunk, T);

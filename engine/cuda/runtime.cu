@@ -6,10 +6,31 @@
 #include "cuda/kernels.h"
 #include "platform/posix.h"
 
+#include <array>
+#include <mutex>
+
 namespace {
 
 int status(cudaError_t e) { return static_cast<int>(e); }
 cudaStream_t as_stream(void* s) { return static_cast<cudaStream_t>(s); }
+
+// The stream lx_rt_alloc zeroes a new allocation on, one per device, made on first use. A plain cudaMemset runs on
+// the legacy default stream, which the engine's streams (non-blocking, lx_rt_stream_create) never wait for: an
+// allocation handed out with its memset still queued there, behind the memsets of larger buffers allocated before it,
+// could be zeroed after a stream had already written it. Logos's 4,096-token prefill step lost its metadata that way
+// (its sequence offsets read 0, and the last-row gather read row -1), and a prefix snapshot could lose its copy.
+constexpr int kMaxDevices = 16;
+cudaStream_t zero_stream() {
+  int device = 0;
+  if (cudaGetDevice(&device) != cudaSuccess || device < 0 || device >= kMaxDevices) return nullptr;
+  static std::array<std::once_flag, kMaxDevices> once;
+  static std::array<cudaStream_t, kMaxDevices> streams{};
+  std::call_once(once[static_cast<size_t>(device)], [device] {
+    cudaStream_t s = nullptr;
+    if (cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking) == cudaSuccess) streams[static_cast<size_t>(device)] = s;
+  });
+  return streams[static_cast<size_t>(device)];
+}
 
 }  // namespace
 
@@ -27,11 +48,25 @@ int lx_rt_device_count(void) {
 
 int lx_rt_set_device(int ordinal) { return status(cudaSetDevice(ordinal)); }
 
+// Zeroed before it is returned: the memset has finished, so any stream may use the memory at once (zero_stream).
 int lx_rt_alloc(void** ptr, int64_t bytes) {
   *ptr = nullptr;
   if (bytes <= 0) return 0;
-  if (cudaError_t e = cudaMalloc(ptr, static_cast<size_t>(bytes)); e != cudaSuccess) return status(e);
-  return status(cudaMemset(*ptr, 0, static_cast<size_t>(bytes)));
+  void* p = nullptr;
+  if (cudaError_t e = cudaMalloc(&p, static_cast<size_t>(bytes)); e != cudaSuccess) return status(e);
+  const cudaStream_t z = zero_stream();
+  cudaError_t e = z ? cudaMemsetAsync(p, 0, static_cast<size_t>(bytes), z) : cudaErrorNotReady;
+  if (e == cudaSuccess) e = cudaStreamSynchronize(z);
+  if (!z) {  // no stream of its own: the legacy stream, and the whole device waited for
+    e = cudaMemset(p, 0, static_cast<size_t>(bytes));
+    if (e == cudaSuccess) e = cudaDeviceSynchronize();
+  }
+  if (e != cudaSuccess) {
+    cudaFree(p);
+    return status(e);
+  }
+  *ptr = p;
+  return 0;
 }
 
 int lx_rt_free(void* ptr) { return status(cudaFree(ptr)); }

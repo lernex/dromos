@@ -501,7 +501,7 @@ typedef enum { LX_COPY_H2D = 0, LX_COPY_D2H = 1, LX_COPY_D2D = 2, LX_COPY_DEFAUL
 LX_API int lx_rt_backend(void);
 LX_API int lx_rt_device_count(void);
 LX_API int lx_rt_set_device(int ordinal);
-LX_API int lx_rt_alloc(void** ptr, int64_t bytes);  // zeroed
+LX_API int lx_rt_alloc(void** ptr, int64_t bytes);  // zeroed before it returns: any stream may use it at once
 LX_API int lx_rt_free(void* ptr);
 LX_API int lx_rt_host_alloc(void** ptr, int64_t bytes);  // pinned / page-locked host memory where it exists
 LX_API int lx_rt_host_free(void* ptr);
