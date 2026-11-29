@@ -35,8 +35,8 @@ def main():
             info.compress_type = zipfile.ZIP_DEFLATED
             info.external_attr = 0o644 << 16
             info.create_system = 0  # MS-DOS: no Unix modes for an archive Windows unpacks
-            info.compress_level = 9  # Python 3.13 and later
-            info._compresslevel = 9  # earlier
+            # ZipInfo has __slots__: the level's slot is compress_level from Python 3.13, _compresslevel before.
+            setattr(info, "compress_level" if hasattr(info, "compress_level") else "_compresslevel", 9)
             info.file_size = os.path.getsize(path)  # decides Zip64 per entry, as zip -9 would
             with open(path, "rb") as f, z.open(info, "w") as dst:
                 while True:

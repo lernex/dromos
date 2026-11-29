@@ -112,7 +112,7 @@ jobs:
   darwin-arm64:
     needs: already-released
     if: needs.already-released.outputs.exists != 'true'
-    runs-on: macos-15
+    runs-on: macos-26  # the Metal 4 SDK: MTLLanguageVersion4_0 and MTLGPUFamilyMetal4 (neural accelerator path)
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
