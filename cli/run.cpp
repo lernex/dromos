@@ -1,5 +1,7 @@
-// dromos run MODEL [--think on|off] [--context N] [--weights bf16|int8|fp8|nvfp4|bf16x] [--no-bf16x]
+// dromos run MODEL [--think on|off] [--context N] [--image PATH]... [--weights bf16|int8|fp8|nvfp4|bf16x] [--no-bf16x]
 //
+// --image attaches an image file to the first message, and /image PATH to the next one (Metis-1.7: PNG, JPEG, WEBP,
+// GIF, BMP; docs/METIS17.md, "Images").
 // The weights run in the format the file stores unless --weights names another (runtime/plan.h); a model larger
 // than the GPU runs with its routed experts offloaded.
 //
@@ -19,8 +21,13 @@
 #include <thread>
 #include <vector>
 
+#include <fstream>
+#include <iterator>
+
 #include "cli/common.h"
 #include "core/update.h"
+#include "model/image.h"
+#include "server/images.h"
 #include "platform/platform.h"
 #include "runtime/engine.h"
 #include "text/tokenizer.h"
@@ -152,8 +159,14 @@ class Chat {
   // Returns true to leave the chat.
   bool command(const std::string& text) {
     if (text == "/quit" || text == "/exit") return true;
+    if (text.rfind("/image ", 0) == 0) {
+      attach(text.substr(7));
+      return false;
+    }
     if (text == "/clear") {
       history_.clear();
+      images_.clear();
+      pending_.clear();
       std::printf("%s", color_ ? "\x1b[2mStarted a new conversation.\x1b[0m\n" : "Started a new conversation.\n");
       return false;
     }
@@ -171,6 +184,7 @@ class Chat {
       std::printf(
           "  /think on|off   show or hide the model's reasoning\n"
           "  /expand         read the last reply's reasoning again\n"
+          "  /image PATH     attach an image to your next message\n"
           "  /clear          start a new conversation\n"
           "  /quit           leave (Ctrl-D also works)\n"
           "  end a line with \\ to continue it, or type \"\"\" to write several lines\n");
@@ -181,7 +195,21 @@ class Chat {
   }
 
   void reply(const std::string& text) {
-    history_.push_back(lx::text::Message{"user", text, "", {}, "", ""});
+    // The message's images first, then its text, stripped as post-training laid out a message with images.
+    std::string content = text;
+    const size_t images_before = images_.size();
+    const auto undo = [&] {  // the message is not kept: the conversation stays as it was before it
+      history_.pop_back();
+      images_.resize(images_before);
+    };
+    if (!pending_.empty()) {
+      content.clear();
+      for (size_t i = 0; i < pending_.size(); ++i) content += lx::server::kImageMarker;
+      content += lx::server::strip_whitespace(text);
+      images_.insert(images_.end(), pending_.begin(), pending_.end());
+      pending_.clear();
+    }
+    history_.push_back(lx::text::Message{"user", content, "", {}, "", ""});
     lx::text::ChatOptions options;
     options.model_dir = model_.dir.string();
     options.thinking = thinking_;
@@ -189,16 +217,33 @@ class Chat {
 
     runtime::GenerateRequest req;
     req.prompt = engine_.tokenizer()->encode(rendered, true);
+    if (engine_.images()) {
+      try {
+        lx::server::widen_image_pads(req.prompt, engine_.image_token(), images_);
+      } catch (const std::invalid_argument& e) {
+        std::printf("%s\n", e.what());
+        undo();
+        return;
+      }
+      req.images = images_;
+    }
     req.max_tokens = 1 << 20;  // as much as the context allows
     req.thinking = thinking_;
     req.sampling = cli::recommended_sampling(model_, thinking_);
     req.sampling.seed = static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
-    Turn turn = run_request(std::move(req));
+    Turn turn;
+    try {
+      turn = run_request(std::move(req));
+    } catch (const std::invalid_argument& e) {  // a request the engine refuses, such as one past the context
+      std::printf("%s\n", e.what());
+      undo();
+      return;
+    }
     last_ = turn;
 
     if (turn.reason == runtime::FinishReason::Error) {
       std::printf("\n%s\n", turn.error.c_str());
-      history_.pop_back();
+      undo();
       return;
     }
     history_.push_back(lx::text::Message{"assistant", turn.content, turn.reasoning, {}, "", ""});
@@ -294,6 +339,33 @@ class Chat {
   int width_;
   std::vector<lx::text::Message> history_;
   Turn last_;
+  std::vector<std::shared_ptr<const lx::vision::Image>> images_;   // the conversation's, in order
+  std::vector<std::shared_ptr<const lx::vision::Image>> pending_;  // for the next message
+
+ public:
+  // Reads an image for the next message; says why when it cannot.
+  bool attach(const std::string& path) {
+    if (!engine_.images()) {
+      std::printf("This model takes no images here: %s\n", engine_.images_note().c_str());
+      return false;
+    }
+    std::ifstream f(path, std::ios::binary);
+    if (!f) {
+      std::printf("Cannot read %s\n", path.c_str());
+      return false;
+    }
+    const std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(f)), {});
+    try {
+      pending_.push_back(lx::vision::prepare(bytes.data(), bytes.size()));
+    } catch (const std::invalid_argument& e) {
+      std::printf("%s: %s\n", path.c_str(), e.what());
+      return false;
+    }
+    const auto& im = *pending_.back();
+    std::printf("%s%s: %dx%d, %d tokens, for your next message%s\n", color_ ? "\x1b[2m" : "", path.c_str(), im.width,
+                im.height, im.tokens, color_ ? "\x1b[0m" : "");
+    return true;
+  }
 };
 
 }  // namespace
@@ -307,6 +379,7 @@ int cmd_run(int argc, char** argv) {
   bool speculate = true;
   double memory_fraction = 0.92;
   cli::FormatFlags format;
+  std::vector<std::string> image_paths;
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
     auto value = [&]() -> std::string {
@@ -314,6 +387,10 @@ int cmd_run(int argc, char** argv) {
       return argv[++i];
     };
     if (cli::parse_format_flag(argc, argv, i, format)) continue;
+    if (a == "--image") {
+      image_paths.push_back(value());
+      continue;
+    }
     if (a == "--think") {
       const std::string v = value();
       if (v != "on" && v != "off") throw std::runtime_error("--think takes on or off");
@@ -326,7 +403,8 @@ int cmd_run(int argc, char** argv) {
     else throw std::runtime_error("unknown option " + a);
   }
   if (name.empty()) {
-    std::fprintf(stderr, "usage: dromos run MODEL [--think on|off] [--context N] [--no-spec] %s\n", cli::kFormatUsage);
+    std::fprintf(stderr, "usage: dromos run MODEL [--think on|off] [--context N] [--image PATH]... [--no-spec] %s\n",
+                 cli::kFormatUsage);
     return 2;
   }
 
@@ -349,6 +427,8 @@ int cmd_run(int argc, char** argv) {
   std::signal(SIGPIPE, SIG_IGN);
 #endif
   Chat chat(engine, model, thinking);
+  for (const std::string& path : image_paths)
+    if (!chat.attach(path)) return 1;
   chat.run();
   return 0;
 }

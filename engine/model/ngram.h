@@ -38,6 +38,8 @@ class NgramMemory {
   };
 
   uint32_t canonical(int32_t token) const;
+  // The id an image's token reads as: an n-gram whose window holds one has no row (its values are zeros), as in training.
+  static constexpr uint32_t kMasked = 0xFFFFFFFFu;
   int history() const noexcept { return history_; }
   int width() const noexcept { return width_; }  // values per token: tables * value_dim
 
@@ -67,7 +69,8 @@ class NgramMemory {
     const uint8_t* trits = nullptr;
     const uint16_t* scales = nullptr;
   };
-  // The row of table `ti` for one token, or -1 when the token has too little history for the table's order.
+  // The row of table `ti` for one token, or -1 when the token has too little history for the table's order or its
+  // window holds an image token (kMasked).
   int64_t row_of(int ti, const Context& c) const;
   void decode_row(int ti, int64_t row, uint16_t* out);
   bool cached(int ti, int64_t row) const;

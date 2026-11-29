@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 """A small Metis-1.7 folder cut from a full one, for checking a backend against another on real weights.
 
-    tools/m17_truncate.py SRC_DIR OUT_DIR [--layers 8] [--experts 64] [--vocab 32768] [--ngram-rows 4095]
+    tools/m17_truncate.py SRC_DIR OUT_DIR [--layers 8] [--experts 64] [--vocab 32768] [--ngram-rows 4095] [--vision]
 
 Keeps the first `layers` layers (8 covers every kind: Mamba-3, HCA at 3, CSA at 7, and both n-gram sites), the first
 `experts` routed experts of each layer (the routers keep their null row), the first `vocab` rows of the gather table
 and the head, and the first `ngram-rows` rows of every n-gram table (the hash then runs modulo that many rows). Every
 tensor keeps its stored format, so an NVFP4 or FP8 folder gives a small NVFP4 or FP8 folder. The result is a
 different model from the full one (fewer layers and experts), so it is only for comparing backends with each other.
+With --vision the vision tower and projector (vision_tower.*, vision_projector.*) are kept whole, for checking image
+prompts; without it they are left out.
 
 Standard library only: tensors are sliced as raw bytes along their first dimension.
 """
@@ -91,6 +93,7 @@ def main():
     ap.add_argument("--experts", type=int, default=64)
     ap.add_argument("--vocab", type=int, default=32768)
     ap.add_argument("--ngram-rows", type=int, default=4095)
+    ap.add_argument("--vision", action="store_true", help="keep the vision tower and projector")
     a = ap.parse_args()
 
     config = json.load(open(os.path.join(a.src, "config.json")))
@@ -112,7 +115,7 @@ def main():
     src = Source(a.src)
     out = {}
     for name in sorted(src.tensors):
-        if name.startswith(SKIP):
+        if name.startswith(SKIP) and not (a.vision and name.startswith("vision_")):
             continue
         layer = layer_of(name)
         if layer is not None and layer >= L:

@@ -28,6 +28,14 @@ struct StepBatch {
   std::vector<int32_t> tokens;      // [T]
   std::vector<int32_t> cu_seqlens;  // [n_seq + 1], token offsets, starting at 0
   std::vector<int32_t> slots;       // [n_seq]
+  // Rows whose input is an image's embeddings rather than their token's (Metis-1.7's <|image_pad|> runs, model/vision.h):
+  // step tokens [at, at + count) take embeds, bf16 [count, hidden] in device memory that stays valid until the step's
+  // work has run. Empty for text.
+  struct ImageRows {
+    int at = 0, count = 0;
+    const void* embeds = nullptr;
+  };
+  std::vector<ImageRows> images;
 };
 
 class Model {
@@ -77,6 +85,13 @@ class Model {
   virtual void set_expert_census(bool on) = 0;
 
   virtual int vocab_size() const = 0;
+
+  // Turns on image input: steps may then carry image rows (StepBatch::images), whose token is `pad_token`. Returns false
+  // when the model has no use for images (no vision routing in its checkpoint), and then changes nothing.
+  virtual bool enable_images(int pad_token) {
+    (void)pad_token;
+    return false;
+  }
 
   // Lines for the plan and doctor about where the model keeps what is not on the device (Metis-1.7's n-gram tables),
   // empty when everything is.

@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "core/config.h"
+#include "model/image.h"
 #include "model/traffic.h"
 #include "runtime/plan.h"
 #include "runtime/json_grammar.h"
@@ -66,6 +67,10 @@ struct GenerateRequest {
   // that shares nothing and finds no slot free takes its slot (it only saves a later request time, so it never makes
   // a request that answers wait). One for a prefix already read, or already being read, ends at once.
   bool prefill_only = false;
+  // The prompt's images, in order (model/image.h, prepare). Each takes the next run of images[i]->tokens
+  // <|image_pad|> ids in the prompt, which must hold exactly as many as the images take. Needs an engine with
+  // images on (Engine::images).
+  std::vector<std::shared_ptr<const lx::vision::Image>> images;
 };
 
 // What one generated token brings to the caller. Text is what is now safe to show: the
@@ -194,6 +199,11 @@ class Engine {
   lx::DecodeTraffic decode_traffic(int context) const;
   // The routing census behind the measured experts (metis.h): decode steps count their routed experts while it is on.
   void set_expert_census(bool on);
+  // Whether requests may carry images (a vision tower loaded, the plan's room for it), and the token that stands for
+  // an image's embeddings in a prompt (-1 when images are off). images_note says why they are off.
+  bool images() const;
+  int image_token() const;
+  const std::string& images_note() const;
 
   // Queues a request. Throws std::invalid_argument for a request the engine cannot run (empty
   // prompt, a prompt longer than the context, out-of-range sampling values) and std::runtime_error

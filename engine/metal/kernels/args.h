@@ -717,3 +717,26 @@ struct M17EngramArgs {
   int ld_kv, T, D, h_bf16;
   float eps;
 };
+
+// ---- the vision tower (vision.metal, nax/vision.metal) ---------------------------------------------
+struct LayerNormArgs {
+  LX_CPTR(void) x;
+  LX_CPTR(ushort) w;
+  LX_CPTR(ushort) b;
+  LX_PTR(void) y;
+  int dim;
+  float eps;
+  int rows;  // the per-simdgroup form reads it (layernorm_rows)
+};
+struct GeluArgs {
+  LX_CPTR(void) x;
+  LX_PTR(void) y;
+  int ld_x, ld_y, rows, cols, approximate;
+};
+struct VisionAttnArgs {
+  LX_CPTR(ushort) qkv;
+  LX_CPTR(int) cu;
+  LX_PTR(ushort) out;
+  int ld_qkv, n_tiles, H, Dh;
+  float scale;
+};

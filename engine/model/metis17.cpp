@@ -171,6 +171,7 @@ struct Metis17Model::Impl {
     Proj latent_down, latent_up, shared_gu, shared_down, router[2];
     const void* latent_norm = nullptr;
     const float* sel_bias[2] = {nullptr, nullptr};
+    const float* vis_bias[2] = {nullptr, nullptr};  // an image token's selection bias in place of sel_bias, when stored
     float null_bias = 0.0f;  // pass 1's
     lx_weight gate_up{}, down{};
     const void *gate_up_x16 = nullptr, *down_x16 = nullptr;
@@ -209,6 +210,13 @@ struct Metis17Model::Impl {
 
   // ---- the n-gram memory -------------------------------------------------------------------
   std::unique_ptr<NgramMemory> ngram;
+  // ---- images: the token whose rows take an image's embeddings, and the step's image rows -----------------------
+  int image_pad = -1;
+  std::vector<StepBatch::ImageRows> image_rows;
+  // A token's id as the n-gram keys read it: an image's token masks every n-gram it is part of (NgramMemory::kMasked).
+  uint32_t canon(int32_t token) const {
+    return token == image_pad ? NgramMemory::kMasked : ngram->canonical(token);
+  }
   uint16_t* h_rows = nullptr;  // pinned [max_tokens, width] bf16
   void* d_rows = nullptr;      // device copy
   void* rows_copied = nullptr;
@@ -875,6 +883,11 @@ Metis17Model::Metis17Model(const std::string& dir, const MetisConfig& c, const M
     layer.shared_down = make_proj(m, weights, moe + "shared_expert.down", D, Ish);
     layer.router[0] = bf16_proj(m, weights, moe + "router.weight", E + 1, D);
     layer.sel_bias[0] = f32_of(m, weights, moe + "selection_bias", {E});
+    // The image tokens' biases (checkpoints with a vision tower): used once enable_images turns images on.
+    if (weights.find(moe + "vision_selection_bias").data) {
+      layer.vis_bias[0] = f32_of(m, weights, moe + "vision_selection_bias", {E});
+      if (m.P > 1) layer.vis_bias[1] = f32_of(m, weights, moe + "pass_vision_selection_bias", {E});
+    }
     if (m.P > 1) {
       layer.router[1] = bf16_proj(m, weights, moe + "pass_router.weight", E + 1, D);
       layer.sel_bias[1] = f32_of(m, weights, moe + "pass_selection_bias", {E});
@@ -1057,6 +1070,15 @@ Metis17Model::Arena Metis17Model::arena() const { return Arena{impl_->arena.size
 
 NgramMemory& Metis17Model::ngram() { return *impl_->ngram; }
 
+bool Metis17Model::enable_images(int pad_token) {
+  Impl& m = *impl_;
+  for (const Impl::Layer& layer : m.layers)
+    if (!layer.vis_bias[0] || (m.P > 1 && !layer.vis_bias[1])) return false;
+  if (pad_token < 0 || pad_token >= cfg_.vocab_size) return false;
+  m.image_pad = pad_token;
+  return true;
+}
+
 void Metis17Model::reset_slot(int slot) {
   slot_len_[static_cast<size_t>(slot)] = 0;
   history_[static_cast<size_t>(slot)].clear();
@@ -1123,9 +1145,9 @@ void Metis17Model::gather_ngram(const StepBatch& b, void* s) {
         const int idx = avail - c.n + j;  // index into before ++ step tokens
         c.ids[j] = idx < static_cast<int>(before.size())
                        ? before[static_cast<size_t>(idx)]
-                       : m.ngram->canonical(b.tokens[static_cast<size_t>(t0 + idx - static_cast<int>(before.size()))]);
+                       : m.canon(b.tokens[static_cast<size_t>(t0 + idx - static_cast<int>(before.size()))]);
       }
-      c.ids[c.n] = m.ngram->canonical(b.tokens[static_cast<size_t>(t)]);
+      c.ids[c.n] = m.canon(b.tokens[static_cast<size_t>(t)]);
     }
   }
   check(lx_rt_event_sync(m.rows_copied), "n-gram copy");
@@ -1144,8 +1166,8 @@ void Metis17Model::read_ahead(const std::vector<int32_t>& tokens, int from, int 
   for (int t = from; t < end; ++t) {
     NgramMemory::Context& c = ahead[static_cast<size_t>(t - from)];
     c.n = std::min(hist, t);
-    for (int j = 0; j < c.n; ++j) c.ids[j] = m.ngram->canonical(tokens[static_cast<size_t>(t - c.n + j)]);
-    c.ids[c.n] = m.ngram->canonical(tokens[static_cast<size_t>(t)]);
+    for (int j = 0; j < c.n; ++j) c.ids[j] = m.canon(tokens[static_cast<size_t>(t - c.n + j)]);
+    c.ids[c.n] = m.canon(tokens[static_cast<size_t>(t)]);
   }
   m.ngram->read_ahead(ahead.data(), static_cast<int>(ahead.size()));
 }
@@ -1157,6 +1179,17 @@ void Metis17Model::forward(const StepBatch& b, float* logits, bool all_rows, voi
   if (T == 0) return;
   if (T > m.max_tokens) throw std::runtime_error("step has more tokens than max_tokens");
   if (n_seq > m.max_slots || static_cast<int>(b.cu_seqlens.size()) != n_seq + 1) throw std::runtime_error("bad step batch");
+  if (!b.images.empty() && m.image_pad < 0) throw std::runtime_error("a step with image rows, and images are not on");
+  for (const StepBatch::ImageRows& r : b.images) {
+    if (r.count <= 0 || r.at < 0 || r.at + r.count > T || !r.embeds) throw std::runtime_error("bad image rows");
+    for (int t = r.at; t < r.at + r.count; ++t)
+      if (b.tokens[static_cast<size_t>(t)] != m.image_pad) throw std::runtime_error("image rows over a text token");
+  }
+  m.image_rows = b.images;
+  struct Clear {
+    std::vector<StepBatch::ImageRows>& rows;
+    ~Clear() { rows.clear(); }
+  } clear{m.image_rows};
   stage(b, s);
   // Part 1 (the layers before the first injection site) runs while the host decodes the n-gram rows.
   launch(T, n_seq, all_rows, logits, 1, s);
@@ -1168,7 +1201,7 @@ void Metis17Model::forward(const StepBatch& b, float* logits, bool all_rows, voi
     const int t0 = b.cu_seqlens[static_cast<size_t>(i)], t1 = b.cu_seqlens[static_cast<size_t>(i) + 1];
     slot_len_[slot] += t1 - t0;
     std::vector<uint32_t>& h = history_[slot];
-    for (int t = std::max(t0, t1 - hist); t < t1; ++t) h.push_back(m.ngram->canonical(b.tokens[static_cast<size_t>(t)]));
+    for (int t = std::max(t0, t1 - hist); t < t1; ++t) h.push_back(m.canon(b.tokens[static_cast<size_t>(t)]));
     if (static_cast<int>(h.size()) > hist) h.erase(h.begin(), h.end() - hist);
   }
 }
@@ -1176,7 +1209,8 @@ void Metis17Model::forward(const StepBatch& b, float* logits, bool all_rows, voi
 // Replays a captured graph of the part for decode shapes (one token per sequence), else runs it eagerly.
 void Metis17Model::launch(int T, int n_seq, bool all_rows, float* logits, int part, void* s) {
   Impl& m = *impl_;
-  const bool capturable = m.use_graphs && T == n_seq && !m.census && !(m.offload && T > kGemvRows);
+  const bool capturable =
+      m.use_graphs && T == n_seq && !m.census && !(m.offload && T > kGemvRows) && m.image_rows.empty();
   if (!capturable) {
     run(T, n_seq, all_rows, logits, part, s);
     return;
@@ -1322,6 +1356,16 @@ void attention_mixer(Impl& m, const Metis17Spec& x, const Impl::Mixer& mx, const
 // m.update here.
 void moe(Impl& m, const Impl::Layer& layer, int l, int pass, int T, bool decode, bool beside, bool deferred, void* s) {
   const int D = m.D, Lat = m.Lat, E = m.E;
+  // An image's rows route again with the image tokens' bias in place of the text's, over the same logits (the
+  // training's routing takes the bias per token); every other row keeps the routing it has.
+  auto route_images = [&](int slots, int width) {
+    for (const StepBatch::ImageRows& r : m.image_rows) {
+      const size_t at = static_cast<size_t>(r.at);
+      LX_CHECK(lx_m17_route(m.rlog + at * static_cast<size_t>(m.rlog_ld), m.rlog_ld, layer.vis_bias[pass],
+                            m.ids + at * static_cast<size_t>(width), m.rw + at * static_cast<size_t>(width), r.count, E,
+                            slots, m.K0, width, layer.null_bias, s));
+    }
+  };
   auto shared_up = [&](void* q) {
     linear(m, layer.shared_gu, m.h, LX_BF16, D, m.sgu, LX_F32, 2 * m.Ish, T, q);
     LX_CHECK(lx_silu_mul(m.sgu, 2 * m.Ish, m.sact, LX_BF16, T, m.Ish, q));
@@ -1336,6 +1380,7 @@ void moe(Impl& m, const Impl::Layer& layer, int l, int pass, int T, bool decode,
     linear(m, layer.router[pass], m.h, LX_BF16, D, m.rlog, LX_F32, m.rlog_ld, T, s);
     LX_CHECK(lx_m17_route(m.rlog, m.rlog_ld, layer.sel_bias[pass], m.ids, m.rw, T, E, slots, m.K0, width,
                           layer.null_bias, s));
+    route_images(slots, width);
     routed_experts(m, layer, l, T, width, decode, s);
     linear(m, layer.latent_up, m.routed, LX_F32, Lat, m.update, LX_F32, D, T, s);
     shared_up(s);
@@ -1369,6 +1414,7 @@ void moe(Impl& m, const Impl::Layer& layer, int l, int pass, int T, bool decode,
     LX_CHECK(lx_m17_route(m.rlog, m.rlog_ld, layer.sel_bias[pass], m.ids, m.rw, T, E, slots, m.K0, width,
                           layer.null_bias, s));
   }
+  route_images(slots, width);
   routed_experts(m, layer, l, T, width, decode, s);
   linear(m, layer.latent_up, m.routed, LX_F32, Lat, m.update, LX_F32, D, T, s);
   if (shared_side) join(s, m.shared_join);
@@ -1451,6 +1497,11 @@ void Metis17Model::run(int T, int n_seq, bool all_rows, float* logits, int part,
 
   if (part == 1) {
     LX_CHECK(lx_embed_streams(m.embed, m.d_tokens, m.zero_se, m.streams, T, kStreams, D, s));
+    // An image's rows start as copies of its embeddings in every stream, as a token's start as its embedding's.
+    for (const StepBatch::ImageRows& r : m.image_rows)
+      for (int k = 0; k < kStreams; ++k)
+        LX_CHECK(lx_copy2d(r.embeds, LX_BF16, D, m.streams + (static_cast<size_t>(r.at) * kStreams + k) * D, LX_F32,
+                           kStreams * D, r.count, D, s));
     for (int l = 0; l < m.split; ++l) layer_pass(0, l);
     return;
   }
@@ -1556,7 +1607,7 @@ void Metis17Model::restore_slot(int slot, const void* src, int length, const int
   std::vector<uint32_t>& h = history_.at(static_cast<size_t>(slot));
   h.clear();
   for (int t = std::max(0, length - m.ngram->history()); t < length; ++t)
-    h.push_back(m.ngram->canonical(tokens[static_cast<size_t>(t)]));
+    h.push_back(m.canon(tokens[static_cast<size_t>(t)]));
 }
 
 std::string Metis17Model::state_layout() const {

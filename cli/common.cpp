@@ -61,7 +61,7 @@ Model find_model(const std::string& name, bool download) {
   return Model{dir, name, ref.repo};
 }
 
-const char* const kFormatUsage = "[--weights bf16|int8|fp8|nvfp4|bf16x] [--no-bf16x] [--fast-math] [--batch-invariant]";
+const char* const kFormatUsage = "[--weights bf16|int8|fp8|nvfp4|bf16x] [--no-bf16x] [--fast-math] [--batch-invariant] [--no-vision]";
 
 bool parse_format_flag(int argc, char** argv, int& i, FormatFlags& flags) {
   const std::string a = argv[i];
@@ -75,6 +75,10 @@ bool parse_format_flag(int argc, char** argv, int& i, FormatFlags& flags) {
   }
   if (a == "--batch-invariant") {
     lx::platform::set_env("LX_BATCH_INVARIANT", "1");  // read by the GEMMs (cuda/common.cuh, batch_invariant)
+    return true;
+  }
+  if (a == "--no-vision") {
+    lx::platform::set_env("LX_NO_VISION", "1");  // read by the plan (PlanRequest::vision)
     return true;
   }
   if (a != "--weights") return false;

@@ -6,6 +6,7 @@
 #include <string>
 
 #include "runtime/engine.h"
+#include "server/images.h"
 
 namespace httplib {
 class Server;
@@ -19,6 +20,7 @@ struct ServerOptions {
   std::string model_name;   // the name clients use; requests naming another model are refused
   std::string model_dir;    // read for generation_config.json: the defaults for sampling
   int threads = 64;         // connections served at once
+  ImageLimits images;       // image_url parts of chat messages
 };
 
 class Server {

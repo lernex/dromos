@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "httplib.h"
+#include "server/images.h"
 #include "server/request_args.h"
 #include "nlohmann/json.hpp"
 #include "text/json.h"
@@ -178,20 +179,65 @@ json usage_json(int prompt, int completion, int cached = 0) {
           {"prompt_tokens_details", {{"cached_tokens", cached}}}};
 }
 
+// With images on, a message's own text may not hold the image tokens: they would read as an image's frame.
+thread_local bool g_refuse_image_tokens = false;
+void check_text(const std::string& text) {
+  if (!g_refuse_image_tokens) return;
+  for (const char* t : {"<|image_pad|>", "<|vision_start|>", "<|vision_end|>"})
+    if (text.find(t) != std::string::npos)
+      invalid(std::string("message text may not hold ") + t + ": images come as image_url parts", "messages");
+}
+
 std::string text_of(const json& content, const char* what) {
   if (content.is_null()) return "";
-  if (content.is_string()) return content.get<std::string>();
+  if (content.is_string()) {
+    check_text(content.get<std::string>());
+    return content.get<std::string>();
+  }
   if (!content.is_array()) invalid(std::string(what) + " must be a string or a list of text parts", "messages");
   std::string out;
   for (const auto& part : content) {
     const std::string type = part.value("type", "");
+    if (type == "image_url" || type == "input_image") invalid("only user messages carry images", "messages");
     if (type != "text") invalid("only text content is supported, not " + type, "messages");
     out += part.value("text", "");
   }
+  check_text(out);
   return out;
 }
 
-std::vector<lx::text::Message> read_messages(const json& messages) {
+// A user message's content with images: the image_url parts' URLs go to `urls` in order, and the text becomes each run
+// of text between images stripped (Python's str.strip, as post-training laid it out) with kImageMarker for each image.
+std::string user_content(const json& content, std::vector<std::string>* urls) {
+  if (!content.is_array() || !urls) return text_of(content, "content");
+  bool any = false;
+  for (const auto& part : content)
+    if (part.is_object() && (part.value("type", "") == "image_url" || part.value("type", "") == "input_image")) any = true;
+  if (!any) return text_of(content, "content");
+  std::string out, run;
+  for (const auto& part : content) {
+    if (!part.is_object()) invalid("each content part must be an object", "messages");
+    const std::string type = part.value("type", "");
+    if (type == "text") {
+      run += part.value("text", "");
+      check_text(run);
+    } else if (type == "image_url" || type == "input_image") {
+      const json& iu = part.contains("image_url") ? part["image_url"] : json(nullptr);
+      std::string url;
+      if (iu.is_string()) url = iu.get<std::string>();
+      else if (iu.is_object() && iu.contains("url") && iu["url"].is_string()) url = iu["url"].get<std::string>();
+      if (url.empty()) invalid("an image_url part needs image_url.url", "messages");
+      out += strip_whitespace(run) + kImageMarker;
+      run.clear();
+      urls->push_back(std::move(url));
+    } else {
+      invalid("content parts are text or image_url, not " + type, "messages");
+    }
+  }
+  return out + strip_whitespace(run);
+}
+
+std::vector<lx::text::Message> read_messages(const json& messages, std::vector<std::string>* image_urls = nullptr) {
   if (!messages.is_array() || messages.empty()) invalid("messages must be a non-empty list", "messages");
   std::vector<lx::text::Message> out;
   for (const auto& m : messages) {
@@ -201,7 +247,8 @@ std::vector<lx::text::Message> read_messages(const json& messages) {
     if (msg.role == "developer") msg.role = "system";
     if (msg.role != "system" && msg.role != "user" && msg.role != "assistant" && msg.role != "tool")
       invalid("unknown message role '" + msg.role + "'", "messages");
-    msg.content = text_of(m.contains("content") ? m["content"] : json(nullptr), "content");
+    const json content = m.contains("content") ? m["content"] : json(nullptr);
+    msg.content = msg.role == "user" ? user_content(content, image_urls) : text_of(content, "content");
     msg.name = m.value("name", "");
     if (msg.role == "tool") {
       msg.tool_call_id = m.value("tool_call_id", "");
@@ -726,13 +773,33 @@ bool Server::run() {
       options.tools_json = tools_text;
       if (job.prefill_only) options.add_generation_prompt = false;
       if (!body.contains("messages")) invalid("messages is required", "messages");
-      const std::string prompt = lx::text::render_chat(read_messages(body["messages"]), options);
+      std::vector<std::string> image_urls;
+      g_refuse_image_tokens = engine_.images();
+      const std::vector<lx::text::Message> messages = read_messages(body["messages"], &image_urls);
+      g_refuse_image_tokens = false;
+      if (!image_urls.empty()) {
+        if (!engine_.images())
+          invalid("this server takes no images (" + engine_.images_note() + ")", "messages");
+        if (static_cast<int>(image_urls.size()) > options_.images.max_images)
+          invalid("a request takes at most " + std::to_string(options_.images.max_images) + " images", "messages");
+        for (size_t i = 0; i < image_urls.size(); ++i) {
+          try {
+            const std::vector<uint8_t> bytes = read_image_url(image_urls[i], options_.images);
+            job.request.images.push_back(lx::vision::prepare(bytes.data(), bytes.size(), options_.images.max_pixels));
+          } catch (const std::invalid_argument& e) {
+            invalid("image " + std::to_string(i + 1) + ": " + e.what(), "messages");
+          }
+        }
+      }
+      const std::string prompt = lx::text::render_chat(messages, options);
       job.request.tool_grammar = tool_grammar_for(body);
       if (job.request.json && job.request.tool_grammar)
         invalid("response_format cannot be combined with a required or named tool call", "response_format");
       job.request.tools_json = tools_text;
       if (!tokenizer) throw ApiError(500, "server_error", "this server has no tokenizer");
       job.request.prompt = tokenizer->encode(prompt, true);
+      // Each image's one <|image_pad|> widens to its tokens; a pad the client wrote in its text is refused.
+      if (engine_.images()) widen_image_pads(job.request.prompt, engine_.image_token(), job.request.images);
       serve(std::move(job), res);
     } catch (const json::exception& e) {
       error_to(res, 400, "invalid_request_error", std::string("the body is not valid JSON: ") + e.what(), "");

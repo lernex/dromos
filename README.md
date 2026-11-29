@@ -73,6 +73,27 @@ llama.cpp's server says it: chunks with empty `choices` and `"prompt_progress": 
 of `total - cache`. One comes as the request starts, one after each step that read part of the prompt (once the device
 has finished it), and the last says `processed == total`. Only such a request pays a device sync per prefill step.
 
+### Images
+
+Metis-1.7 Logos Research Preview reads images. Send them as OpenAI `image_url` parts of a user message, as a
+`data:` URL or an `http(s)` URL:
+
+```bash
+dromos serve metis-1.7-logos-research-preview:nvfp4 &
+curl -s http://127.0.0.1:8080/v1/chat/completions -H 'content-type: application/json' -d @- <<JSON
+{"model": "metis-1.7-logos-research-preview",
+ "messages": [{"role": "user", "content": [
+   {"type": "image_url", "image_url": {"url": "data:image/png;base64,$(base64 < photo.png | tr -d '\n')"}},
+   {"type": "text", "text": "What is in this picture?"}]}]}
+JSON
+```
+
+PNG, JPEG, WEBP (with libwebp installed), GIF, BMP, TGA and PNM are read, up to 16 images a request (`--max-images N`; `--no-image-urls` refuses
+`http(s)` URLs). An image larger than about a megapixel is scaled down to fit, and each 32 x 32 px cell of it is one
+prompt token, so a 1024 x 1024 image is 1,024 tokens. In the terminal, `dromos run MODEL --image photo.png` attaches
+a file to the first message, and `/image PATH` attaches one to the next. How images are read, and what the tower
+costs in memory: `docs/METIS17.md`, "Images".
+
 ### Prompts already read
 
 A conversation's next request reads only what is new. Metis keeps a recurrent state that cannot be cut back, so the

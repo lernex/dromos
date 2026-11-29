@@ -19,6 +19,7 @@
 #include "cuda/kernels.h"  // LX_SPEC_MAX_PENDING
 #include "model/metis17.h"
 #include "model/traffic.h"
+#include "model/vision.h"
 #include "lx_build_info.h"  // LX_BUILT_ARCHS, written by CMake
 #include "runtime/engine.h"  // kMaxTopLogprobs
 #include "runtime/offload_plan.h"
@@ -1051,8 +1052,28 @@ Plan make_offload_plan_metis17(const DeviceInfo& d, const MetisConfig& c, const 
                              format_name(format) + " needs " + gb(fixed_for(1) + least) + " (dense weights, one sequence of " +
                              std::to_string(context) + " tokens and one step of experts); " + gb(budget) +
                              " is available");
-  const size_t cache = std::min(budget - fixed_for(slots), b.wb.experts) / expert * expert;
+  // The vision tower, when the room past one step of experts holds it: an offloaded plan has no spare beside its expert
+  // cache, so the tower's bytes come out of the cache (--no-vision keeps them there).
+  size_t vision = 0;
+  std::string vision_note;
+  bool streamed = false;
+  if (req.vision && !ck.dir.empty() && lx::vision::Tower::present(ck.dir)) {
+    // Streamed: the cache gives up a fifth of what holding the tower's weights would take.
+    streamed = !d.unified;
+    const size_t vb = pages(lx::vision::Tower::device_bytes(lx::vision::Tower::kDefaultMaxPatches, streamed));
+    if (budget >= fixed_for(slots) + least + vb) {
+      vision = vb;
+      vision_note = "Images: the vision tower takes " + gb(vb) + " of VRAM from the expert cache" +
+                    (streamed ? std::string(", its weights streamed from pinned host memory") : std::string()) +
+                    " (--no-vision gives it back).";
+    } else {
+      vision_note = "Images off: the vision tower's " + gb(vb) + " does not fit beside one step of experts.";
+    }
+  }
+  const size_t cache = std::min(budget - fixed_for(slots) - vision, b.wb.experts) / expert * expert;
   Plan p;
+  p.vision_bytes = vision;
+  p.vision_streamed = streamed && vision > 0;
   p.stored = ck.stored;
   p.weights = format;
   p.recipe = recipe_for(format);
@@ -1097,6 +1118,7 @@ Plan make_offload_plan_metis17(const DeviceInfo& d, const MetisConfig& c, const 
                 "(%s) cached in VRAM, all of them in %s.", 100.0 * o.resident_fraction, gb(cache).c_str(),
                 o.disk_expert_bytes ? "pinned RAM and on NVMe" : "pinned RAM");
   n.push_back(buf);
+  if (!vision_note.empty()) n.push_back(vision_note);
   n.push_back("Dense weights " + gb(dense) + " in VRAM.");
   if (o.resident_fraction < kMinResident)
     n.push_back("Less than half of the experts fit in VRAM, so most decode steps read some across PCIe.");
@@ -1177,6 +1199,48 @@ Plan make_plan_metis17(const DeviceInfo& d, const MetisConfig& c, const Checkpoi
     dropped.clear();
     for (const CopyUnit& u : units) dropped.insert(u.unit);
   }
+  // The vision tower, in the room the sequences and copies leave: it takes no copy, and no sequence asked for. On a
+  // discrete GPU with too little room for its weights it streams them from pinned host memory a layer at a time
+  // (model/vision.h), in about a fifth of the device memory; when even that does not fit and the plan sizes the
+  // sequences itself, it takes the room of up to a quarter of them (FP8 on a 16 GB card: 3 of 22). What is left goes
+  // to the prefix cache.
+  std::string vision_note;
+  size_t vision_bytes = 0;
+  bool vision_streamed = false;
+  if (req.vision && !ck.dir.empty() && lx::vision::Tower::present(ck.dir)) {
+    const int patches = lx::vision::Tower::kDefaultMaxPatches;
+    const size_t vb = pages(lx::vision::Tower::device_bytes(patches));
+    const size_t vs = pages(lx::vision::Tower::device_bytes(patches, true));
+    // The budget the sequences and copies fill: the startup margin is the prefix cache's to leave, not the tower's.
+    auto room = [&](int n, size_t need) { return mem.total(n, copy_bytes) + need <= budget; };
+    if (room(slots, vb)) {
+      vision_bytes = vb;
+      vision_note = "Images: the vision tower holds " + gb(vb) + " (BF16 weights and the workspace for " +
+                    std::to_string(patches / 4) + " image tokens at a time).";
+    } else {
+      const size_t need = d.unified ? vb : vs;
+      int n = slots;
+      if (req.sequences <= 0)
+        while (n > std::max(1, slots - slots / 4) && !room(n, need)) --n;
+      if (room(n, need)) {
+        const int given = slots - n;
+        slots = n;
+        vision_bytes = need;
+        vision_streamed = !d.unified;
+        vision_note = std::string("Images: the vision tower ") +
+                      (vision_streamed ? "streams its BF16 weights from pinned host memory a layer at a time, in " +
+                                             gb(need) + " of VRAM (" + gb(vb) + " would hold them all)"
+                                       : "holds " + gb(need)) +
+                      (given > 0 ? ", in the room of " + std::to_string(given) + (given == 1 ? " sequence" : " sequences") +
+                                       " (--no-vision gives it back)"
+                                 : std::string()) +
+                      ".";
+      } else {
+        vision_note = "Images off: the vision tower's " + gb(need) +
+                      " does not fit beside the sequences and copies (fewer --sequences or a shorter --context makes room).";
+      }
+    }
+  }
   const size_t total = mem.total(slots, copy_bytes);
   const Bytes17 chosen = bytes17(c, target, copies, &mem.held, &dropped);
 
@@ -1204,7 +1268,9 @@ Plan make_plan_metis17(const DeviceInfo& d, const MetisConfig& c, const Checkpoi
   p.budget_bytes = budget;
   p.offload.vram_budget = req.vram_budget;
   p.offload.ram_budget = req.ram_budget;
-  set_prefix_budget(p, d, budget, total, false);
+  p.vision_bytes = vision_bytes;
+  p.vision_streamed = vision_streamed;
+  set_prefix_budget(p, d, budget, total + p.vision_bytes, false);
   // One stream's decode: the weights it reads, and its state read and written.
   const double active = chosen.decode_weights + 2.0 * static_cast<double>(state17(c)) +
                         static_cast<double>(position17(c)) * kUsefulContext;
@@ -1255,6 +1321,7 @@ Plan make_plan_metis17(const DeviceInfo& d, const MetisConfig& c, const Checkpoi
               std::to_string(context) + (slots == 1 ? " tokens (" : " tokens each (") + gb(p.state_bytes + p.kv_bytes) +
               " of state and cache)" + asked_for + ".");
   n.push_back(context_note17(c, context));
+  if (!vision_note.empty()) n.push_back(vision_note);
   n.push_back("A step takes up to " + std::to_string(step) + " tokens; prompts are prefilled " +
               std::to_string(p.prefill_chunk) + " tokens at a time.");
   n.push_back("The n-gram memory stays on the host, memory-mapped: the CPU decodes each step's rows while the GPU runs "

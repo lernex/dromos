@@ -27,6 +27,7 @@ int cmd_weights(int argc, char** argv);
 int cmd_prefill(int argc, char** argv);
 int cmd_ngram(int argc, char** argv);
 int cmd_update(int argc, char** argv);
+int cmd_vision(int argc, char** argv);
 
 namespace {
 
@@ -61,10 +62,13 @@ void usage() {
                "                                            load a folder in a weight format and check it\n"
                "  prefill MODEL_DIR PROMPTS_JSON T [RUNS]   time one T-token prefill\n"
                "  ngram MODEL_DIR [PROMPTS_JSON] [TOKENS]   what reading Metis-1.7's n-gram memory costs, cold and warm\n"
+               "  vision MODEL_DIR IMAGE... [--out DIR] [--runs N] [--profile]\n"
+               "                                            Metis-1.7's vision tower on image files: embeddings, timing\n"
                "run, serve, bench, doctor, eval, prefill and the spec commands take --weights bf16|int8|fp8|nvfp4|bf16x\n"
                "(default: the format the file stores), --no-bf16x (decode reads the plain BF16 tensors,\n"
                "not their BF16X copies) and --batch-invariant (a request's tokens do not depend on the others\n"
-               "sharing its steps, at some cost to batched speed; eval always runs this way).\n");
+               "sharing its steps, at some cost to batched speed; eval always runs this way), and --no-vision\n"
+               "(no vision tower: Metis-1.7 takes no images, and its room goes to the prefix cache or experts).\n");
 }
 
 }  // namespace
@@ -103,6 +107,7 @@ int main(int argc, char** argv) {
     if (!std::strcmp(cmd, "prefill")) return cmd_prefill(argc - 1, argv + 1);
     if (!std::strcmp(cmd, "ngram")) return cmd_ngram(argc - 1, argv + 1);
     if (!std::strcmp(cmd, "update")) return cmd_update(argc - 1, argv + 1);
+    if (!std::strcmp(cmd, "vision")) return cmd_vision(argc - 1, argv + 1);
   } catch (const std::exception& e) {
     std::fprintf(stderr, "dromos: %s\n", e.what());
     return 1;

@@ -52,6 +52,8 @@ HAND_PORTED = {"decode_kernel.cu", "decode_ops.h", "decode_program.cu"}
 CUDA_ONLY = {
     "decode_family.h", "decode_kernel_body.cuh", "decode_kernel_bf16.cu", "decode_kernel_int8.cu",
     "decode_kernel_fp8.cu", "decode_kernel_nvfp4.cu",
+    # The vision tower's kernels: optional in the dispatch, so a HIP library without them reads text and refuses images.
+    "vision.cu",
 }
 
 # Files whose HIP form is written by hand under include/: the CUDA file's place in src/ is taken by the

@@ -425,6 +425,28 @@ LX_API int lx_m17_route_norm(const float* logits, int ld, const float* bias, int
 LX_API int lx_m17_engram(void* h, lx_dtype h_dtype, const float* kv, int ld_kv, const void* qw, const void* kw,
                          float eps, int T, int D, void* stream);
 
+// ---- The vision tower (vision.cu, kernels/vision.metal) ---------------------------------------------
+// The kernels a SigLIP2 tower adds to the GEMMs: LayerNorm, GELU, and attention within each image tile. CUDA and
+// Metal; hosts check lx::dispatch::has("lx_vision_attention") and run no images where a backend lacks them.
+
+// y[r, :] = (x[r, :] - mean) * rsqrt(var + eps) * w + b, mean and (biased) var of the row, float32 throughout.
+// x: [rows, dim] (x_dtype), w and b: [dim] bf16, y: [rows, dim] (y_dtype).
+LX_API int lx_layernorm(const void* x, lx_dtype x_dtype, const void* w, const void* b, void* y, lx_dtype y_dtype,
+                        int rows, int dim, float eps, void* stream);
+
+// y[r, c] = gelu(x[r, c]) for c < cols, in float32 and rounded once to y's dtype; x and y may be the same buffer.
+// approximate 1: 0.5 x (1 + tanh(sqrt(2 / pi) (x + 0.044715 x^3))); 0: 0.5 x (1 + erf(x / sqrt(2))).
+LX_API int lx_gelu(const void* x, lx_dtype x_dtype, int ld_x, void* y, lx_dtype y_dtype, int ld_y, int rows, int cols,
+                   int approximate, void* stream);
+
+// Bidirectional multi-head attention within each of n_tiles tiles: the rows cu_seqlens[t] .. cu_seqlens[t + 1] - 1
+// attend to each other and to nothing else.
+//   out[i, h, :] = softmax_j(q[i, h, :] . k[j, h, :] * scale) @ v[j, h, :]
+// qkv bf16 [N, ld_qkv]: q | k | v, each H heads of Dh; out bf16 [N, H * Dh]. max_len bounds every tile's rows.
+// Probabilities enter P V as bf16 and the denominator sums those rounded values. Dh 72 (SigLIP2 so400m).
+LX_API int lx_vision_attention(const void* qkv, int ld_qkv, const int32_t* cu_seqlens, int n_tiles, int max_len,
+                               void* out, int H, int Dh, float scale, void* stream);
+
 // ---- Decode GEMV (gemv.cu) ------------------------------------------------------------------
 // Matrix-vector products for decode steps (M <= 8 rows), memory-bound by design: one pass over
 // the weights, which dominate the traffic, at close to DRAM bandwidth. Weights are bf16, or int8

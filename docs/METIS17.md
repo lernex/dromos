@@ -191,7 +191,7 @@ memory lives" below.
 
 ## Tensor names (model.safetensors)
 
-Dromos reads these; anything else in the file (a vision tower, a drafter) is ignored.
+Dromos reads these; anything else in the file (a drafter) is ignored.
 
 | Tensor | Shape | Notes |
 |---|---|---|
@@ -210,6 +210,10 @@ Dromos reads these; anything else in the file (a vision tower, a drafter) is ign
 | `layers.N.moe.shared_expert.{gate_up,down}.weight` | [2Is, D], [D, Is] | |
 | `layers.N.moe.local_experts.{gate_up,down}` | [E, 2I, Lat], [E, Lat, I] | |
 | `ngram_memory.{w_k,w_v}.weight`, `ngram_memory.{query_norms,key_norms}` | [D, 1024], [2, D] | |
+| `layers.N.moe.{vision_selection_bias,pass_vision_selection_bias}` | [E] F32 | optional: the routing bias of image rows (see "Images") |
+| `vision_tower.embeddings.{patch_embedding.weight,patch_embedding.bias,position_embedding.weight}` | [1152, 768], [1152], [256, 1152] | optional, BF16: the tower |
+| `vision_tower.encoder.layers.N.{layer_norm1,layer_norm2}.{weight,bias}`, `self_attn.{q,k,v,out}_proj.{weight,bias}`, `mlp.{fc1,fc2}.{weight,bias}` | | 27 layers, BF16 |
+| `vision_tower.post_layernorm.{weight,bias}`, `vision_projector.{fc1,fc2}.{weight,bias}` | [1152], [1536, 4608], [1536, 1536] | BF16 |
 
 Quantized folders keep these names and add the 1.6 conventions: an FP8 projection is `F8_E4M3` with an F32
 `weight_scale` per row; an NVFP4 one is packed `U8` with an `F8_E4M3` `weight_scale` per 16 inputs and an F32
@@ -337,3 +341,97 @@ for the products small enough), so at 24 streams and more leaving copies out cos
 count does not fit even without copies, the plan holds what fits and says how many were asked for and the context they
 would fit at. On the RTX 5070 Ti, the FP8 folder holds 32 sequences of 8,192 tokens (0.30 GB of its 1.0 GB of copies
 kept), and the NVFP4 folder 64 of them with every copy.
+
+## Images
+
+The Logos Research Preview reads images: a SigLIP2 so400m NaFlex tower (27 layers, 1152 wide, no pooling head) and a
+projector into the LLM's width, both BF16 in every published folder, plus a routing bias per MoE for image rows.
+A folder without `vision_tower.*` runs text only.
+
+**An image becomes tokens** as post-training's image observations made them (`engine/model/image.h`):
+
+1. Decoded (PNG, JPEG, GIF's first frame, BMP, TGA and PNM through stb_image; a still WEBP through libwebp), the
+   EXIF orientation applied (JPEG), and any alpha composited over white.
+2. Resized, when it is larger than the budget (1,048,576 pixels, 1,024 tokens; `max_pixels`), by
+   `sqrt(budget / (w h))`, each side rounded half to even to whole 32 px cells. Then PIL's bicubic, bit for bit.
+3. Cut into tiles of at most 512 x 512 px, and each tile into 16 x 16 px patches scaled to [-1, 1]. Each tile gets the
+   16 x 16 position table resized to its grid (bilinear with antialias, as `F.interpolate` does it).
+4. Run through the tower, tile by tile (attention stays within a tile), then the projector. The projector folds each
+   32 px cell's four patches into one row (2 x 2 pixel-unshuffle), then fc1 4608 -> 1536, exact GELU, fc2.
+
+So an image of w x h px (after the resize) is `(w / 32) (h / 32)` tokens: 64 for 256 x 256, 256 for 512 x 512,
+and 1,024 for 1024 x 1024 or anything larger.
+
+A PNG's patches match the training code's to the bit (alpha, palette and gray images included). A JPEG decodes a
+little differently: stb_image is not libjpeg, and its pixels differ by a level or two. WEBP is decoded by libwebp,
+the library PIL decodes it with, loaded when the first WEBP arrives: the system's (`libwebp.so.7`, Homebrew's
+`libwebp.7.dylib`, `libwebp.dll`), or the file `LX_LIBWEBP` names. Without it a WEBP image is refused with that
+reason. RealWorldQA's lossless WEBP images, and lossy and alpha ones, give PIL's patches to the bit.
+
+**The prompt.** A user message with images renders its images first, then its text with surrounding whitespace
+stripped (`str.strip()`), as post-training laid such a message out. Each image is
+`<|vision_start|>`, one `<|image_pad|>` per token, `<|vision_end|>`. Prefill puts the projector's rows in place of
+the pads' embeddings. In every MoE an image row routes with `vision_selection_bias` (`pass_vision_selection_bias` in
+the second pass) in place of the text bias. Any n-gram whose window holds an image token reads a zero row, since the
+n-gram tables index text. Message text may not hold the three image tokens itself.
+
+**The engine.** A sequence's images are encoded when it is admitted, every admitted sequence's tiles through the tower
+together (4,096 patches at a time), so images from several requests share every product. The prefix cache keys a
+prompt by its tokens with each image's pads standing for a digest of its pixels: the same image hits, another image
+of the same size misses. The residual stream runs in float32 (`LX_VISION_RESIDUAL=bf16` keeps it in bf16 as
+training's forward did; float32 lands closer to a float32 reference and as close to the bf16 one).
+
+**Memory.** The plan gives the tower what is left after the sequences and the decode copies: 0.96 GB resident (weights
+and the workspace for 4,096 patches). On a discrete GPU without that room, the tower streams: its layers stay in
+pinned host memory and come across one ahead of the layer that runs, so the device holds 0.19 GB. The FP8 folder on
+a 16 GB card runs this way, at the same speed for a large image (the copies hide behind the products) and about
+13 ms slower for a small one. When even that does not fit and the sequence count was not given, the plan takes up to
+a quarter of the sequences to make room. Otherwise images are off and `dromos doctor` says why. With experts
+offloaded the streamed tower's room comes out of the expert cache. `--no-vision` (run, serve, bench, doctor) leaves
+the tower out.
+
+**Serving.** `dromos serve` takes OpenAI `image_url` parts (and `input_image`) in user messages, as `data:` URLs
+(base64) or `http(s)` URLs, up to 16 per request (`--max-images N`); `--no-image-urls` reads `data:` URLs only.
+`dromos run MODEL --image PATH` attaches a file to the first message, and `/image PATH` attaches one to the next.
+
+**Checks.** `tools/m17_vision_check.py` compares the tower's output (`dromos vision MODEL IMAGE... --out DIR`) with the
+training code's tower. `tools/m17_vision_logits.py` scores the first token of image prompts (`dromos vision MODEL
+--cases CASES.json --top TOP.json`) against the native model's logits, or one backend against another with
+`--against`. `tools/m17_vision_eval.py` runs RealWorldQA through a server.
+
+**Measured** on the RTX 5070 Ti (CUDA) and an M5 (Metal):
+
+- The tower against the training code's, on PNGs of ten shapes: the patches are identical, and the embeddings differ
+  by 0.03 to 0.07 (relative) from a float32 run of the training tower. Its own bf16 run differs from that float32 run
+  by 0.06 to 0.18. Metal's embeddings are as close as CUDA's.
+- The first token against the native model's forward (the BF16 folder, top-20 KL, the text checks' measure).
+  - Five prompts at four aspect ratios, one with two images: NVFP4 0.030, FP8 0.020, BF16 (experts offloaded) 0.021,
+    top-1 agreeing 5 of 5 in each.
+  - Eight RealWorldQA photos in direct mode, where the first token is the answer: NVFP4 0.047 (6 of 8), FP8 0.025
+    (7 of 8). The two NVFP4 flips are between answers the reference itself puts within 0.25 and 0.75 nats.
+- Metal against CUDA, on 8-layer cuts of the folders with the tower (`tools/m17_truncate.py --vision`), on the same
+  five prompts: BF16 0.0068, FP8 0.0081, NVFP4 0.0047.
+- Prefill with one image, NVFP4 (FP8), the time to the first token. The tower's time alone is in brackets, and
+  beside it a text prompt of the same length:
+
+| image | tokens | prefill | text prompt |
+|---|---|---|---|
+| 256 x 256 | 64 | 32.8 ms (38.4) [3.9 ms] | 24.3 ms (29.8) |
+| 512 x 512 | 256 | 58.3 ms (65.1) [13.1 ms] | 40.2 ms (47.1) |
+| 768 x 768 | 576 | 115.2 ms (125.6) [28.0 ms] | 82.0 ms (93.7) |
+| 1024 x 1024 and larger | 1,024 | 186.1 ms (199.7) [50.9 ms] | 128.5 ms (145.7) |
+
+  FP8's tower streams on this card and costs the same as NVFP4's resident one at 1,024 tokens. The tower runs at
+  75 to 81 TFLOPS in BF16 for a large image. On the M5 a 1,024-token image takes the tower about 0.6 s. Its attention
+  is a third of that.
+- RealWorldQA in think mode, greedy, at most 4,096 tokens a reply, scored on the reply's first word:
+  - The first 100 questions: NVFP4 47 (vLLM 52 and SGLang 45 through the same client). Dromos and vLLM give the
+    same reply to 59 of them, and each is right where the other is wrong about as often (13 and 18).
+  - All 765 questions: NVFP4 41.7%, FP8 42.75%.
+  - Direct mode, 200 questions at the folder's direct sampling: NVFP4 46.5% (the paper reports 44.84).
+
+  The paper's think score, 54.90, comes from its own harness with uncapped thinking.
+- Text decode is unchanged (`dromos bench`, the builds before and after taking turns): NVFP4 266.9 / 945.5 / 1239.1 /
+  1396.9 tokens a second at 1 / 8 / 24 / 32 streams, against 266.9 / 945.7 / 1238.6 / 1395.9 before (medians of three
+  rounds). FP8 231.6 / 761.0 / 1046.8 / 1170.2, against 231.5 / 761.1 / 1046.4 / 1170.2 (the second round of two; the
+  first warmed the card).

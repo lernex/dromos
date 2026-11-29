@@ -23,6 +23,7 @@
 #include "cuda/kernels.h"
 #include "model/metis.h"
 #include "model/model.h"
+#include "model/vision.h"
 #include "runtime/offload_model.h"
 #include "lx_version.h"
 #include "runtime/prefix_cache.h"
@@ -150,6 +151,14 @@ struct Sequence {
   bool cancelled = false;
   bool ended = false;
   double submitted_at = 0.0, first_token_at = 0.0;
+  // Images: where each one's tokens sit in the prompt, its embeddings once encoded (bf16 [tokens, hidden]), and the
+  // prompt as the prefix cache keys it (an image's tokens carry its digest, so equal keys mean equal embeddings).
+  struct ImageSpan {
+    int at = 0, count = 0;
+  };
+  std::vector<ImageSpan> image_spans;
+  std::vector<DeviceBuffer> image_embeds;
+  std::vector<int32_t> key;
 };
 
 struct Engine::Impl {
@@ -181,6 +190,24 @@ struct Engine::Impl {
       weights = std::make_unique<lx::ModelWeights>(lx::ModelWeights::load(dir, config, load));
       model = lx::make_model(dir, config, *weights, formats, max_slots, kv_capacity, max_step_tokens, nullptr,
                              options.speculate && !config.metis17);
+    }
+    // Images: the vision tower in the room the plan gave it, when the tokenizer has the image token and the model routes
+    // image tokens.
+    if (plan.vision_bytes > 0) {
+      const int pad = tokenizer ? tokenizer->token_id("<|image_pad|>") : -1;
+      if (!tokenizer) images_note = "images off: no tokenizer";
+      else if (pad < 0) images_note = "images off: the tokenizer has no <|image_pad|>";
+      else if (!lx::vision::Tower::supported()) images_note = "images off: this backend has no vision kernels";
+      else if (!model->enable_images(pad)) images_note = "images off: the checkpoint has no image routing";
+      else {
+        tower = std::make_unique<lx::vision::Tower>(dir, config.hidden_size, lx::vision::Tower::kDefaultMaxPatches,
+                                                    plan.vision_streamed);
+        image_pad = pad;
+      }
+    } else if (!options.load_tokenizer) {
+      images_note = "images off: no tokenizer";
+    } else {
+      images_note = "images off: the plan has no room for the vision tower, or the checkpoint has none";
     }
     // Prompt-lookup speculation verifies on Metis-1.6's verify steps; a model without them decodes plainly.
     auto* metis = dynamic_cast<lx::MetisModel*>(model.get());
@@ -214,7 +241,8 @@ struct Engine::Impl {
       layout += "|build=" LX_VERSION_STRING " " LX_GIT_SHA_STRING;
       layout += "|grid=" + std::to_string(rule.grid) + " gap=" + std::to_string(rule.min_gap) + " ends=";
       for (int32_t id : rule.turn_ends) layout += std::to_string(id) + ",";
-      for (const char* knob : {"LX_BATCH_INVARIANT", "LX_PREFILL", "LX_NO_W8", "LX_W8_KEEP", "LX_FAST_MATH"}) {
+      for (const char* knob :
+           {"LX_BATCH_INVARIANT", "LX_PREFILL", "LX_NO_W8", "LX_W8_KEEP", "LX_FAST_MATH", "LX_VISION_RESIDUAL"}) {
         const char* v = std::getenv(knob);
         if (v && *v) layout += std::string("|") + knob + "=" + v;
       }
@@ -313,11 +341,15 @@ struct Engine::Impl {
   void flush_one();
   void save_to_disk(const PrefixCache::Unsaved& u);
   void flush_all();
+  void encode_images(const std::vector<std::shared_ptr<Sequence>>& seqs);
 
   lx::MetisConfig config;
   std::unique_ptr<lx::ModelWeights> weights;               // resident plans
   std::unique_ptr<lx::offload::OffloadedModel> offloaded;  // offloaded plans: the dense weights and the experts
   std::unique_ptr<lx::Model> model;                        // declared after both, so it is destroyed first
+  std::unique_ptr<lx::vision::Tower> tower;                // images on: the vision tower (Plan::vision_bytes)
+  int image_pad = -1;                                      // the token an image's rows stand on, -1 with images off
+  std::string images_note;                                 // why images are off, or ""
   std::unique_ptr<SpecDecoder> spec;                       // verify steps of a lone stream; null when speculation is off
   std::string placement;                                   // where the offloaded experts live, or ""
   std::string speculation_note;                            // why speculation is off, or what it does (speculation_note())
@@ -394,6 +426,9 @@ const std::string& Engine::speculation_note() const { return impl_->speculation_
 
 lx::DecodeTraffic Engine::decode_traffic(int context) const { return impl_->model->decode_traffic(context); }
 void Engine::set_expert_census(bool on) { impl_->model->set_expert_census(on); }
+bool Engine::images() const { return impl_->image_pad >= 0; }
+int Engine::image_token() const { return impl_->image_pad; }
+const std::string& Engine::images_note() const { return impl_->images_note; }
 
 uint64_t Engine::submit(GenerateRequest request, RequestCallbacks callbacks) {
   Impl& m = *impl_;
@@ -419,6 +454,34 @@ uint64_t Engine::submit(GenerateRequest request, RequestCallbacks callbacks) {
   if (!request.stop_strings.empty() && !m.tokenizer)
     throw std::invalid_argument("stop strings need a tokenizer, and this engine has none");
   request.max_tokens = std::min(request.max_tokens, m.kv_capacity - static_cast<int>(request.prompt.size()));
+  // Images: each takes the next run of its token count of <|image_pad|> ids, and the prompt holds no others.
+  std::vector<Sequence::ImageSpan> spans;
+  if (!request.images.empty() && m.image_pad < 0)
+    throw std::invalid_argument(m.images_note.empty() ? std::string("this engine takes no images") : m.images_note);
+  if (m.image_pad >= 0) {
+    const std::vector<int32_t>& p = request.prompt;
+    const int n = static_cast<int>(p.size());
+    size_t next = 0;
+    for (int t = 0; t < n;) {
+      if (p[static_cast<size_t>(t)] != m.image_pad) {
+        ++t;
+        continue;
+      }
+      if (next >= request.images.size())
+        throw std::invalid_argument("the prompt holds more <|image_pad|> tokens than its images take");
+      if (!request.images[next]) throw std::invalid_argument("image " + std::to_string(next + 1) + " is empty");
+      const int count = request.images[next]->tokens;
+      if (t + count > n || std::any_of(p.begin() + t, p.begin() + t + count, [&](int32_t id) { return id != m.image_pad; }))
+        throw std::invalid_argument("image " + std::to_string(next + 1) + " takes " + std::to_string(count) +
+                                    " <|image_pad|> tokens in a row, and the prompt has fewer there");
+      spans.push_back({t, count});
+      t += count;
+      ++next;
+    }
+    if (next != request.images.size())
+      throw std::invalid_argument("the prompt has " + std::to_string(request.images.size()) + " images and <|image_pad|> runs for " +
+                                  std::to_string(next));
+  }
 
   // The reasoning and tool-call markers of the model's chat template: metis-chat v1 or v2 (text/chat_format.h).
   const lx::text::ChatFormat chat = m.tokenizer ? m.tokenizer->chat_format() : lx::text::ChatFormat{};
@@ -441,6 +504,19 @@ uint64_t Engine::submit(GenerateRequest request, RequestCallbacks callbacks) {
     format.think_end = chat.think_end;
     seq->json = std::make_unique<JsonGrammar>(m.json_program(format), *m.vocab_index);
   }
+  seq->key = request.prompt;
+  for (size_t i = 0; i < spans.size(); ++i) {
+    // An image's positions key as negative ids from its digest: no text token, and the same only for the same image.
+    const uint64_t digest = request.images[i]->digest;
+    for (int j = 0; j < spans[i].count; ++j) {
+      uint64_t z = digest + 0x9E3779B97F4A7C15ull * static_cast<uint64_t>(j + 1);
+      z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+      z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+      z ^= z >> 31;
+      seq->key[static_cast<size_t>(spans[i].at + j)] = -1 - static_cast<int32_t>(z & 0x7FFFFFFFu);
+    }
+  }
+  seq->image_spans = std::move(spans);
   seq->request = std::move(request);
   seq->callbacks = std::move(callbacks);
   seq->submitted_at = m.now();
@@ -598,6 +674,7 @@ void Engine::Impl::publish_stats() {
 }
 
 void Engine::Impl::admit() {
+  std::vector<std::shared_ptr<Sequence>> admitted;  // with images to encode before they read them
   while (!waiting.empty()) {
     auto s = waiting.front();
     plan_cuts(s);
@@ -645,7 +722,29 @@ void Engine::Impl::admit() {
                              V, static_cast<const int32_t*>(prompt_scratch.data()), static_cast<int>(n), 0, stream),
           "lx_sampler_observe");
     running.push_back(s);
+    if (!s->image_spans.empty()) admitted.push_back(s);
   }
+  if (!admitted.empty()) encode_images(admitted);
+}
+
+// The images the sequences have yet to read, encoded in one call of the tower: images from every request admitted
+// together share its products. An image the prefix cache restored whole is skipped; one it restored part of is encoded
+// whole, and its rows past the restored ones are read.
+void Engine::Impl::encode_images(const std::vector<std::shared_ptr<Sequence>>& seqs) {
+  std::vector<const lx::vision::Image*> images;
+  std::vector<void*> outs;
+  const size_t row = static_cast<size_t>(config.hidden_size) * 2;
+  for (const auto& s : seqs) {
+    s->image_embeds.resize(s->image_spans.size());
+    for (size_t i = 0; i < s->image_spans.size(); ++i) {
+      const Sequence::ImageSpan& sp = s->image_spans[i];
+      if (sp.at + sp.count <= s->prompt_fed || s->image_embeds[i].data()) continue;
+      s->image_embeds[i] = DeviceBuffer(static_cast<size_t>(sp.count) * row);
+      images.push_back(s->request.images[i].get());
+      outs.push_back(s->image_embeds[i].data());
+    }
+  }
+  if (!images.empty()) tower->encode(images, outs, stream);
 }
 
 void Engine::Impl::step() {
@@ -679,7 +778,19 @@ void Engine::Impl::step() {
       all_decode = false;
       const int n = plan.entries[e].tokens;
       const auto& prompt = s->request.prompt;
+      const int at = static_cast<int>(batch.tokens.size());
       for (int k = 0; k < n; ++k) batch.tokens.push_back(prompt[s->prompt_fed + k]);
+      // The images' rows among these tokens take their embeddings.
+      for (size_t i = 0; i < s->image_spans.size(); ++i) {
+        const Sequence::ImageSpan& sp = s->image_spans[i];
+        const int lo = std::max(sp.at, s->prompt_fed), hi = std::min(sp.at + sp.count, s->prompt_fed + n);
+        if (lo >= hi) continue;
+        const auto* base = static_cast<const uint8_t*>(s->image_embeds.at(i).data());
+        if (!base) throw std::runtime_error("an image was not encoded before its rows were read");
+        batch.images.push_back(lx::StepBatch::ImageRows{
+            at + (lo - s->prompt_fed), hi - lo,
+            base + static_cast<size_t>(lo - sp.at) * static_cast<size_t>(config.hidden_size) * 2});
+      }
       s->prompt_fed += n;
       prompt_tokens += static_cast<uint64_t>(n);
       prompt_moved.push_back(s);
@@ -710,7 +821,7 @@ void Engine::Impl::step() {
           PrefixCache::Kind kind;
           kind.persist = k.persist;
           kind.opening = k.opening;
-          snapshot(s, s->prompt_fed, s->request.prompt, kind);  // queued before the next step
+          snapshot(s, s->prompt_fed, s->key, kind);  // queued before the next step
         }
   // How far each prompt has read, said only once the step's work is done, so a reader never runs ahead of the device.
   // The sync is paid only when a request asked to hear (RequestCallbacks::on_prefill).
@@ -1165,8 +1276,7 @@ bool Engine::Impl::covered(const std::shared_ptr<Sequence>& s) const {
     if (w->ended) continue;
     const int reach = w->request.prefill_only ? w->target : static_cast<int>(w->request.prompt.size());
     if (reach < s->target) continue;
-    if (std::equal(s->request.prompt.begin(), s->request.prompt.begin() + s->target, w->request.prompt.begin()))
-      return true;
+    if (std::equal(s->key.begin(), s->key.begin() + s->target, w->key.begin())) return true;
   }
   return false;
 }
@@ -1191,12 +1301,12 @@ bool Engine::Impl::yield_slot() {
 // before it), so the request goes on from there exactly as a cold read would. Only when that is further than the cache
 // would take it.
 bool Engine::Impl::adopt(const std::shared_ptr<Sequence>& s) {
-  const auto& prompt = s->request.prompt;
+  const auto& prompt = s->key;
   for (auto it = running.begin(); it != running.end(); ++it) {
     const std::shared_ptr<Sequence> w = *it;
     if (!w->request.prefill_only || w->prompt_fed <= 0 || w->ended) continue;
     if (w->prompt_fed >= static_cast<int>(prompt.size())) continue;  // the request must read at least one token
-    if (!std::equal(w->request.prompt.begin(), w->request.prompt.begin() + w->prompt_fed, prompt.begin())) continue;
+    if (!std::equal(w->key.begin(), w->key.begin() + w->prompt_fed, prompt.begin())) continue;
     if (cache) {
       PrefixCache::Hit hit;
       if (cache->find(prompt, static_cast<int>(prompt.size()) - 1, hit) && hit.length >= w->prompt_fed) continue;
@@ -1235,7 +1345,7 @@ void Engine::Impl::restore_prefix(const std::shared_ptr<Sequence>& s) {
   s->prompt_fed = 0;
 #ifdef LX_SLOT_STATE
   if (!cache) return;
-  const std::vector<int32_t>& prompt = s->request.prompt;
+  const std::vector<int32_t>& prompt = s->key;  // the cache's key; the model restores from the tokens
   const int limit = s->request.prefill_only ? s->target : static_cast<int>(prompt.size()) - 1;
   if (limit <= 0) return;
   PrefixCache::Hit hit;
@@ -1262,7 +1372,7 @@ void Engine::Impl::restore_prefix(const std::shared_ptr<Sequence>& s) {
     }
   }
   if (found) {
-    model->restore_slot(s->slot, hit.data, hit.length, prompt.data(), stream);
+    model->restore_slot(s->slot, hit.data, hit.length, s->request.prompt.data(), stream);
     check(lx_rt_stream_sync(stream), "waiting for the prefix restore");  // the snapshot may be evicted next
     s->cached = hit.length;
     s->prompt_fed = hit.length;
@@ -1340,6 +1450,7 @@ void Engine::Impl::retire(const std::shared_ptr<Sequence>& s) {
     free_slots.push_back(s->slot);
     s->slot = -1;
   }
+  s->image_embeds.clear();  // the steps that read them are done: its first token's sampling waited for them
 }
 
 // A device failure or shutdown: the engine cannot continue, so every request ends with an error.

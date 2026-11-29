@@ -39,11 +39,14 @@ inline bool has(const char* symbol) {
 // (lx_gemm_skinny, else lx_gemm), the router's fused GEMV and routing (lx_router_route, else lx_spec_gemv_f32 and
 // lx_moe_route), and Metis-1.7's fused decode connection (lx_m17_connect, else the controller product, lx_m17_mhc_write
 // and lx_m17_mhc_read), routing with the latent's norm (lx_m17_route_norm, else lx_m17_route and lx_rmsnorm) and the
-// decode Mamba-3 step (lx_m17_mamba3_decode, else lx_m17_mamba3). doctor does not list them as missing.
+// decode Mamba-3 step (lx_m17_mamba3_decode, else lx_m17_mamba3). The vision tower's kernels (lx_layernorm, lx_gelu,
+// lx_vision_attention) are CUDA's and Metal's: a backend without them reads text and refuses images. doctor does not
+// list them as missing.
 inline bool optional(const std::string& symbol) {
   return symbol.rfind("lx_program_", 0) == 0 || symbol == "lx_gemm_skinny" || symbol == "lx_router_route" ||
          symbol == "lx_gemm_f32_seq" || symbol == "lx_m17_connect" || symbol == "lx_m17_route_norm" ||
-         symbol == "lx_m17_mamba3_decode";
+         symbol == "lx_m17_mamba3_decode" || symbol == "lx_layernorm" || symbol == "lx_gelu" ||
+         symbol == "lx_vision_attention";
 }
 
 // The last message about a missing symbol ("backend CUDA lacks lx_x"), or "" when there was none.

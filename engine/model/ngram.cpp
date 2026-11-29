@@ -203,7 +203,9 @@ int64_t NgramMemory::row_of(int ti, const Context& c) const {
   const uint64_t R = static_cast<uint64_t>(rows_);
   uint64_t key = t.seed;
   for (int off = t.order - 1; off >= 0; --off) {
-    const uint64_t id = c.ids[c.n - off];
+    const uint32_t raw = c.ids[c.n - off];
+    if (raw == kMasked) return -1;
+    const uint64_t id = raw;
     key = (key * t.mult + id + 1) % R;
   }
   return static_cast<int64_t>(key);

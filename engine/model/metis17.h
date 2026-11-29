@@ -44,6 +44,7 @@ class Metis17Model : public Model {
   DecodeTraffic decode_traffic(int context) const override;
   void set_expert_census(bool on) override;
   int vocab_size() const override { return cfg_.vocab_size; }
+  bool enable_images(int pad_token) override;
   std::vector<std::string> placement_notes() const override;
 
   // The n-gram memory, for measurement (its gather statistics).

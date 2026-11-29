@@ -5,6 +5,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
 
 #include <set>
 #include <string>
@@ -93,6 +94,9 @@ struct PlanRequest {
   // A model that does not fit the GPU, or the budget, runs with its experts offloaded (runtime/offload_plan.h).
   size_t vram_budget = 0;
   size_t ram_budget = 0;
+  // Image input, when the checkpoint has a vision tower (Metis-1.7): the tower takes its room from what the sequences
+  // and the decode copies leave, before the prefix cache. --no-vision (LX_NO_VISION=1) turns it off.
+  bool vision = !(std::getenv("LX_NO_VISION") && *std::getenv("LX_NO_VISION") && *std::getenv("LX_NO_VISION") != '0');
 };
 
 // The format of each kind of tensor in a target format: dense projections, routed experts, and latent_up. The
@@ -155,6 +159,8 @@ struct Plan {
   std::set<std::string> bf16x_dropped;  // copy units the room beside the sequences did not hold (metis.h, bf16x_copy_made)
   size_t prefix_device_bytes = 0;  // prefix snapshots kept in device memory (what the model leaves over)
   size_t prefix_host_bytes = 0;    // and in pinned host memory, when the device share is full
+  size_t vision_bytes = 0;         // the vision tower's weights and workspace (model/vision.h); 0: images are off
+  bool vision_streamed = false;    // its weights stay in pinned host memory and stream in a layer at a time
   double decode_ceiling_tps = 0;   // bandwidth / bytes read per token: the most tokens per second one stream can make
   std::string reason;              // why this format: "the format the file stores", "as asked: ..."
   std::string bf16x_reason;        // why the BF16X decode copies are on or off, in one line

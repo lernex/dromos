@@ -1,11 +1,15 @@
 // dromos serve MODEL [--host H] [--port P] [--weights bf16|int8|fp8|nvfp4|bf16x] [--no-bf16x] [--context N]
 //                    [--sequences N] [--no-prefix-cache] [--prefix-dir DIR] [--prefix-disk GB] [--no-prefix-disk]
+//                    [--max-images N] [--no-image-urls]
 //
 // Serves MODEL over the OpenAI API on this machine until Ctrl-C. The weights run in the format the file stores
 // unless --weights names another (runtime/plan.h); a model larger than the GPU runs with its routed experts
 // offloaded. Prompts already read are kept in memory, and the ones a conversation picks up from on disk as well
 // (DIR, by default the cache's prefix/ folder, up to GB gigabytes, 4 by default), so they outlive the server.
+// A model with a vision tower (Metis-1.7) takes images as image_url parts of user messages: data: URLs, and http(s)
+// URLs the server fetches unless --no-image-urls; at most --max-images (16) a request.
 #include <algorithm>
+#include <cctype>
 #include <csignal>
 #include <cstdio>
 #include <filesystem>
@@ -40,6 +44,7 @@ int cmd_serve(int argc, char** argv) {
   double prefix_disk_gb = 4.0;
   bool speculate = true;
   double memory_fraction = 0.92;
+  server::ImageLimits image_limits;
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
     auto value = [&]() -> std::string {
@@ -58,6 +63,8 @@ int cmd_serve(int argc, char** argv) {
     else if (a == "--prefix-disk") prefix_disk_gb = std::stod(value());
     else if (a == "--no-spec") speculate = false;
     else if (a == "--memory-fraction") memory_fraction = std::stod(value());
+    else if (a == "--max-images") image_limits.max_images = std::max(0, std::stoi(value()));
+    else if (a == "--no-image-urls") image_limits.fetch_urls = false;
     else if (name.empty() && a[0] != '-') name = a;
     else throw std::runtime_error("unknown option " + a);
   }
@@ -66,7 +73,8 @@ int cmd_serve(int argc, char** argv) {
                  "usage: dromos serve MODEL [--host 127.0.0.1] [--port 8080] [--name NAME]\n"
                  "                     %s\n"
                  "                     [--context N] [--sequences N] [--no-prefix-cache] [--no-spec]\n"
-                 "                     [--prefix-dir DIR] [--prefix-disk GB] [--no-prefix-disk]\n",
+                 "                     [--prefix-dir DIR] [--prefix-disk GB] [--no-prefix-disk]\n"
+                 "                     [--max-images N] [--no-image-urls]\n",
                  cli::kFormatUsage);
     return 2;
   }
@@ -97,6 +105,7 @@ int cmd_serve(int argc, char** argv) {
   options.model_name = !served.empty() ? served : cli::looks_like_path(name) ? std::filesystem::path(name).filename().string() : name;
   options.model_dir = model.dir.string();
   options.threads = std::max(64, plan.max_slots * 2);
+  options.images = image_limits;
   server::Server server(engine, options);
   g_server = &server;
   std::signal(SIGINT, on_interrupt);
@@ -114,6 +123,14 @@ int cmd_serve(int argc, char** argv) {
     std::fprintf(stderr, ".\n");
   }
   if (!engine.speculation_note().empty()) std::fprintf(stderr, "%s\n", engine.speculation_note().c_str());
+  if (engine.images())
+    std::fprintf(stderr, "Images: image_url parts of user messages, data: URLs%s, up to %d a request.\n",
+                 image_limits.fetch_urls ? " and http(s) URLs" : " only", image_limits.max_images);
+  else if (!engine.images_note().empty()) {
+    std::string note = engine.images_note();  // "images off: ..."
+    note[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(note[0])));
+    std::fprintf(stderr, "%s.\n", note.c_str());
+  }
   if (!engine.placement().empty()) std::fprintf(stderr, "%s", engine.placement().c_str());
   std::fprintf(stderr, "Serving %s on http://%s:%d/v1  (Ctrl-C to stop)\n", name.c_str(), host.c_str(), port);
   const bool ok = server.run();

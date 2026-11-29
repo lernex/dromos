@@ -10,6 +10,8 @@ are in licenses/ in the source, and in share/dromos/licenses/ in every installed
     licenses/cpp-httplib.txt
   JSON for Modern C++ (third_party/nlohmann), MIT License, Copyright (c) 2013-2022 Niels Lohmann
     licenses/nlohmann-json.txt
+  stb_image (third_party/stb), MIT License or public domain, Copyright (c) 2017 Sean Barrett
+    licenses/stb.txt
   Unicode character tables (engine/text/unicode_tables.inc), generated from the Unicode
     Character Database, Unicode License v3, Copyright (c) 1991-2026 Unicode, Inc.
     licenses/unicode.txt
