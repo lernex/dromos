@@ -50,11 +50,12 @@ LABEL org.opencontainers.image.title="Dromos" \
       org.opencontainers.image.version="${DROMOS_VERSION}" \
       org.opencontainers.image.licenses="Apache-2.0"
 # The NVIDIA runtime hooks need these to hand the GPU to the container. curl brings the libcurl.so.4 the engine
-# opens to download models (the package's name differs by Ubuntu release; the package manager picks it).
+# opens to download models and fetch image URLs, and libwebp7 the libwebp.so.7 it opens to read WEBP images (the
+# curl package's library name differs by Ubuntu release; the package manager picks it).
 ENV NVIDIA_VISIBLE_DEVICES=all \
     NVIDIA_DRIVER_CAPABILITIES=compute,utility
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates curl \
+ && apt-get install -y --no-install-recommends ca-certificates curl libwebp7 \
  && rm -rf /var/lib/apt/lists/*
 COPY --from=fetch /opt/dromos /opt/dromos
 RUN ln -s /opt/dromos/bin/dromos /usr/local/bin/dromos \

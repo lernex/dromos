@@ -13,6 +13,7 @@ class Dromos < Formula
 
   depends_on arch: :arm64
   depends_on macos: :sonoma
+  depends_on "webp"
 
   def install
     bin.install "bin/dromos"
