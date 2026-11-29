@@ -20,15 +20,15 @@ TEST_CASE("the format suffix picks the repository") {
   CHECK(resolve("praxis:nvfp4").alias == "praxis");
 }
 
-TEST_CASE("metis-1.7-logos-preview names the public repositories, with the same formats as the others") {
-  CHECK(resolve("metis-1.7-logos-preview").repo == "Lernex/Metis-1.7-Logos-Preview");
-  CHECK(resolve("metis-1.7-logos-preview").alias == "metis-1.7-logos-preview");
-  CHECK(resolve("metis-1.7-logos-preview").format == "bf16");
-  CHECK(resolve("Metis-1.7-Logos-Preview:fp8").repo == "Lernex/Metis-1.7-Logos-Preview-FP8");
-  CHECK(resolve("metis-1.7-logos-preview:nvfp4").repo == "Lernex/Metis-1.7-Logos-Preview-NVFP4");
-  CHECK(resolve("metis-1.7-logos-preview:nvfp4").alias == "metis-1.7-logos-preview");
-  CHECK(resolve("metis-1.7-logos-preview:nvfp4").format == "nvfp4");
-  CHECK_THROWS_AS(resolve("metis-1.7-logos-preview:q4"), std::invalid_argument);
+TEST_CASE("metis-1.7-logos-research-preview names the public repositories, with the same formats as the others") {
+  CHECK(resolve("metis-1.7-logos-research-preview").repo == "Lernex/Metis-1.7-Logos-Research-Preview");
+  CHECK(resolve("metis-1.7-logos-research-preview").alias == "metis-1.7-logos-research-preview");
+  CHECK(resolve("metis-1.7-logos-research-preview").format == "bf16");
+  CHECK(resolve("Metis-1.7-Logos-Research-Preview:fp8").repo == "Lernex/Metis-1.7-Logos-Research-Preview-FP8");
+  CHECK(resolve("metis-1.7-logos-research-preview:nvfp4").repo == "Lernex/Metis-1.7-Logos-Research-Preview-NVFP4");
+  CHECK(resolve("metis-1.7-logos-research-preview:nvfp4").alias == "metis-1.7-logos-research-preview");
+  CHECK(resolve("metis-1.7-logos-research-preview:nvfp4").format == "nvfp4");
+  CHECK_THROWS_AS(resolve("metis-1.7-logos-research-preview:q4"), std::invalid_argument);
 }
 
 TEST_CASE("metis-1.7-preview still names the repositories Studio installed it from, and is no longer offered") {
@@ -41,7 +41,7 @@ TEST_CASE("metis-1.7-preview still names the repositories Studio installed it fr
   int listed = 0, unlisted = 0;
   for (const lx::hub::Alias& a : lx::hub::aliases()) {
     if (a.name == "metis-1.7-preview") unlisted += a.listed ? 0 : 1;
-    if (a.name == "metis-1.7-logos-preview") listed += a.listed ? 1 : 0;
+    if (a.name == "metis-1.7-logos-research-preview") listed += a.listed ? 1 : 0;
   }
   CHECK(listed == 1);
   CHECK(unlisted == 1);
@@ -52,7 +52,7 @@ TEST_CASE("metis-1.7-preview still names the repositories Studio installed it fr
   } catch (const std::invalid_argument& e) {
     offered = e.what();
   }
-  CHECK(offered.find("metis-1.7-logos-preview") != std::string::npos);
+  CHECK(offered.find("metis-1.7-logos-research-preview") != std::string::npos);
   CHECK(offered.find("metis-1.7-preview") == std::string::npos);
 }
 

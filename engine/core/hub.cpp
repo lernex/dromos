@@ -181,7 +181,7 @@ const std::vector<Alias>& aliases() {
   static const std::vector<Alias> list = {
       {"praxis", "Praxis", "Lernex/Metis-1.6-Praxis"},
       {"logos", "Logos", "Lernex/Metis-1.6-Logos"},
-      {"metis-1.7-logos-preview", "Metis-1.7 Logos Preview", "Lernex/Metis-1.7-Logos-Preview"},
+      {"metis-1.7-logos-research-preview", "Metis-1.7 Logos Research Preview", "Lernex/Metis-1.7-Logos-Research-Preview"},
       // The name Studio's installs of the preview were made under, Lernex's own repositories of it
       // (Metis-1.7-Preview, -FP8 and -NVFP4): it resolves for them as it always has, and is no longer offered.
       {"metis-1.7-preview", "Metis-1.7 Preview", "Lernex/Metis-1.7-Preview", false},

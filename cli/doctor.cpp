@@ -376,7 +376,7 @@ int cmd_doctor(int argc, char** argv) {
     if (modelled && dir.empty()) throw std::runtime_error("--modelled needs a model folder");
     if (modelled && req.weights < 0) throw std::runtime_error("--modelled needs --weights: the format to count");
     if (!dir.empty()) {
-      // MODEL is a folder, or an alias or repository installed in the cache (praxis, logos:fp8, metis-1.7-logos-preview),
+      // MODEL is a folder, or an alias or repository installed in the cache (praxis, logos:fp8, metis-1.7-logos-research-preview),
       // as for bench.
       if (!std::filesystem::is_directory(dir)) dir = lx::cli::find_model(dir, false).dir.string();
       const lx::MetisConfig config = lx::load_config(dir);
