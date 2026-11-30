@@ -10,7 +10,7 @@
 //
 // Measured on RealWorldQA (765 image questions, thinking on, greedy, NVFP4, one request at a time): 86 replies ended
 // inside their reasoning. With the rule all 86 went on to an answer of a few tokens, none ended again at once, and the
-// score went from 44.4% to 51.4%. Asked an open question about an image ("What is this?") the model ends inside its
+// score went from 44.4% to 51.1%. Asked an open question about an image ("What is this?") the model ends inside its
 // reasoning nearly every time, and the answer it then writes often says the reasoning again (docs/METIS17.md).
 //
 // Where it applies: formats whose reasoning ends with one token (metis-chat/v2), and the tokenizer's end-of-turn ids

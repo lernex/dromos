@@ -394,6 +394,19 @@ the tower out.
 (base64) or `http(s)` URLs, up to 16 per request (`--max-images N`); `--no-image-urls` reads `data:` URLs only.
 `dromos run MODEL --image PATH` attaches a file to the first message, and `/image PATH` attaches one to the next.
 
+**A reply that ends inside its reasoning.** Asked about an image with thinking on, the model often writes its answer
+inside its reasoning and then samples the end of turn, with no `<|think_end|>` before it. That reply is reasoning with
+no content: nothing for a client that shows the content, and a wrong answer to a benchmark that scores it. The engine
+takes the first end of turn sampled while the reasoning is open as `<|think_end|>` instead
+(`engine/runtime/think_close.h`), once a reply. The model reads its closed reasoning, writes the answer and ends the
+turn itself; a second end of turn ends the reply, so a reply is never held open. The choice then says
+`"reasoning_closed_by_engine": true` (a stream's last chunk does), `/health` counts them under `reasoning`, and
+`"close_reasoning": false` on a request leaves the reply as the model wrote it. The rule covers the tokenizer's
+end-of-turn ids only: a request's own stop ids and stop strings end the reply wherever they fall. A reply under a
+grammar (a required tool call, `response_format`) never needs it, because its mask rules the end of turn out until the
+reasoning is closed. The written token reports the log-probability of the end of turn it stands for, and
+`top_logprobs` shows that end of turn first.
+
 **Checks.** `tools/m17_vision_check.py` compares the tower's output (`dromos vision MODEL IMAGE... --out DIR`) with the
 training code's tower. `tools/m17_vision_logits.py` scores the first token of image prompts (`dromos vision MODEL
 --cases CASES.json --top TOP.json`) against the native model's logits, or one backend against another with
@@ -424,10 +437,32 @@ training code's tower. `tools/m17_vision_logits.py` scores the first token of im
   FP8's tower streams on this card and costs the same as NVFP4's resident one at 1,024 tokens. The tower runs at
   75 to 81 TFLOPS in BF16 for a large image. On the M5 a 1,024-token image takes the tower about 0.6 s. Its attention
   is a third of that.
-- RealWorldQA in think mode, greedy, at most 4,096 tokens a reply, scored on the reply's first word:
-  - The first 100 questions: NVFP4 47 (vLLM 52 and SGLang 45 through the same client). Dromos and vLLM give the
-    same reply to 59 of them, and each is right where the other is wrong about as often (13 and 18).
-  - All 765 questions: NVFP4 41.7%, FP8 42.75%.
+- RealWorldQA in think mode, greedy, at most 4,096 tokens a reply, scored on the reply's content
+  (`tools/m17_vision_eval.py`), all 765 questions, one request at a time (`--concurrency 1`):
+
+| | as the model writes it (`"close_reasoning": false`) | with the engine's rule |
+|---|---|---|
+| NVFP4 | 44.44% (340 right; 86 replies ended inside their reasoning) | 51.11% (391 right) |
+| FP8 | 44.44% (340 right; 95 replies ended inside their reasoning) | 50.33% (385 right) |
+
+  The rule closed 86 NVFP4 replies and 95 FP8 ones, the same questions that ended inside their reasoning without
+  it. Every one went on to an answer, a letter or a word (2 more tokens at the median, 7 at most), and none ended
+  again at once: 51 of the NVFP4 answers and 45 of the FP8 ones were right, and no reply that was right became wrong.
+  The replies the rule never touched (679 and 670) are the same in both runs, word for word.
+  - Open questions about an image ("What is this?", "Describe this image." and two more, over 80 of the photos, at
+    most 1,024 tokens, NVFP4): left to itself the model ended 79 of the 80 replies inside its reasoning. With the
+    rule all 79 went on to an answer. 58 of those answers are the reasoning again (at least 80% the same text), which
+    makes these replies about twice as long: 7,484 tokens for the 80 as the model writes them, 13,763 with the rule.
+    The rest are shorter or reworded, down to one sentence.
+  - Text questions (40, NVFP4): the model closed its own reasoning in all 40, and every reply is the same with the
+    rule and without it.
+  - Several requests at once do not reproduce these figures run to run: a batched step's arithmetic depends on what
+    shares it (README, `--batch-invariant`), and which replies end inside their reasoning changes with it. Four
+    requests at a time, two runs gave different text for 163 of the 670 replies the rule never touched, and 101 of
+    them changed between right and wrong (40 one way, 61 the other). The 0.3.0 figures this section gave came from
+    runs with many requests at once and no rule: NVFP4 41.7%, FP8 42.75% over all 765, and 47 of the first 100
+    (vLLM 52 and SGLang 45 through the same client; Dromos and vLLM gave the same reply to 59 of them, and each was
+    right where the other was wrong about as often, 13 and 18).
   - Direct mode, 200 questions at the folder's direct sampling: NVFP4 46.5% (the paper reports 44.84).
 
   The paper's think score, 54.90, comes from its own harness with uncapped thinking.
