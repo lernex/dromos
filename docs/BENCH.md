@@ -1,4 +1,48 @@
-# Batched serving and prefill: Dromos against vLLM
+# Batched serving and prefill: Dromos against vLLM and SGLang
+
+## Metis-1.7 Logos Research Preview: Dromos, vLLM and SGLang on one card
+
+Measured 2026-11-29 on one RTX 5070 Ti (16 GB, driver 595.91.07), one engine at a time with nothing else on the GPU.
+Every engine served the same requests through its own OpenAI-compatible server, from one client,
+[`scripts/bench/bench_serve.py`](../scripts/bench/bench_serve.py): a unique 128-token prompt per conversation, answered
+with exactly 256 tokens (`ignore_eos`; every stream of every round returned 256), greedy, with thinking off, an
+8,192-token context and prefix caching off. Output tokens a second, all conversations together; time to the first token
+for one conversation. Medians of three rounds after a warm-up.
+
+**NVFP4**
+
+| | One conversation | 8 at once | 32 at once | First token, short prompt | First token, 4,096-token prompt |
+|---|---:|---:|---:|---:|---:|
+| Dromos | **233** | **777** | **1,297** | **60 ms** | **481 ms** |
+| vLLM | 43 | 248 | 690 | 120 ms | 737 ms |
+| SGLang | 39 | 178 | 578 | 158 ms | 1,125 ms |
+
+**FP8**
+
+| | One conversation | 8 at once | 32 at once | First token, short prompt | First token, 4,096-token prompt |
+|---|---:|---:|---:|---:|---:|
+| Dromos | **201** | **629** | **816** | **66 ms** | **521 ms** |
+| vLLM | 36 | 89 | 98 | 629 ms | 838 ms |
+| SGLang | 32 | 82 | 95 | 627 ms | 1,278 ms |
+
+Engines and settings:
+
+- **Dromos 0.3.0** from the public installer, `dromos serve <folder> --context 8192 --no-prefix-cache --no-prefix-disk`.
+- **vLLM 0.31.0 with `vllm-metis` 0.3.0**, `--max-model-len 8192 --no-enable-prefix-caching`, and
+  `--gpu-memory-utilization 0.95` in FP8. At 8,192 tokens FP8 holds 4 conversations at once on this card, so 8 and 32
+  run in turns, and the figures include the wait.
+- **SGLang 0.5.22 with `sglang-metis` 0.3.1**, `--context-length 8192 --disable-radix-cache`. NVFP4 adds
+  `--max-total-tokens 65536 --cuda-graph-max-bs-decode 32`: without them SGLang runs about 21 conversations at once and
+  decodes past 8 without CUDA graphs (32 at once fell to 151 tokens a second). FP8 adds `--mem-fraction-static 0.88
+  --chunked-prefill-size 512`: at the default chunk a 4,096-token prompt runs out of memory. FP8 holds 3 conversations
+  at once, so 8 and 32 run in turns.
+
+The 1-conversation figures move between runs by a few tokens a second (SGLang NVFP4 gave 33.5 to 39.5; the table keeps
+its best). `dromos bench` measures the engine without HTTP and gives somewhat higher Dromos numbers (NVFP4 267 / 946 /
+1,397 at 1 / 8 / 32; `docs/METIS17.md`), so set Dromos against the other engines with this table, not that one.
+
+## Metis-1.6: Dromos against vLLM
+
 
 Status: partial. The vLLM cells, the prefix-cache check and the Logos FP8 runs at a 1024-token context and 0.96 GPU
 memory are measured (the Logos section). The Dromos format sweep (every format, the serve view, prefill, spec-check and
