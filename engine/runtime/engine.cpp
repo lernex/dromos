@@ -1050,9 +1050,6 @@ bool Engine::Impl::accept(const std::shared_ptr<Sequence>& s, int32_t token, flo
 // A decoding sequence may verify drafts: it has its first token and its prompt is in. Constrained sequences draft under
 // their grammar's masks (spec_step).
 // Its penalties are judged row by row by the verify step, as the plain sampler judges them (SpecDecoder::verify).
-// A constrained row never speculates: a verify step has no grammar mask, so a draft the schema forbids would be
-// accepted or rejected by the target alone. Constrained rows (q.json for response_format, q.grammar for tool calls)
-// always take the plain step, where the mask is applied before every sample.
 bool Engine::Impl::spec_eligible(const std::shared_ptr<Sequence>& s) const {
   if (!spec) return false;
   const Sequence& q = *s;

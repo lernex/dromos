@@ -422,14 +422,16 @@ def test_json_schema_reply_parses_and_matches(client):
     assert isinstance(obj["tags"], list) and len(obj["tags"]) <= 5 and all(isinstance(t, str) for t in obj["tags"])
 
 
-def test_json_schema_lone_stream_stays_valid_and_never_speculates(server):
+def test_json_schema_lone_stream_stays_valid_where_speculation_runs(server):
     base, _ = server
 
     def spec():
         return requests.get(base + "/health", timeout=10).json()["speculation"]
 
     # A repeated phrase gives prompt lookup drafts to propose. The same request without response_format is the control:
-    # alone in flight it verifies drafts. The json_schema request, also alone in flight, must verify none.
+    # alone in flight it verifies drafts. The json_schema request, also alone in flight, may verify drafts too, each
+    # masked by the grammar's state (test_grammar_spec.py holds that to the reply --no-spec gives): its reply must
+    # still be the schema's.
     body = {
         "model": "praxis",
         "messages": [{"role": "user", "content": "Describe this as JSON: " + "the Rosetta Stone, " * 12}],
@@ -446,8 +448,7 @@ def test_json_schema_lone_stream_stays_valid_and_never_speculates(server):
     r = requests.post(base + "/v1/chat/completions", json=body)
     r.raise_for_status()
     after = spec()
-    assert after["verify_steps"] == control["verify_steps"], "a constrained lone stream must not speculate"
-    assert after["drafted"] == control["drafted"] and after["accepted"] == control["accepted"], after
+    assert after["accepted"] <= after["drafted"] and after["drafted"] >= control["drafted"], after
     choice = r.json()["choices"][0]
     assert choice["finish_reason"] == "stop", choice
     obj = json.loads(choice["message"]["content"])
