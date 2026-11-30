@@ -31,6 +31,7 @@
 #include "runtime/scheduler.h"
 #include "runtime/speculative.h"
 #include "runtime/json_grammar.h"
+#include "runtime/think_close.h"
 #include "runtime/tool_grammar.h"
 
 namespace lx::runtime {
@@ -130,6 +131,7 @@ struct Sequence {
   GenerateRequest request;
   std::unique_ptr<ToolGrammar> grammar;               // when the request must call a tool
   std::unique_ptr<JsonGrammar> json;                  // when the reply must be JSON of a given shape
+  ThinkClose think;                                   // a thinking reply's open reasoning (think_close.h)
   RequestCallbacks callbacks;
   std::vector<int32_t> stop_ids;                       // the request's, plus the tokenizer's end ids
   std::unique_ptr<lx::text::Tokenizer::Stream> detok;  // null without a tokenizer
@@ -504,6 +506,11 @@ uint64_t Engine::submit(GenerateRequest request, RequestCallbacks callbacks) {
     format.think_end = chat.think_end;
     seq->json = std::make_unique<JsonGrammar>(m.json_program(format), *m.vocab_index);
   }
+  // A thinking reply's end of turn inside its reasoning is taken as the reasoning's end (think_close.h): where that
+  // end is one token, and the reply has no grammar, whose mask already keeps the turn open until the reasoning closes.
+  if (request.thinking && request.close_thinking && chat.v2 && m.tokenizer && !request.ignore_eos &&
+      !request.prefill_only && !seq->grammar && !seq->json)
+    seq->think = ThinkClose(m.tokenizer->token_id(chat.think_end), m.tokenizer->stop_ids());
   seq->key = request.prompt;
   for (size_t i = 0; i < spans.size(); ++i) {
     // An image's positions key as negative ids from its digest: no text token, and the same only for the same image.
@@ -958,6 +965,16 @@ void Engine::Impl::sample(const std::vector<int>& rows, const std::vector<std::s
 bool Engine::Impl::accept(const std::shared_ptr<Sequence>& s, int32_t token, float logprob, const int32_t* top_ids_row,
                           const float* top_lp_row, int top_n, bool feed) {
   Sequence& q = *s;
+  // An end of turn inside the reasoning is the reasoning's end, once a reply (think_close.h). The token keeps the
+  // log-probability of the end of turn it stands for.
+  if (q.think.open()) {
+    const int32_t sampled = token;
+    token = q.think.take(sampled);
+    if (token != sampled) {
+      std::lock_guard<std::mutex> lock(mu);
+      stats.think_closed += 1;
+    }
+  }
   if (std::find(q.stop_ids.begin(), q.stop_ids.end(), token) != q.stop_ids.end()) {
     end(s, FinishReason::Stop, "", true);
     return true;
@@ -1065,6 +1082,13 @@ bool Engine::Impl::spec_step(const std::shared_ptr<Sequence>& s) {
   Draft draft;
   if (r.max_drafts > 0) draft = q.drafter->propose(r);
   if (static_cast<int>(draft.tokens.size()) > r.max_drafts) draft.tokens.resize(static_cast<size_t>(r.max_drafts));
+  // While the reasoning is open, an end of turn becomes the reasoning's end (think_close.h). Only a sampled token can:
+  // a draft the step feeds is in the model's state as it stands. So the drafts stop before one, and the row samples it.
+  if (q.think.open()) {
+    size_t kept = 0;
+    while (kept < draft.tokens.size() && !q.think.replaces(draft.tokens[kept])) kept += 1;
+    draft.tokens.resize(kept);
+  }
   if (draft.tokens.empty()) {
     q.drafter->observe(0, 0, stream);  // a step without drafts is a plain one: the adaptive length still learns from it
     return false;
@@ -1241,6 +1265,7 @@ void Engine::Impl::end(const std::shared_ptr<Sequence>& s, FinishReason reason, 
   result.spec_steps = s->spec_steps;
   result.spec_drafted = s->spec_drafted;
   result.spec_accepted = s->spec_accepted;
+  result.think_closed = s->think.wrote();
   if (s->callbacks.on_finish) {
     try {
       s->callbacks.on_finish(result);

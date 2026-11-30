@@ -427,7 +427,9 @@ class Wire {
     }
     if (!role_sent_ && chat_) out += sse(chunk_with(json::object({{"role", "assistant"}, {"content", ""}}), nullptr, nullptr));
     const char* reason = finish_name(r.reason, tools_);
-    out += sse(chat_ ? chunk_with(json::object(), reason, nullptr, true) : chunk_text("", reason, nullptr));
+    json last = chat_ ? chunk_with(json::object(), reason, nullptr, true) : chunk_text("", reason, nullptr);
+    if (r.think_closed) last["choices"][0]["reasoning_closed_by_engine"] = true;
+    out += sse(last);
     if (include_usage_) {
       json usage_chunk = base_chunk();
       usage_chunk["choices"] = json::array();
@@ -480,6 +482,9 @@ class Wire {
       choice["logprobs"] = logprobs_ ? legacy_logprobs(deltas) : json(nullptr);
     }
     choice["finish_reason"] = finish_name(r.reason, tools);
+    // The reply sampled its end of turn inside its reasoning, and the engine closed the reasoning there instead
+    // (runtime/think_close.h). Said only when it happened.
+    if (r.think_closed) choice["reasoning_closed_by_engine"] = true;
     json out = base_chunk();
     out["object"] = chat_ ? "chat.completion" : "text_completion";
     out["choices"] = json::array({choice});
@@ -703,6 +708,8 @@ bool Server::run() {
     health["speculation"] = {{"verify_steps", st.spec_steps},
                              {"drafted", st.spec_drafted},
                              {"accepted", st.spec_accepted}};
+    // Thinking replies that sampled their end of turn inside their reasoning, which the engine closed for them.
+    health["reasoning"] = {{"closed_by_engine", st.think_closed}};
     // The prefix cache: requests that started from a snapshot, the prompt tokens they skipped, the snapshots taken,
     // and the bytes the cache holds now.
     health["prefix"] = {{"hits", st.prefix_hits},
@@ -756,6 +763,8 @@ bool Server::run() {
       job.request.sampling.top_logprobs = job.top_logprobs;
       // Same as /v1/completions: a benchmark client asks for exactly max_tokens.
       job.request.ignore_eos = body.value("ignore_eos", false);
+      // Dromos's close_reasoning: false leaves a thinking reply that ends inside its reasoning as the model wrote it.
+      job.request.close_thinking = body.value("close_reasoning", true);
 
       bool has_tools = false;
       const std::string tools_text = read_tools(body, has_tools);

@@ -52,6 +52,9 @@ struct GenerateRequest {
   std::vector<int32_t> stop_ids;    // extra ids that end the reply (the tokenizer's end ids always do)
   std::vector<std::string> stop_strings;  // end the reply when one appears; the text before it is kept
   bool thinking = true;             // the reply's reasoning is split off when true, as the template does
+  // A thinking reply that samples its end of turn with the reasoning still open goes on instead: that token is taken
+  // as the reasoning's end, once (think_close.h). False leaves the reply as the model wrote it.
+  bool close_thinking = true;
   bool ignore_eos = false;          // keep going past end ids (benchmarks)
   // When set, the reply after its reasoning is a tool call the grammar allows (tool_choice required
   // or named). Needs a tokenizer.
@@ -104,6 +107,9 @@ struct RequestResult {
   int spec_steps = 0;
   int spec_drafted = 0;
   int spec_accepted = 0;
+  // The engine wrote the token that ends this reply's reasoning, in place of an end of turn the model sampled with the
+  // reasoning open (think_close.h).
+  bool think_closed = false;
 };
 
 // How far the prompt has been read, before the reply's first token. `processed` counts the tokens the prefix cache
@@ -174,6 +180,7 @@ struct EngineStats {
   uint64_t spec_steps = 0;            // verify steps of a lone stream (prompt-lookup drafts checked in one step)
   uint64_t spec_drafted = 0;          // draft tokens those verify steps checked
   uint64_t spec_accepted = 0;         // draft tokens the target accepted
+  uint64_t think_closed = 0;          // replies whose reasoning the engine closed (think_close.h)
 };
 
 class Engine {

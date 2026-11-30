@@ -15,6 +15,12 @@ right when the reply, with an "Answer:" prefix, surrounding brackets and trailin
 reference answer ignoring case, or when the reference is an option letter and the reply starts with that letter
 followed by a period, a bracket or a space. Needs pyarrow and Pillow. Prints the accuracy and writes one line per
 question.
+
+A thinking reply that samples its end of turn inside its reasoning has no content to score. Dromos closes the reasoning
+there so the reply goes on to its answer (engine/runtime/think_close.h); the summary counts those replies, and
+--close-reasoning off asks for the replies as the model wrote them. Use --concurrency 1 to compare two runs reply for
+reply: a batched step's arithmetic depends on what shares it, so which replies end that way changes between runs
+(or serve with --batch-invariant).
 """
 
 import argparse
@@ -63,12 +69,13 @@ def correct(reply, answer):
     return len(a) == 1 and a.isalpha() and re.match(re.escape(a) + r"([\.\)\s:]|$)", r) is not None
 
 
-def ask(server, model, row, max_tokens, timeout, think, temperature):
+def ask(server, model, row, max_tokens, timeout, think, temperature, close_reasoning=True):
     body = {
         "model": model,
         "max_tokens": max_tokens,
         "chat_template_kwargs": {"enable_thinking": think},
         **({} if temperature is None else {"temperature": temperature}),
+        **({} if close_reasoning else {"close_reasoning": False}),
         "messages": [{"role": "user", "content": [
             {"type": "image_url", "image_url": {"url": png_data_url(row["image"]["bytes"])}},
             {"type": "text", "text": row["question"]},
@@ -82,6 +89,7 @@ def ask(server, model, row, max_tokens, timeout, think, temperature):
     choice = out["choices"][0]
     return {"content": choice["message"].get("content") or "",
             "reasoning": choice["message"].get("reasoning_content") or "", "finish_reason": choice["finish_reason"],
+            "closed_by_engine": bool(choice.get("reasoning_closed_by_engine")),
             "prompt_tokens": out["usage"]["prompt_tokens"], "completion_tokens": out["usage"]["completion_tokens"],
             "seconds": time.time() - t}
 
@@ -96,6 +104,8 @@ def main():
     ap.add_argument("--first", type=int, help="the first N questions instead of a random draw")
     ap.add_argument("--concurrency", type=int, default=24)
     ap.add_argument("--think", choices=["on", "off"], default="on")
+    ap.add_argument("--close-reasoning", choices=["on", "off"], default="on",
+                    help="off: replies that end inside their reasoning stay as the model wrote them")
     ap.add_argument("--temperature", type=float, help="default: the folder's sampling (0: greedy)")
     ap.add_argument("--max-tokens", type=int, default=32768)
     ap.add_argument("--timeout", type=float, default=3600)
@@ -115,15 +125,16 @@ def main():
 
     results, t0 = [], time.time()
     with concurrent.futures.ThreadPoolExecutor(a.concurrency) as pool:
-        futures = {pool.submit(ask, a.server, model, rows[i], a.max_tokens, a.timeout, a.think == "on", a.temperature): i for i in idx}
+        futures = {pool.submit(ask, a.server, model, rows[i], a.max_tokens, a.timeout, a.think == "on", a.temperature,
+                               a.close_reasoning == "on"): i for i in idx}
         for k, f in enumerate(concurrent.futures.as_completed(futures), 1):
             i = futures[f]
             try:
                 r = f.result()
                 r["error"] = None
             except Exception as e:  # noqa: BLE001 (a failed request is scored wrong and reported)
-                r = {"content": "", "reasoning": "", "finish_reason": "error", "prompt_tokens": 0, "completion_tokens": 0,
-                     "seconds": 0.0, "error": str(e)}
+                r = {"content": "", "reasoning": "", "finish_reason": "error", "closed_by_engine": False,
+                     "prompt_tokens": 0, "completion_tokens": 0, "seconds": 0.0, "error": str(e)}
             r.update({"index": i, "answer": rows[i]["answer"], "correct": correct(r["content"], rows[i]["answer"])})
             results.append(r)
             if k % 20 == 0 or k == len(idx):
@@ -137,6 +148,11 @@ def main():
     tokens = [x["completion_tokens"] for x in results if x["error"] is None]
     print("RealWorldQA, think %s, %d questions: %.2f%% (%d right), %d errors, %d hit max_tokens, %.0f tokens a reply on average"
           % (a.think, len(results), 100.0 * right / len(results), right, errors, truncated, sum(tokens) / max(1, len(tokens))))
+    closed = [x for x in results if x["closed_by_engine"]]
+    unclosed = [x for x in results if x["error"] is None and x["finish_reason"] == "stop" and not x["content"].strip()
+                and x["reasoning"].strip()]
+    print("reasoning the engine closed: %d (%d of them right); replies that ended inside their reasoning: %d"
+          % (len(closed), sum(x["correct"] for x in closed), len(unclosed)))
     if a.out:
         with open(a.out, "w") as f:
             for x in results:

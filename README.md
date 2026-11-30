@@ -73,6 +73,13 @@ llama.cpp's server says it: chunks with empty `choices` and `"prompt_progress": 
 of `total - cache`. One comes as the request starts, one after each step that read part of the prompt (once the device
 has finished it), and the last says `processed == total`. Only such a request pays a device sync per prefill step.
 
+A thinking reply that samples its end of turn before it has closed its reasoning goes on instead of ending there: the
+engine takes that token as the reasoning's end, once a reply, and the model writes its answer and ends the turn
+itself. Metis-1.7 Logos Research Preview does this on questions about images, where the reply would otherwise be
+reasoning with no content. The reply's choice then carries `"reasoning_closed_by_engine": true` (a stream's last
+chunk does), `/health` counts them under `reasoning`, and a request with `"close_reasoning": false` gets the reply as
+the model wrote it. [docs/METIS17.md](docs/METIS17.md) has what it measures.
+
 ### Images
 
 Metis-1.7 Logos Research Preview reads images. Send them as OpenAI `image_url` parts of a user message, as a
