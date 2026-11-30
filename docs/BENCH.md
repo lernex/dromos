@@ -6,24 +6,25 @@ Measured 2026-11-29 on one RTX 5070 Ti (16 GB, driver 595.91.07), one engine at 
 Every engine served the same requests through its own OpenAI-compatible server, from one client,
 [`scripts/bench/bench_serve.py`](../scripts/bench/bench_serve.py): a unique 128-token prompt per conversation, answered
 with exactly 256 tokens (`ignore_eos`; every stream of every round returned 256), greedy, with thinking off, an
-8,192-token context and prefix caching off. Output tokens a second, all conversations together; time to the first token
-for one conversation. Medians of three rounds after a warm-up.
+8,192-token context and prefix caching off. Output tokens a second: for one conversation, how fast the answer streams
+once it starts, with its time to the first token beside it; for 8 and 32 at once, every token they produced over the
+whole run. Medians of three rounds after a warm-up.
 
 **NVFP4**
 
 | | One conversation | 8 at once | 32 at once | First token, short prompt | First token, 4,096-token prompt |
 |---|---:|---:|---:|---:|---:|
-| Dromos | **233** | **777** | **1,297** | **60 ms** | **481 ms** |
-| vLLM | 43 | 248 | 690 | 120 ms | 737 ms |
-| SGLang | 39 | 178 | 578 | 158 ms | 1,125 ms |
+| Dromos | **246** | **777** | **1,297** | **60 ms** | **481 ms** |
+| vLLM | 44 | 248 | 690 | 120 ms | 737 ms |
+| SGLang | 40 | 178 | 578 | 158 ms | 1,125 ms |
 
 **FP8**
 
 | | One conversation | 8 at once | 32 at once | First token, short prompt | First token, 4,096-token prompt |
 |---|---:|---:|---:|---:|---:|
-| Dromos | **201** | **629** | **816** | **66 ms** | **521 ms** |
-| vLLM | 36 | 89 | 98 | 629 ms | 838 ms |
-| SGLang | 32 | 82 | 95 | 627 ms | 1,278 ms |
+| Dromos | **212** | **629** | **816** | **66 ms** | **521 ms** |
+| vLLM | 39 | 89 | 98 | 629 ms | 838 ms |
+| SGLang | 35 | 82 | 95 | 627 ms | 1,278 ms |
 
 Engines and settings:
 
@@ -37,8 +38,8 @@ Engines and settings:
   --chunked-prefill-size 512`: at the default chunk a 4,096-token prompt runs out of memory. FP8 holds 3 conversations
   at once, so 8 and 32 run in turns.
 
-The 1-conversation figures move between runs by a few tokens a second (SGLang NVFP4 gave 33.5 to 39.5; the table keeps
-its best). `dromos bench` measures the engine without HTTP and gives somewhat higher Dromos numbers (NVFP4 267 / 946 /
+The 1-conversation figures move between runs by a few tokens a second. Counting the wait for the first token as well,
+one conversation in NVFP4 runs at 233 in Dromos, 43 in vLLM and 39 in SGLang. `dromos bench` measures the engine without HTTP and gives somewhat higher Dromos numbers (NVFP4 267 / 946 /
 1,397 at 1 / 8 / 32; `docs/METIS17.md`), so set Dromos against the other engines with this table, not that one.
 
 ## Metis-1.6: Dromos against vLLM
