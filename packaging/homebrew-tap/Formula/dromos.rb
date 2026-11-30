@@ -6,9 +6,9 @@
 class Dromos < Formula
   desc "Metis inference engine on the Metal GPU of an Apple silicon Mac"
   homepage "https://github.com/lernex/dromos"
-  url "https://github.com/lernex/dromos/releases/download/v0.3.0/dromos-darwin-arm64.tar.gz"
-  version "0.3.0"
-  sha256 "170e284d99c1da6f1f074ab84eb17339927bd8596f13aa32bcfb4892942b47ce"
+  url "https://github.com/lernex/dromos/releases/download/v0.3.1/dromos-darwin-arm64.tar.gz"
+  version "0.3.1"
+  sha256 "29c2c54b38559ab8020756f11d4e40c6e6b7313c08556e566ac7b2ab96ba0665"
   license "Apache-2.0"
 
   depends_on arch: :arm64
