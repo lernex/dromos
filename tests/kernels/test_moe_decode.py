@@ -16,6 +16,7 @@ from conftest import close
 from formats import FORMATS, W_BF16, W_FP8, W_INT8, W_NVFP4, stack_weight
 
 METIS = (1024, 512, 4)  # L, I, top_k of Praxis
+METIS17 = (512, 896, 16)  # L, I and slots of Metis-1.7's first pass, the slots it leaves empty null (id -1)
 
 
 def workspace_bytes(lx, T, I, top_k):
@@ -31,6 +32,8 @@ def experts_reference(latent, ids, weights, gu, dn):
     x = latent.double()
     out = torch.zeros(x.shape[0], x.shape[1], dtype=torch.float64, device=x.device)
     for e in ids.unique().tolist():
+        if e < 0:
+            continue  # a null slot: no expert, nothing in the sum
         for k in range(ids.shape[1]):
             rows = (ids[:, k] == e).nonzero().squeeze(1)
             if rows.numel() == 0:
@@ -81,6 +84,19 @@ def test_metis_shapes(lx, T, fmt):
     gu = stack_weight(FORMATS[fmt], E, 2 * I, L, seed=T + 1)
     dn = stack_weight(FORMATS[fmt], E, L, I, seed=T + 2)
     latent, ids, weights = make_inputs(T, E, L, I, top_k, seed=T * 13)
+    check(lx, latent, ids, weights, gu, dn, I, top_k)
+
+
+@pytest.mark.parametrize("fmt", list(FORMATS))
+@pytest.mark.parametrize("T", [1, 8])
+def test_metis17_slots(lx, T, fmt):
+    # Sixteen slots a token, some of them null: every backend takes what Metis-1.7's decode step passes.
+    L, I, top_k = METIS17
+    E = 64
+    gu = stack_weight(FORMATS[fmt], E, 2 * I, L, seed=T + 51)
+    dn = stack_weight(FORMATS[fmt], E, L, I, seed=T + 52)
+    latent, ids, weights = make_inputs(T, E, L, I, top_k, seed=T * 17)
+    ids[:, 1::3] = -1
     check(lx, latent, ids, weights, gu, dn, I, top_k)
 
 

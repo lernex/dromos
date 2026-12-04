@@ -532,7 +532,9 @@ int lx_moe_experts_decode(const void* latent, const int32_t* ids, const float* w
   LX_PROFILE("moe_experts_decode");
   (void)stream;
   if (T <= 0) return kOk;
-  if (T > 8 || top_k > 8) return fail(kInvalid);
+  // Up to 16 slots a token, as the GPU kernels take: Metis-1.7's first pass routes 16 (null slots included), and a
+  // bound of 8 here failed its first decoded token on the CPU backend.
+  if (T > 8 || top_k > 16) return fail(kInvalid);
   if (int e = check_common(latent, ids, weights, out, L, I, top_k)) return e;
   if (!gate_up || !down) return fail(kInvalid);
   if (gate_up->type == LX_W_BF16X || down->type == LX_W_BF16X) {
