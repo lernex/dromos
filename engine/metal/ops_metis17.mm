@@ -2,6 +2,10 @@
 // engine/cuda/metis17.cu implements them. One dispatch per kernel. Every output is written by one thread, so a row's
 // bits never depend on the other rows of its step.
 #include <algorithm>
+#include <array>
+#include <mutex>
+#include <unordered_map>
+#include <vector>
 
 #include "metal/backend.h"
 #include "metal/kernels/args.h"
@@ -18,6 +22,8 @@ constexpr int kHeads = 16;       // attention heads
 constexpr int kDh = 256;         // attention head dim
 constexpr int kWindow = 128;     // the window ring
 constexpr int kMhcMaxD = 2048;   // the hyper-connection kernel: 256 threads x 8 columns
+constexpr int kConnMixCols = 256;  // and its mix: columns per threadgroup
+constexpr int kConnPart = 36;    // floats per column group's sums (kernels/metis17.metal, kM17ConnPart)
 constexpr int kMaxSlots = 16;    // routed slots per token
 constexpr int kMaxExperts = 512; // routing: 32 lanes x 16 experts
 constexpr int kStride = 16;      // tokens of a CSA selection group
@@ -52,6 +58,31 @@ M17CacheArgs cache_shape(const lx_m17_cache* c) {
   r.cap = c->cap;
   r.ratio = c->ratio;
   return r;
+}
+
+// Per-stream scratch, one buffer per use (kScratch*), so two uses never look like a hazard to each other. Old buffers
+// are kept when one grows: a recorded step may still point into them.
+enum { kScratchConnect, kScratchCount };
+void* m17_scratch(void* stream, int which, size_t bytes) {
+  struct Scratch {
+    void* ptr = nullptr;
+    size_t bytes = 0;
+    std::vector<void*> old;
+  };
+  static std::mutex mu;
+  static std::unordered_map<Stream*, std::array<Scratch, kScratchCount>> scratch;
+  std::lock_guard<std::mutex> g(mu);
+  Scratch& s = scratch[stream_of(stream)][which];
+  if (s.bytes < bytes) {
+    if (s.ptr) s.old.push_back(s.ptr);
+    void* p = nullptr;
+    // Doubling, so a step count that creeps up keeps few old buffers.
+    const size_t want = std::max({bytes, 2 * s.bytes, size_t{256} << 10});
+    if (Device::get().alloc(&p, want) != kOk) return nullptr;
+    s.ptr = p;
+    s.bytes = want;
+  }
+  return s.ptr;
 }
 
 }  // namespace
@@ -99,6 +130,51 @@ int lx_m17_mhc_write(float* streams, const float* write, const float* update, fl
   a.T = T;
   a.D = D;
   return k.launch(stream, a, size2(ceil_div(D, 256), NSUInteger(T)), size2(256, 1));
+}
+
+// The fused decode connection (kernels/metis17.metal, m17_connect_part and m17_connect_mix): the column groups' sums go
+// through a per-stream scratch buffer [T, G, 36].
+int lx_m17_connect(float* streams, const lx_m17_connect_args* args, int T, int D, void* stream) {
+  static Kernel part_k("m17_connect_part"), mix_k("m17_connect_mix");
+  if (D <= 0 || D > kMhcMaxD) return kNotSupported;
+  if (T <= 0) return kOk;
+  if (!args) return kInvalidValue;
+  const lx_m17_connect_args& c = *args;
+  if (!streams || !c.controller || !c.base || !c.alpha || !c.norm_w || !c.h || !c.write_out || (c.write && !c.update) ||
+      (c.gate && !c.src))
+    return kInvalidValue;
+  // Columns per threadgroup: 32 in the sums (four simdgroups, six controller rows each), kConnMixCols in the mix.
+  const int G = int(ceil_div(D, 32));
+  const int W2 = std::min(kConnMixCols, (D + 31) / 32 * 32);
+  const size_t part_bytes = size_t(T) * G * kConnPart * 4;
+  void* part = m17_scratch(stream, kScratchConnect, part_bytes);
+  if (!part) return kOutOfMemory;
+  const size_t sb = size_t(T) * kS * D * 4;
+  M17ConnectArgs a{};
+  a.streams = addr_w(stream, streams, sb);
+  a.write = addr(stream, c.write, c.write ? size_t(T) * kS * 4 : 0);
+  a.update = addr(stream, c.update, c.write ? size_t(T) * D * 4 : 0);
+  a.update2 = addr(stream, c.update2, c.write && c.update2 ? size_t(T) * D * 4 : 0);
+  a.save = addr_w(stream, c.save, c.write && c.save ? sb : 0);
+  a.mean = addr_w(stream, c.mean, c.write && c.mean ? size_t(T) * D * 4 : 0);
+  a.gate = addr(stream, c.gate, c.write && c.gate ? size_t(D) * 4 : 0);
+  a.src = addr(stream, c.src, c.write && c.gate ? sb : 0);
+  a.controller = addr(stream, c.controller, size_t(24) * kS * D * 2);
+  a.base = addr(stream, c.base, 24 * 4);
+  a.alpha = addr(stream, c.alpha, 3 * 4);
+  a.norm_w = addr(stream, c.norm_w, size_t(D) * 2);
+  a.h = addr_w(stream, c.h, size_t(T) * D * 2);
+  a.write_out = addr_w(stream, c.write_out, size_t(T) * kS * 4);
+  a.part = addr_w(stream, part, part_bytes);
+  a.eps = c.eps;
+  a.scale = c.scale;
+  a.iters = c.iters;
+  a.D = D;
+  a.G = G;
+  a.W2 = W2;
+  if (int e = part_k.launch(stream, a, size2(NSUInteger(G), NSUInteger(T)), size1(128))) return e;
+  stream_of(stream)->again();
+  return mix_k.launch(stream, a, size2(ceil_div(D, W2), NSUInteger(T)), size1(NSUInteger(W2)));
 }
 
 int lx_m17_final(const float* streams, const float* gate, const float* exit, float* out, int T, int D, void* stream) {

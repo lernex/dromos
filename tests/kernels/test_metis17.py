@@ -149,7 +149,7 @@ def connect_inputs(T, D, seed):
 
 def run_connect(lx, inp, T, D, iters, write=True, update2=True, highway=True):
     if not hasattr(lx.lib, "lx_m17_connect"):
-        pytest.skip("the fused connection is CUDA's alone")
+        pytest.skip("the fused connection is CUDA's and Metal's")
     streams = inp["streams"].clone()
     save, mean = torch.empty(T, 4, D, device=DEVICE), torch.empty(T, D, device=DEVICE)
     h = torch.empty(T, D, device=DEVICE, dtype=torch.bfloat16)
@@ -171,7 +171,7 @@ def run_connect(lx, inp, T, D, iters, write=True, update2=True, highway=True):
 
 @pytest.mark.parametrize("T,D,iters,write,update2,highway", [
     (1, 1536, 20, True, True, True), (8, 1536, 20, True, False, False), (3, 1536, 20, False, False, False),
-    (5, 1000, 8, True, True, False), (2, 2048, 20, True, True, True)])
+    (5, 1000, 8, True, True, False), (2, 2048, 20, True, True, True), (3, 200, 20, True, False, True)])
 def test_connect(lx, T, D, iters, write, update2, highway):
     """The fused decode connection against the write, the controller product and the read it replaces."""
     inp = connect_inputs(T, D, T + D)

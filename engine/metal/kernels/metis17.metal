@@ -45,6 +45,43 @@ inline void m17_rot_pair(threadgroup float* x, int j, float cs, float sn) {
 
 // ---- hyper-connections -----------------------------------------------------------------------------
 
+// The read (lanes 16..19) and write (20..23) softmaxes of a hyper-connection read on a simdgroup, from lane j's raw
+// logit: groups of 4 adjacent lanes. Every lane takes part; lanes outside 16..23 get junk.
+inline float m17_mhc_soft(float raw, uint lane) {
+  const float g = (lane >= 16 && lane < 24) ? raw : 0.0f;
+  float gm = max(g, simd_shuffle_xor(g, 1));
+  gm = max(gm, simd_shuffle_xor(gm, 2));
+  const float ge = exp(g - gm);
+  float gs = ge + simd_shuffle_xor(ge, 1);
+  gs += simd_shuffle_xor(gs, 2);
+  return ge / gs;
+}
+
+// The coefficients of one hyper-connection read on a simdgroup, from lane j's raw logit (j < 24; the other lanes' are
+// ignored): the Sinkhorn mix on lanes 0..15 (lane = 4 * row + col), in the log domain, then the read's softmax on lanes
+// 16..19 and the write's on 20..23. Returns lane j's coefficient: exp of its mix logit, or its softmax.
+inline float m17_mhc_coef(float raw, uint lane, int iters) {
+  // Rows are groups of 4 adjacent lanes (xor 1, 2), columns the lanes 4 apart (xor 4, 8). Lanes 16..31 carry zeros
+  // through the same shuffles.
+  float lm = lane < 16 ? raw + (((lane >> 2) == (lane & 3u)) ? 2.0f : 0.0f) : 0.0f;
+  for (int it = 0; it < iters; ++it) {
+    float mx = max(lm, simd_shuffle_xor(lm, 1));
+    mx = max(mx, simd_shuffle_xor(mx, 2));
+    float e = exp(lm - mx);
+    e += simd_shuffle_xor(e, 1);
+    e += simd_shuffle_xor(e, 2);
+    lm -= mx + log(e);
+    mx = max(lm, simd_shuffle_xor(lm, 4));
+    mx = max(mx, simd_shuffle_xor(mx, 8));
+    e = exp(lm - mx);
+    e += simd_shuffle_xor(e, 4);
+    e += simd_shuffle_xor(e, 8);
+    lm -= mx + log(e);
+  }
+  const float soft = m17_mhc_soft(raw, lane);
+  return lane < 16 ? exp(lm) : soft;
+}
+
 // One threadgroup per token. Thread tid holds columns tid + 256 k (k < 8) of the four streams in registers; the first
 // simdgroup computes the token's coefficients (16 lanes run the Sinkhorn sweeps on the 4 x 4 matrix, one entry each).
 kernel void m17_mhc_read(constant M17MhcReadArgs& a [[buffer(0)]], uint t [[threadgroup_position_in_grid]],
@@ -72,33 +109,9 @@ kernel void m17_mhc_read(constant M17MhcReadArgs& a [[buffer(0)]], uint t [[thre
       const float al = a.alpha[lane < 16 ? 0 : (lane < 20 ? 1 : 2)];
       raw = a.base[lane] + al * (r * a.proj[long(tok) * a.ld_proj + lane]);
     }
-    // Sinkhorn in the log domain on lanes 0..15 (lane = 4 * row + col): rows are groups of 4 adjacent lanes (xor 1, 2),
-    // columns the lanes 4 apart (xor 4, 8). Lanes 16..31 carry zeros through the same shuffles.
-    float lm = lane < 16 ? raw + (((lane >> 2) == (lane & 3u)) ? 2.0f : 0.0f) : 0.0f;
-    for (int it = 0; it < a.iters; ++it) {
-      float mx = max(lm, simd_shuffle_xor(lm, 1));
-      mx = max(mx, simd_shuffle_xor(mx, 2));
-      float e = exp(lm - mx);
-      e += simd_shuffle_xor(e, 1);
-      e += simd_shuffle_xor(e, 2);
-      lm -= mx + log(e);
-      mx = max(lm, simd_shuffle_xor(lm, 4));
-      mx = max(mx, simd_shuffle_xor(mx, 8));
-      e = exp(lm - mx);
-      e += simd_shuffle_xor(e, 4);
-      e += simd_shuffle_xor(e, 8);
-      lm -= mx + log(e);
-    }
-    // the read (lanes 16..19) and write (20..23) softmaxes: groups of 4 adjacent lanes again
-    const float g = (lane >= 16 && lane < 24) ? raw : 0.0f;
-    float gm = max(g, simd_shuffle_xor(g, 1));
-    gm = max(gm, simd_shuffle_xor(gm, 2));
-    const float ge = exp(g - gm);
-    float gs = ge + simd_shuffle_xor(ge, 1);
-    gs += simd_shuffle_xor(gs, 2);
-    if (lane < 16) coef[lane] = exp(lm);
-    else if (lane < 24) coef[lane] = ge / gs;
-    if (lane >= 20 && lane < 24) a.write_out[long(tok) * 4 + (lane - 20)] = a.scale * (ge / gs);
+    const float cf = m17_mhc_coef(raw, lane, a.iters);
+    if (lane < 24) coef[lane] = cf;
+    if (lane >= 20 && lane < 24) a.write_out[long(tok) * 4 + (lane - 20)] = a.scale * cf;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   float src[8];
@@ -150,6 +163,212 @@ kernel void m17_final(constant M17FinalArgs& a [[buffer(0)]], uint2 gid [[thread
   acc = acc / float(kM17S);
   if (a.gate) acc = fma(a.gate[c], a.exit[long(t) * a.D + c], acc);
   a.out[long(t) * a.D + c] = acc;
+}
+
+// ---- the fused decode connection (lx_m17_connect) --------------------------------------------------
+//
+// Two dispatches where the unfused path takes three (the controller's GEMV, the read, the write before it), each
+// spread over the GPU rather than a threadgroup per token:
+//   m17_connect_part  threadgroup (g, t) owns columns [32 g, 32 g + 32) of token t's four streams, one column a lane.
+//                     Its first simdgroup applies the pending write (and the highway's save, mean and add) and stores
+//                     the streams back; each of its four simdgroups sums over the 32 columns six of the 24 controller
+//                     dots and three of the eleven quadratic sums (the streams' sum of squares and their Gram matrix),
+//                     so a thread loads 24 controller values, not 96, and no sum crosses simdgroups.
+//   m17_connect_mix   threadgroup (g, t) stages the G column groups' sums in threadgroup memory, adds them in order,
+//                     forms the coefficients on its first simdgroup (every threadgroup of the token from the same sums,
+//                     so the same bits), and mixes its own W2 columns. The read's sum of squares is the quadratic form
+//                     of its weights on the Gram sums, sum_ij c_i c_j G_ij = sum_d (sum_i c_i x_id)^2, so it needs no
+//                     pass over the other columns.
+// A token's sums never meet another token's, so its bits do not depend on its step.
+constant constexpr int kM17ConnSums = 35;  // the 24 dots, the sum of squares, G_ij for i <= j
+constant constexpr int kM17ConnPart = 36;  // floats per column group in the partials
+constant constexpr int kM17ConnMaxG = 64;  // column groups at the largest D (2048)
+
+// x[i] by selects, so a lane-varying i keeps x in registers
+inline float m17_pick4(thread const float* x, int i) {
+  return i == 0 ? x[0] : (i == 1 ? x[1] : (i == 2 ? x[2] : x[3]));
+}
+
+kernel void m17_connect_part(constant M17ConnectArgs& a [[buffer(0)]], uint2 tg [[threadgroup_position_in_grid]],
+                             uint tid [[thread_index_in_threadgroup]]) {
+  threadgroup float xs[kM17S][32];
+  const int D = a.D, g = int(tg.x), t = int(tg.y);
+  const uint lane = tid & 31u, q = tid >> 5;
+  const int d = g * 32 + int(lane);
+  const bool own = d < D;
+  const int dc = min(d, D - 1);  // a padding lane reads a valid column, adds zeros and stores nothing
+  const long D4 = long(kM17S) * D;
+
+  // controller rows 6 q .. 6 q + 5 at this column of each stream, in flight while the first simdgroup writes
+  float w[6][kM17S];
+  device const ushort* cw = a.controller + long(6 * q) * D4 + dc;
+  for (int j = 0; j < 6; ++j)
+    for (int s = 0; s < kM17S; ++s) w[j][s] = bf(cw[j * D4 + s * D]);
+
+  if (q == 0) {
+    device float* row = a.streams + long(t) * D4;
+    float x[kM17S];
+    for (int s = 0; s < kM17S; ++s) x[s] = row[s * D + dc];
+    if (a.write) {
+      float u = a.update[long(t) * D + dc];
+      if (a.update2) u = u + a.update2[long(t) * D + dc];
+      for (int s = 0; s < kM17S; ++s) x[s] = fma(a.write[long(t) * kM17S + s], u, x[s]);
+      if (own && a.save)
+        for (int s = 0; s < kM17S; ++s) a.save[long(t) * D4 + s * D + d] = x[s];
+      if (own && a.mean) {
+        float m = 0.0f;
+        for (int s = 0; s < kM17S; ++s) m += x[s];
+        a.mean[long(t) * D + d] = m / float(kM17S);
+      }
+      if (a.gate) {
+        const float gv = a.gate[dc];
+        device const float* sr = a.src + long(t) * D4;
+        for (int s = 0; s < kM17S; ++s) x[s] = fma(gv, sr[s * D + dc], x[s]);
+      }
+      if (own)
+        for (int s = 0; s < kM17S; ++s) row[s * D + d] = x[s];
+    }
+    for (int s = 0; s < kM17S; ++s) xs[s][lane] = own ? x[s] : 0.0f;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float x[kM17S];
+  for (int s = 0; s < kM17S; ++s) x[s] = xs[s][lane];
+
+  // the six dots, then quadratic sums 3 q .. (sum of squares first, then G_ij for i <= j in order), each over the
+  // simdgroup's lanes
+  float v[9];
+  for (int j = 0; j < 6; ++j) {
+    float acc = 0.0f;
+    for (int s = 0; s < kM17S; ++s) acc = fma(w[j][s], x[s], acc);
+    v[j] = acc;
+  }
+  for (int m = 0; m < 3; ++m) {
+    const int k = 3 * int(q) + m;
+    float e = 0.0f;
+    if (k == 0) {
+      for (int s = 0; s < kM17S; ++s) e = fma(x[s], x[s], e);
+    } else if (k < 11) {
+      // G_ij for the (k - 1)-th pair i <= j
+      const int i = k <= 4 ? 0 : (k <= 7 ? 1 : (k <= 9 ? 2 : 3));
+      const int j = i + (k - (i == 0 ? 1 : (i == 1 ? 5 : (i == 2 ? 8 : 10))));
+      e = m17_pick4(x, i) * m17_pick4(x, j);
+    }
+    v[6 + m] = e;
+  }
+  for (int m = 0; m < 9; ++m) v[m] = simd_sum(v[m]);
+  if (lane == 0) {
+    device float* part = a.part + (long(t) * a.G + g) * kM17ConnPart;
+    for (int j = 0; j < 6; ++j) part[6 * int(q) + j] = v[j];
+    for (int m = 0; m < 3; ++m)
+      if (3 * int(q) + m < 11) part[24 + 3 * int(q) + m] = v[6 + m];
+  }
+}
+
+// The mix coefficients from the 16 raw logits on one thread, balanced in the linear domain: M = diag(r) K diag(c) with
+// K = exp(the logits less each row's max), r and c rescaling the rows and columns in turn. That is m17_mhc_coef's
+// log-domain sweeps to rounding, with a division where they take a logarithm and four exponentials (CUDA's connect_mix
+// does the same). Writes coef[0..15] and answers true, or answers false when a scale is not finite (a column wholly
+// underflowed in K): the caller then takes the log domain.
+inline bool m17_mix_linear(thread const float* raw, int iters, threadgroup float* coef) {
+  float K[16], rs[4] = {1.0f, 1.0f, 1.0f, 1.0f}, cs[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+  for (int o = 0; o < 4; ++o) {
+    float lm[4];
+    for (int i = 0; i < 4; ++i) lm[i] = raw[4 * o + i] + (o == i ? 2.0f : 0.0f);
+    const float mx = max(max(lm[0], lm[1]), max(lm[2], lm[3]));
+    for (int i = 0; i < 4; ++i) K[4 * o + i] = exp(lm[i] - mx);
+  }
+  for (int it = 0; it < iters; ++it) {
+    for (int o = 0; o < 4; ++o)
+      rs[o] = 1.0f / ((K[4 * o] * cs[0] + K[4 * o + 1] * cs[1]) + (K[4 * o + 2] * cs[2] + K[4 * o + 3] * cs[3]));
+    for (int j = 0; j < 4; ++j)
+      cs[j] = 1.0f / ((K[j] * rs[0] + K[4 + j] * rs[1]) + (K[8 + j] * rs[2] + K[12 + j] * rs[3]));
+  }
+  bool finite = true;
+  for (int i = 0; i < 4; ++i) finite = finite && isfinite(rs[i]) && isfinite(cs[i]);
+  if (finite)
+    for (int i = 0; i < 16; ++i) coef[i] = rs[i >> 2] * K[i] * cs[i & 3];
+  return finite;
+}
+
+// The mix adds the column groups' sums in this many runs, then the runs: 7 x 35 jobs fit 256 threads in one pass.
+constant constexpr int kM17ConnChunks = 7;
+
+kernel void m17_connect_mix(constant M17ConnectArgs& a [[buffer(0)]], uint2 tg [[threadgroup_position_in_grid]],
+                            uint tid [[thread_index_in_threadgroup]], uint2 threads [[threads_per_threadgroup]]) {
+  threadgroup float coef[24];
+  threadgroup float read_rinv;
+  threadgroup float runs[kM17ConnChunks][kM17ConnPart];
+  const int D = a.D, g = int(tg.x), t = int(tg.y);
+  {
+    // run k adds column groups [k G / 7, (k + 1) G / 7) in order, its loads all in flight at once; a fixed split of
+    // G, so of D
+    device const float* part = a.part + long(t) * a.G * kM17ConnPart;
+    constexpr int kRun = (kM17ConnMaxG + kM17ConnChunks - 1) / kM17ConnChunks;
+    for (int item = int(tid); item < kM17ConnChunks * kM17ConnSums; item += int(threads.x)) {
+      const int k = item / kM17ConnSums, j = item - k * kM17ConnSums;
+      const int r0 = k * a.G / kM17ConnChunks, r1 = (k + 1) * a.G / kM17ConnChunks;
+      float p[kRun];
+      for (int i = 0; i < kRun; ++i) p[i] = r0 + i < r1 ? part[(r0 + i) * kM17ConnPart + j] : 0.0f;
+      float acc = 0.0f;
+      for (int i = 0; i < kRun; ++i) acc += p[i];
+      runs[k][j] = acc;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const int c = g * a.W2 + int(tid);
+  const bool own = c < D;
+  device float* row = a.streams + long(t) * kM17S * D;
+  // the columns load while the first simdgroup forms the coefficients
+  float x[kM17S];
+  for (int s = 0; s < kM17S; ++s) x[s] = own ? row[s * D + c] : 0.0f;
+  const float nw = own ? bf(a.norm_w[c]) : 0.0f;
+  if (tid < 32) {
+    const uint lane = tid;
+    // lane j adds sum j's runs in order: the dots (0..23), the sum of squares (24), G_ij (25..34, the last three on
+    // lanes 0..2 again)
+    float v = 0.0f, v2 = 0.0f;
+    for (int k = 0; k < kM17ConnChunks; ++k) v += runs[k][lane];
+    if (lane < 3)
+      for (int k = 0; k < kM17ConnChunks; ++k) v2 += runs[k][32 + lane];
+    const float ss = simd_shuffle(v, 24);
+    const float rs = rsqrt(ss / float(kM17S * D) + 1e-6f);
+    float raw = 0.0f;
+    if (lane < 24) {
+      const float al = a.alpha[lane < 16 ? 0 : (lane < 20 ? 1 : 2)];
+      raw = a.base[lane] + al * (rs * v);
+    }
+    // the mix balanced on lane 0 in the linear domain, the read's and write's softmaxes on lanes 16..23; the whole
+    // simdgroup in the log domain when the linear one overflows
+    float lmv[16];
+    for (int i = 0; i < 16; ++i) lmv[i] = simd_shuffle(raw, ushort(i));
+    int lin = 1;
+    if (lane == 0) lin = m17_mix_linear(lmv, a.iters, coef) ? 1 : 0;
+    lin = simd_shuffle(lin, ushort(0));
+    const float cf = lin ? m17_mhc_soft(raw, lane) : m17_mhc_coef(raw, lane, a.iters);
+    if (lane >= 16 ? lane < 24 : !lin) coef[lane] = cf;
+    if (g == 0 && lane >= 20 && lane < 24) a.write_out[long(t) * kM17S + (lane - 20)] = a.scale * cf;
+    // the read's sum of squares, c^T G c with each off-diagonal entry twice, in a fixed order
+    float rc[kM17S];
+    for (int i = 0; i < kM17S; ++i) rc[i] = simd_shuffle(cf, ushort(16 + i));
+    float total = 0.0f;
+    int k = 0;
+    for (int i = 0; i < kM17S; ++i)
+      for (int j = i; j < kM17S; ++j, ++k) {
+        const float gk = k < 7 ? simd_shuffle(v, ushort(25 + k)) : simd_shuffle(v2, ushort(k - 7));
+        total = fma((i == j ? 1.0f : 2.0f) * rc[i] * rc[j], gk, total);
+      }
+    if (lane == 0) read_rinv = rsqrt(max(total, 0.0f) / float(D) + a.eps);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (!own) return;
+  float src = 0.0f;
+  for (int i = 0; i < kM17S; ++i) src = fma(coef[16 + i], x[i], src);
+  for (int o = 0; o < kM17S; ++o) {
+    float m = 0.0f;
+    for (int i = 0; i < kM17S; ++i) m = fma(coef[o * kM17S + i], x[i], m);
+    row[o * D + c] = m;
+  }
+  a.h[long(t) * D + c] = to_bf(src * read_rinv * nw);
 }
 
 // ---- Mamba-3 ---------------------------------------------------------------------------------------

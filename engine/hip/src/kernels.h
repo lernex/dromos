@@ -277,9 +277,10 @@ LX_API int lx_m17_mhc_write(float* streams, const float* write, const float* upd
 //     mean[t] = mean_s x (each when set), then x += gate * src[t] (when gate is set), as lx_m17_mhc_write;
 //   then the read of lx_m17_mhc_read on x, with proj[t, j] = sum over the 4D values of controller[j] * x.
 // controller bf16 [24, 4D]; the other fields as lx_m17_mhc_write and lx_m17_mhc_read take them (h bf16). Each token
-// runs on its own cluster of blocks with its sums in an order fixed by D, so its bits do not depend on the step.
-// T = 0 answers 0 where the kernel runs (sm_90 and newer, D <= 2048) and LX_ERR_NOT_SUPPORTED elsewhere. CUDA only:
-// hosts check lx::dispatch::has("lx_m17_connect") and fall back to the controller product and the two calls.
+// runs on its own cluster of blocks (on Metal, its own threadgroups) with its sums in an order fixed by D, so its bits
+// do not depend on the step. T = 0 answers 0 where the kernel runs (sm_90 and newer, or Metal; D <= 2048) and
+// LX_ERR_NOT_SUPPORTED elsewhere. Not on the CPU: hosts check lx::dispatch::has("lx_m17_connect") and fall back to the
+// controller product and the two calls.
 typedef struct {
   const float* write; const float* update; const float* update2;
   float* save; float* mean; const float* gate; const float* src;

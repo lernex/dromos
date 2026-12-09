@@ -1045,8 +1045,8 @@ Metis17Model::Metis17Model(const std::string& dir, const MetisConfig& c, const M
   m.step.start = m.d_cu + S + 1 + S;
   m.step.has_state = m.d_cu + S + 1 + 2 * S;
   if (std::getenv("LX_NO_GRAPHS")) m.use_graphs = false;
-  // The fused decode connections: CUDA's alone (a probe with no tokens answers 0 where the kernel runs). LX_M17_FUSE=0
-  // keeps the kernel-by-kernel path, for an A/B in one binary.
+  // The fused decode connections: CUDA's and Metal's (a probe with no tokens answers 0 where the kernel runs).
+  // LX_M17_FUSE=0 keeps the kernel-by-kernel path, for an A/B in one binary.
   const char* fuse_env = std::getenv("LX_M17_FUSE");
   const bool fuse_off = fuse_env && fuse_env[0] == '0';
   m.fused_connect = !fuse_off && lx::dispatch::has("lx_m17_connect") && lx_m17_connect(nullptr, nullptr, 0, D, nullptr) == 0;

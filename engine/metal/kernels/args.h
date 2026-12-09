@@ -628,6 +628,25 @@ struct M17MhcWriteArgs {
   LX_CPTR(float) src;
   int T, D;
 };
+struct M17ConnectArgs {
+  LX_PTR(float) streams;
+  LX_CPTR(float) write;
+  LX_CPTR(float) update;
+  LX_CPTR(float) update2;
+  LX_PTR(float) save;
+  LX_PTR(float) mean;
+  LX_CPTR(float) gate;
+  LX_CPTR(float) src;
+  LX_CPTR(ushort) controller;
+  LX_CPTR(float) base;
+  LX_CPTR(float) alpha;
+  LX_CPTR(ushort) norm_w;
+  LX_PTR(ushort) h;
+  LX_PTR(float) write_out;
+  LX_PTR(float) part;  // [T, G, 36]: each column group's sums
+  float eps, scale;
+  int iters, D, G, W2;  // G column groups of 32 in the sums, W2 columns a threadgroup in the mix
+};
 struct M17FinalArgs {
   LX_CPTR(float) streams;
   LX_CPTR(float) gate;
