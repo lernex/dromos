@@ -39,6 +39,9 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 
+// How long the idle loop waits for the store's thread when it is behind, before looking again.
+constexpr auto kStoreBehindWait = std::chrono::milliseconds(50);
+
 // Every backend call returns 0 on success; anything else throws, with the backend's text for the code.
 void check(int status, const char* what) {
   if (status != 0) throw std::runtime_error(std::string(what) + " failed: " + lx_rt_error_string(status));
@@ -340,6 +343,7 @@ struct Engine::Impl {
   bool yield_slot();
   void finish_prefill(const std::shared_ptr<Sequence>& s);
   bool flush_due() const;
+  bool store_behind() const;
   void flush_one();
   void save_to_disk(const PrefixCache::Unsaved& u);
   void flush_all();
@@ -597,13 +601,18 @@ void Engine::Impl::loop() {
       };
       // Idle, with snapshots worth keeping that are not on disk yet: once the engine has been quiet a moment (a
       // conversation's next request usually comes sooner), they go to the store one at a time, each between requests.
+      // While the store's thread is behind, the loop looks again in short waits, which a request ends at once.
       if (flush_due()) {
-        if (!cv.wait_until(lock, last_work + std::chrono::seconds(2), work)) {
+        const auto quiet = last_work + std::chrono::seconds(2);
+        const auto until = store_behind() ? std::max(quiet, Clock::now() + kStoreBehindWait) : quiet;
+        if (!cv.wait_until(lock, until, work)) {
           lock.unlock();
-          try {
-            flush_one();
-          } catch (const std::exception& e) {
-            std::fprintf(stderr, "dromos: a prefix snapshot was not written: %s\n", e.what());
+          if (!store_behind()) {
+            try {
+              flush_one();
+            } catch (const std::exception& e) {
+              std::fprintf(stderr, "dromos: a prefix snapshot was not written: %s\n", e.what());
+            }
           }
           publish_stats();
           continue;
@@ -1433,16 +1442,22 @@ bool Engine::Impl::flush_due() const {
   return cache->next_unsaved(u);
 }
 
-// One snapshot to the store: a host copy of its state, which the store's thread writes out.
+// Whether the store's thread is behind: at most this much waits in host copies (on a Mac, the same memory the model
+// uses), and the next snapshot waits for it to write some out.
+bool Engine::Impl::store_behind() const { return disk && disk->pending_bytes() >= (512u << 20); }
+
+// One snapshot to the store: a host copy of its state, which the store's thread writes out. A snapshot whose copy
+// fails stays in memory only and is not tried again: it would fail the same way, and the idle loop would retry it
+// back to back.
 void Engine::Impl::flush_one() {
   PrefixCache::Unsaved u;
   if (!disk || !cache || !cache->next_unsaved(u)) return;
-  // The store's thread is behind: at most this much waits in host copies (on a Mac, the same memory the model uses).
-  if (disk->pending_bytes() >= (512u << 20)) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    return;
+  try {
+    save_to_disk(u);
+  } catch (...) {
+    cache->mark_saved(u.id);
+    throw;
   }
-  save_to_disk(u);
   cache->mark_saved(u.id);
 }
 
@@ -1462,7 +1477,14 @@ void Engine::Impl::save_to_disk(const PrefixCache::Unsaved& u) {
 void Engine::Impl::flush_all() {
   // At shutdown: a bounded number, and a bounded wait for the store to catch up (a stopping engine has seconds).
   const auto until = Clock::now() + std::chrono::seconds(1);
-  for (int i = 0; i < 64 && flush_due() && Clock::now() < until; ++i) flush_one();
+  for (int i = 0; i < 64 && flush_due() && Clock::now() < until;) {
+    if (store_behind()) {
+      std::this_thread::sleep_for(kStoreBehindWait);
+      continue;
+    }
+    flush_one();
+    ++i;
+  }
 }
 
 void Engine::Impl::retire(const std::shared_ptr<Sequence>& s) {
