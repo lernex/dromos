@@ -342,11 +342,19 @@ inline void panel_mtile(int mr, int nr, const float* x, int64_t ld_x, const floa
 // Decodes rows [n, n + count) of a weight to f32 rows of K.
 template <int F>
 inline void decode_rows(const WeightRef& w, int64_t n, int64_t count, int64_t K, float* dst) {
+  constexpr int SV = Row<F>::kSpan / W;
   for (int64_t r = 0; r < count; ++r) {
     Row<F> row;
     row.init(w, n + r, K);
     float* d = dst + r * K;
     int64_t k = 0;
+    if constexpr (SV > 1 && Row<F>::kPost == 1.0f) {
+      for (; k + Row<F>::kSpan <= K; k += Row<F>::kSpan) {
+        V v[SV];
+        row.span(k, v);
+        for (int j = 0; j < SV; ++j) vstore(d + k + j * W, v[j]);
+      }
+    }
     for (; k + W <= K; k += W) vstore(d + k, exact(row, k));
     for (; k < K; ++k) d[k] = row.at(k);
   }
@@ -810,19 +818,38 @@ inline void b_tile_n(int nr, const uint16_t* x, int64_t ld_x, const uint16_t* co
   b_tile<MR, NR>(x, ld_x, w, K, out, ld_out);
 }
 
-// Rows of any format to bf16 (exact: every format's values have at most 8 significant bits).
+// W values with at most 8 significant bits (and no NaN) as bf16: their f32's high halves, which is what f32_bf16's
+// rounding gives them, in a few vector instructions instead of a rounding per value.
+inline void store_bf16_exact(uint16_t* d, V v) {
+#if LX_ISA_CODE >= 50
+  vst1_u16(d, vshrn_n_u32(vreinterpretq_u32_f32(v), 16));
+#else
+  float tmp[W];
+  vstore(tmp, v);
+  uint32_t u[W];
+  memcpy(u, tmp, sizeof u);
+  for (int i = 0; i < W; ++i) d[i] = static_cast<uint16_t>(u[i] >> 16);
+#endif
+}
+
+// Rows of any format to bf16 (exact: every format's values have at most 8 significant bits). Spans where the format
+// decodes wider than a vector.
 template <int F>
 inline void decode_rows_bf16(const WeightRef& wr, int64_t n, int64_t count, int64_t K, uint16_t* dst) {
+  constexpr int SV = Row<F>::kSpan / W;
   for (int64_t r = 0; r < count; ++r) {
     Row<F> row;
     row.init(wr, n + r, K);
     uint16_t* d = dst + r * K;
-    float tmp[W];
     int64_t k = 0;
-    for (; k + W <= K; k += W) {
-      vstore(tmp, exact(row, k));
-      for (int i = 0; i < W; ++i) d[k + i] = f32_bf16(tmp[i]);
+    if constexpr (SV > 1 && Row<F>::kPost == 1.0f) {
+      for (; k + Row<F>::kSpan <= K; k += Row<F>::kSpan) {
+        V v[SV];
+        row.span(k, v);
+        for (int j = 0; j < SV; ++j) store_bf16_exact(d + k + j * W, v[j]);
+      }
     }
+    for (; k + W <= K; k += W) store_bf16_exact(d + k, exact(row, k));
     for (; k < K; ++k) d[k] = f32_bf16(row.at(k));
   }
 }

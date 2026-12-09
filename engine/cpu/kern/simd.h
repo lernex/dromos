@@ -394,17 +394,22 @@ static inline V load_e4m3(const uint8_t* p) {
   const uint16x8_t b = vmovl_u8(vreinterpret_u8_s32(vdup_n_s32(raw)));
   return e4m3_half4(vget_low_u16(b));
 }
-static inline int8x16_t e2m1_table() {
-  static const int8_t t[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
-  return vld1q_s8(t);
+// e2m1 through f16: every e2m1 value's f16 has a zero low byte, so one table lookup gives its high byte and a
+// widening shift the f16, which converts to f32 exactly. Its product with the e4m3 scale has at most 6 significant
+// bits, so it is exact in f32: the values are the int8 table's (twice the value, times half the scale) to the bit, in
+// fewer instructions. Code 8 (minus zero) decodes as plus zero, as e2m1f has it.
+static inline uint8x16_t e2m1_half_hi() {
+  static const uint8_t t[16] = {0x00, 0x38, 0x3c, 0x3e, 0x40, 0x42, 0x44, 0x46,
+                                0x00, 0xb8, 0xbc, 0xbe, 0xc0, 0xc2, 0xc4, 0xc6};
+  return vld1q_u8(t);
 }
 static inline V load_e2m1(const uint8_t* p, float s) {
   uint16_t raw;
   memcpy(&raw, p, 2);
   const uint8x8_t b = vreinterpret_u8_u16(vdup_n_u16(raw));
   const uint8x8_t codes = vzip1_u8(vand_u8(b, vdup_n_u8(15)), vshr_n_u8(b, 4));
-  const int8x8_t v2 = vqtbl1_s8(e2m1_table(), codes);
-  return vmulq_n_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(vmovl_s8(v2)))), 0.5f * s);
+  const uint16x8_t h = vshll_n_u8(vqtbl1_u8(e2m1_half_hi(), codes), 8);
+  return vmulq_n_f32(vcvt_f32_f16(vreinterpret_f16_u16(vget_low_u16(h))), s);
 }
 // Sixteen values at a time: one load and wide conversions instead of four narrow ones.
 constexpr int kSpanBF16 = 4 * W, kSpanI8 = 4 * W, kSpanE4m3 = 4 * W, kSpanE2m1 = 4 * W;
@@ -439,13 +444,13 @@ static inline void span_e4m3(const uint8_t* p, V* out) {
 static inline void span_e2m1(const uint8_t* p, float s, V* out) {
   const uint8x8_t b = vld1_u8(p);
   const uint8x8_t lo = vand_u8(b, vdup_n_u8(15)), hi = vshr_n_u8(b, 4);
-  const int8x16_t v2 = vqtbl1q_s8(e2m1_table(), vcombine_u8(vzip1_u8(lo, hi), vzip2_u8(lo, hi)));
-  const int16x8_t a = vmovl_s8(vget_low_s8(v2)), c = vmovl_high_s8(v2);
-  const float hs = 0.5f * s;
-  out[0] = vmulq_n_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(a))), hs);
-  out[1] = vmulq_n_f32(vcvtq_f32_s32(vmovl_high_s16(a)), hs);
-  out[2] = vmulq_n_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(c))), hs);
-  out[3] = vmulq_n_f32(vcvtq_f32_s32(vmovl_high_s16(c)), hs);
+  const uint8x16_t h = vqtbl1q_u8(e2m1_half_hi(), vcombine_u8(vzip1_u8(lo, hi), vzip2_u8(lo, hi)));
+  const float16x8_t a = vreinterpretq_f16_u16(vshll_n_u8(vget_low_u8(h), 8));
+  const float16x8_t c = vreinterpretq_f16_u16(vshll_high_n_u8(h, 8));
+  out[0] = vmulq_n_f32(vcvt_f32_f16(vget_low_f16(a)), s);
+  out[1] = vmulq_n_f32(vcvt_high_f32_f16(a), s);
+  out[2] = vmulq_n_f32(vcvt_f32_f16(vget_low_f16(c)), s);
+  out[3] = vmulq_n_f32(vcvt_high_f32_f16(c), s);
 }
 static inline V vexp(V x) {
   x = vminq_f32(vmaxq_f32(x, vdupq_n_f32(kExpLo)), vdupq_n_f32(kExpHi));
