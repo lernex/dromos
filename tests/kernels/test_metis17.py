@@ -9,7 +9,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from conftest import DEVICE, close
+from conftest import BACKEND, DEVICE, close
 
 F32, BF16 = 0, 1
 
@@ -552,7 +552,7 @@ def test_attention(lx, kind, chunks):
 
 
 @pytest.mark.parametrize("kind", ["hca", "csa"])
-def test_attention_split(lx, kind):
+def test_attention_split(lx, kind, monkeypatch):
     """A decode token on a cluster of blocks (each a share of its keys, the softmaxes merged in a fixed order) against
     a block per token, and the token's bits alone and beside another sequence's token."""
     g = torch.Generator(DEVICE).manual_seed(41 + (kind == "csa"))
@@ -594,6 +594,11 @@ def test_attention_split(lx, kind):
     assert torch.equal(both[0], decode([0], True)[0]), "a token's bits depend on the other sequence"
     assert torch.equal(both[1], decode([1], True)[0]), "a token's bits depend on the other sequence"
     close(both, decode([0, 1], False), atol=1e-5, rtol=1e-4)
+    if BACKEND == "metal":
+        # A batch-invariant run's block per token walks the split form's ranks and folds them in the same order, so the
+        # form a step takes never shows in a token's bits.
+        monkeypatch.setenv("LX_BATCH_INVARIANT", "1")
+        assert torch.equal(both, decode([0, 1], False)), "the ranked form's bits differ from the split form's"
 
 
 # ---- past the base context: YaRN and CSA's indexer -----------------------------------------------

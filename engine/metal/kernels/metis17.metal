@@ -584,74 +584,98 @@ kernel void m17_attn_pool(constant M17PoolArgs& a [[buffer(0)]], uint2 tg [[thre
 // YaRN and the rotary tails: see m17_yarn. The attention of every token over its window (positions p - 127 .. p, the
 // step's own keys and the window ring), the compressed blocks it may see, and a learned sink logit per head: one
 // online softmax per head over tiles of kM17Tile keys that the threadgroup loads and ropes once for all 16 heads.
-// One threadgroup per token, 16 simdgroups (one head each); lane l holds dims [8 l, 8 l + 8).
-kernel void m17_attention(constant M17AttnArgs& a [[buffer(0)]], uint t [[threadgroup_position_in_grid]],
-                          uint tid [[thread_index_in_threadgroup]]) {
-  threadgroup float tile[kM17Tile][kM17Dh];
-  threadgroup int tile_pos[kM17Tile];
-  threadgroup float fw[32], fb[32], msw, msb;
-  const M17CacheArgs c = a.cache;
-  const int tok = int(t);
-  const uint warp = tid >> 5, lane = tid & 31u;
-  const int seq = a.step.tok_seq[tok], p = a.step.tok_pos[tok];
-  const int t0 = a.step.cu[seq], start = a.step.start[seq];
-  const int end = start + (a.step.cu[seq + 1] - t0);  // the sequence's length after this step
-  const long slot = a.step.slots[seq];
-  const int ratio = c.ratio;
-  const int blk_len = (end + ratio - 1) / ratio;
+// A threadgroup has 16 simdgroups (one head each); lane l holds dims [8 l, 8 l + 8).
+//
+// Three forms. The split form (decode) deals a token's tiles to S ranks (rank r takes tiles r, r + S, ...), S from its
+// key count alone, runs each rank's online softmax on its own threadgroup and folds them in rank order in
+// m17_attention_merge. The single form runs a token on one threadgroup: flat, as one softmax over its tiles in order
+// (prefill), or ranked, the split form's ranks one after another folded with the same code, so its bits are the split
+// form's. A token's bits never depend on its batchmates within a form; batch-invariant runs take only the split and
+// ranked forms, so they do not depend on the step either.
+constant constexpr int kM17AttnSplit = 16;     // most ranks a token's keys are dealt to
+constant constexpr int kM17AttnRankTiles = 1;  // fewest tiles a rank takes
+
+struct M17AttnKeys {
+  int p, t0, start, end, blk_len, w_lo, n_win, b_lo, b_hi, total;
+  long slot;
+  bool use_sel;
+};
+
+// The keys of token `tok`: the window, then the blocks.
+inline M17AttnKeys m17_attn_keys(constant M17AttnArgs& a, int tok) {
+  M17AttnKeys k;
+  const int seq = a.step.tok_seq[tok];
+  k.p = a.step.tok_pos[tok];
+  k.t0 = a.step.cu[seq];
+  k.start = a.step.start[seq];
+  k.end = k.start + (a.step.cu[seq + 1] - k.t0);  // the sequence's length after this step
+  k.slot = a.step.slots[seq];
+  const int ratio = a.cache.ratio;
+  k.blk_len = (k.end + ratio - 1) / ratio;
+  k.w_lo = max(0, k.p - kM17Window + 1);
+  k.n_win = k.p - k.w_lo + 1;
+  k.b_lo = 0;
+  k.b_hi = min(k.p / ratio, a.cache.cap);
+  k.use_sel = a.selected != nullptr && ratio == 4 && k.end > kM17Base;
+  if (ratio == 4 && k.end <= kM17Base) k.b_lo = max(0, (k.p / kM17Window + 1) * (kM17Window / 4) - a.horizon);
+  const int n_blk = k.use_sel ? a.top_k : max(0, k.b_hi - k.b_lo);
+  k.total = k.n_win + n_blk;
+  return k;
+}
+
+// The ranks of a token with `total` keys.
+inline int m17_attn_ranks(int total) {
+  const int tiles = (total + kM17Tile - 1) / kM17Tile;
+  return clamp((tiles + kM17AttnRankTiles - 1) / kM17AttnRankTiles, 1, kM17AttnSplit);
+}
+
+// The YaRN tables of the window and the blocks into yr (fw [32], fb [32], msw, msb), and the query of head `warp` into
+// qv: lane holds dims [8 lane, 8 lane + 8).
+inline void m17_attn_query(constant M17AttnArgs& a, thread const M17AttnKeys& k, int tok, uint tid, uint warp,
+                           uint lane, threadgroup float* yr, thread float* qv) {
   if (tid < 32) {
     float f, ms;
-    m17_yarn(a.rope, end, int(tid), f, ms);
-    fw[tid] = f;
-    if (tid == 0) msw = ms;
-    m17_yarn(a.rope, blk_len, int(tid), f, ms);
-    fb[tid] = f;
-    if (tid == 0) msb = ms;
+    m17_yarn(a.rope, k.end, int(tid), f, ms);
+    yr[tid] = f;
+    if (tid == 0) yr[64] = ms;
+    m17_yarn(a.rope, k.blk_len, int(tid), f, ms);
+    yr[32 + tid] = f;
+    if (tid == 0) yr[65] = ms;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-
-  // the query of head `warp`: lane holds dims [8 lane, 8 lane + 8)
-  float qv[8];
-  {
-    device const float* qr = a.qfull + (long(tok) * kM17Heads + warp) * kM17Dh + lane * 8;
-    float ss = 0.0f;
+  device const float* qr = a.qfull + (long(tok) * kM17Heads + warp) * kM17Dh + lane * 8;
+  float ss = 0.0f;
+  for (int i = 0; i < 8; ++i) {
+    qv[i] = qr[i];
+    ss = fma(qv[i], qv[i], ss);
+  }
+  ss = simd_sum(ss);
+  const float r = rsqrt(ss / float(kM17Dh) + a.eps);
+  for (int i = 0; i < 8; ++i) qv[i] = qv[i] * r * bf(a.q_head_norm[lane * 8 + i]);
+  // rotate halves over [192, 256): lanes 24..27 hold the first half, 28..31 the second; lane l pairs with l ^ 4
+  float other[8];
+  for (int i = 0; i < 8; ++i) other[i] = simd_shuffle_xor(qv[i], 4);
+  if (lane >= 24) {
+    const bool first = lane < 28;
+    const int f0 = int(lane & 3u) * 8;
     for (int i = 0; i < 8; ++i) {
-      qv[i] = qr[i];
-      ss = fma(qv[i], qv[i], ss);
-    }
-    ss = simd_sum(ss);
-    const float r = rsqrt(ss / float(kM17Dh) + a.eps);
-    for (int i = 0; i < 8; ++i) qv[i] = qv[i] * r * bf(a.q_head_norm[lane * 8 + i]);
-    // rotate halves over [192, 256): lanes 24..27 hold the first half, 28..31 the second; lane l pairs with l ^ 4
-    float other[8];
-    for (int i = 0; i < 8; ++i) other[i] = simd_shuffle_xor(qv[i], 4);
-    if (lane >= 24) {
-      const bool first = lane < 28;
-      const int f0 = int(lane & 3u) * 8;
-      for (int i = 0; i < 8; ++i) {
-        const float ang = float(p) * fw[f0 + i];
-        const float sn = sin(ang) * msw, cs = cos(ang) * msw;
-        qv[i] = first ? qv[i] * cs - other[i] * sn : qv[i] * cs + other[i] * sn;
-      }
+      const float ang = float(k.p) * yr[f0 + i];
+      const float sn = sin(ang) * yr[64], cs = cos(ang) * yr[64];
+      qv[i] = first ? qv[i] * cs - other[i] * sn : qv[i] * cs + other[i] * sn;
     }
   }
+}
 
-  // the keys: the window, then the blocks
-  const int w_lo = max(0, p - kM17Window + 1);
-  const int n_win = p - w_lo + 1;
-  int b_lo = 0;
-  const int b_hi = min(p / ratio, c.cap);
-  const bool use_sel = a.selected != nullptr && ratio == 4 && end > kM17Base;
-  if (ratio == 4 && end <= kM17Base) b_lo = max(0, (p / kM17Window + 1) * (kM17Window / 4) - a.horizon);
-  const int n_blk = use_sel ? a.top_k : max(0, b_hi - b_lo);
-  const int total = n_win + n_blk;
-
-  float m = -INFINITY, l = 0.0f, acc[8];
-  for (int i = 0; i < 8; ++i) acc[i] = 0.0f;
+// Rank `rank` of S: the online softmax of head `warp` over the token's tiles rank, rank + S, ..., its running max m,
+// sum l and the lane's 8 dims of the unnormalised output. m stays -inf for a rank that sees no key.
+inline void m17_attn_rank(constant M17AttnArgs& a, thread const M17AttnKeys& k, int tok, int rank, int S, uint tid,
+                          uint warp, uint lane, threadgroup float* tile, threadgroup int* tile_pos,
+                          threadgroup const float* yr, thread const float* qv, thread float& m, thread float& l,
+                          thread float* acc) {
+  const M17CacheArgs c = a.cache;
   const float scale = rsqrt(float(kM17Dh));
-
-  for (int k0 = 0; k0 < total; k0 += kM17Tile) {
-    const int nk = min(kM17Tile, total - k0);
+  for (int k0 = rank * kM17Tile; k0 < k.total; k0 += S * kM17Tile) {
+    const int nk = min(kM17Tile, k.total - k0);
     threadgroup_barrier(mem_flags::mem_threadgroup);  // the previous tile is consumed
     // load: simdgroup w loads key w (of the tile), lane l dims [8 l, 8 l + 8); 16 keys per tile, one per simdgroup
     {
@@ -662,22 +686,22 @@ kernel void m17_attention(constant M17AttnArgs& a [[buffer(0)]], uint t [[thread
       device const ushort* src = a.key;
       if (kk < nk) {
         const int j = k0 + kk;
-        if (j < n_win) {
-          const int wp = w_lo + j;
-          if (wp >= start) src = a.key + (long(t0) + wp - start) * kM17Dh;
-          else src = c.window + (slot * kM17Window + wp % kM17Window) * kM17Dh;
+        if (j < k.n_win) {
+          const int wp = k.w_lo + j;
+          if (wp >= k.start) src = a.key + (long(k.t0) + wp - k.start) * kM17Dh;
+          else src = c.window + (k.slot * kM17Window + wp % kM17Window) * kM17Dh;
           pos = wp;
           have = true;
         } else {
-          const int bi = use_sel ? a.selected[long(tok) * a.top_k + (j - n_win)] : b_lo + (j - n_win);
-          if (bi >= 0 && bi < b_hi) {
-            src = c.blocks + (slot * c.cap + bi) * kM17Dh;
+          const int bi = k.use_sel ? a.selected[long(tok) * a.top_k + (j - k.n_win)] : k.b_lo + (j - k.n_win);
+          if (bi >= 0 && bi < k.b_hi) {
+            src = c.blocks + (k.slot * c.cap + bi) * kM17Dh;
             pos = bi;
             have = true;
           }
         }
       }
-      for (int i = 0; i < 8; ++i) tile[kk][d0 + i] = have ? bf(src[d0 + i]) : 0.0f;
+      for (int i = 0; i < 8; ++i) tile[kk * kM17Dh + d0 + i] = have ? bf(src[d0 + i]) : 0.0f;
       if (lane == 0) tile_pos[kk] = have ? pos : -1;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -686,34 +710,144 @@ kernel void m17_attention(constant M17AttnArgs& a [[buffer(0)]], uint t [[thread
       const int kk = int(tid) >> 5, i = int(tid) & 31;
       const int pos = tile_pos[kk];
       if (kk < nk && pos >= 0) {
-        const bool win = (k0 + kk) < n_win;
-        const float ang = float(pos) * (win ? fw[i] : fb[i]);
-        const float ms = win ? msw : msb;
+        const bool win = (k0 + kk) < k.n_win;
+        const float ang = float(pos) * (win ? yr[i] : yr[32 + i]);
+        const float ms = win ? yr[64] : yr[65];
         const float sn = sin(ang) * ms, cs = cos(ang) * ms;
-        const float x1 = tile[kk][192 + i], x2 = tile[kk][224 + i];
-        tile[kk][192 + i] = x1 * cs - x2 * sn;
-        tile[kk][224 + i] = x2 * cs + x1 * sn;
+        threadgroup float* row = tile + kk * kM17Dh;
+        const float x1 = row[192 + i], x2 = row[224 + i];
+        row[192 + i] = x1 * cs - x2 * sn;
+        row[224 + i] = x2 * cs + x1 * sn;
       }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (int kk = 0; kk < nk; ++kk) {
       if (tile_pos[kk] < 0) continue;  // a selected slot with no block (uniform across the simdgroup)
+      threadgroup const float* row = tile + kk * kM17Dh + lane * 8;
       float d = 0.0f;
-      for (int i = 0; i < 8; ++i) d = fma(qv[i], tile[kk][lane * 8 + i], d);
+      for (int i = 0; i < 8; ++i) d = fma(qv[i], row[i], d);
       d = simd_sum(d) * scale;
       const float mn = max(m, d);
       const float f = exp(m - mn), e = exp(d - mn);
-      l = l * f + e;
-      for (int i = 0; i < 8; ++i) acc[i] = fma(e, tile[kk][lane * 8 + i], acc[i] * f);
+      l = fma(l, f, e);
+      for (int i = 0; i < 8; ++i) acc[i] = fma(e, row[i], acc[i] * f);
       m = mn;
     }
   }
-  // the sink joins the softmax with no value
-  const float sk = a.sink[warp];
-  const float mn = max(m, sk);
-  const float f = exp(m - mn);
-  l = l * f + exp(sk - mn);
-  for (int i = 0; i < 8; ++i) a.out[(long(tok) * kM17Heads + warp) * kM17Dh + lane * 8 + i] = acc[i] * f / l;
+}
+
+// Folds a rank's softmax (m, l, acc) into the token's (M, L, ACC), n dims of them. The one formula of the split and
+// ranked forms (the ranked form folds a lane's 8 dims, the merge a thread's one).
+template <int n>
+inline void m17_attn_merge(thread float& M, thread float& L, thread float* ACC, float m, float l,
+                           thread const float* acc) {
+  if (m == -INFINITY) return;
+  const float mn = max(M, m);
+  const float f1 = exp(M - mn), f2 = exp(m - mn);
+  L = fma(l, f2, L * f1);
+  for (int i = 0; i < n; ++i) ACC[i] = fma(acc[i], f2, ACC[i] * f1);
+  M = mn;
+}
+
+// The sink joins the softmax with no value; out is n dims of the head's output.
+template <int n>
+inline void m17_attn_finish(float M, float L, thread const float* ACC, float sk, device float* out) {
+  const float mn = max(M, sk);
+  const float f = exp(M - mn);
+  const float l = fma(L, f, exp(sk - mn));
+  for (int i = 0; i < n; ++i) out[i] = ACC[i] * f / l;
+}
+
+// The single form: a threadgroup per token. Flat, it walks the token's tiles in order as one softmax; ranked (the
+// batch-invariant runs), it walks the split form's ranks one after another and folds them in the same order, so its
+// bits are the split form's. A 448-token prefill chunk takes 12 to 18% longer ranked, so only those runs take it.
+template <bool ranked>
+inline void m17_attention_one(constant M17AttnArgs& a, int tok, uint tid, threadgroup float* tile,
+                              threadgroup int* tile_pos, threadgroup float* yr) {
+  const uint warp = tid >> 5, lane = tid & 31u;
+  const M17AttnKeys k = m17_attn_keys(a, tok);
+  float qv[8];
+  m17_attn_query(a, k, tok, tid, warp, lane, yr, qv);
+  device float* out = a.out + (long(tok) * kM17Heads + warp) * kM17Dh + lane * 8;
+  if (!ranked) {
+    float m = -INFINITY, l = 0.0f, acc[8];
+    for (int i = 0; i < 8; ++i) acc[i] = 0.0f;
+    m17_attn_rank(a, k, tok, 0, 1, tid, warp, lane, tile, tile_pos, yr, qv, m, l, acc);
+    m17_attn_finish<8>(m, l, acc, a.sink[warp], out);
+    return;
+  }
+  const int S = m17_attn_ranks(k.total);
+  float M = -INFINITY, L = 0.0f, ACC[8];
+  for (int i = 0; i < 8; ++i) ACC[i] = 0.0f;
+  for (int r = 0; r < S; ++r) {
+    float m = -INFINITY, l = 0.0f, acc[8];
+    for (int i = 0; i < 8; ++i) acc[i] = 0.0f;
+    m17_attn_rank(a, k, tok, r, S, tid, warp, lane, tile, tile_pos, yr, qv, m, l, acc);
+    m17_attn_merge<8>(M, L, ACC, m, l, acc);
+  }
+  m17_attn_finish<8>(M, L, ACC, a.sink[warp], out);
+}
+
+kernel void m17_attention(constant M17AttnArgs& a [[buffer(0)]], uint t [[threadgroup_position_in_grid]],
+                          uint tid [[thread_index_in_threadgroup]]) {
+  threadgroup float tile[kM17Tile * kM17Dh];
+  threadgroup int tile_pos[kM17Tile];
+  threadgroup float yr[66];
+  m17_attention_one<false>(a, int(t), tid, tile, tile_pos, yr);
+}
+
+kernel void m17_attention_ranked(constant M17AttnArgs& a [[buffer(0)]], uint t [[threadgroup_position_in_grid]],
+                                 uint tid [[thread_index_in_threadgroup]]) {
+  threadgroup float tile[kM17Tile * kM17Dh];
+  threadgroup int tile_pos[kM17Tile];
+  threadgroup float yr[66];
+  m17_attention_one<true>(a, int(t), tid, tile, tile_pos, yr);
+}
+
+// The split form: threadgroup (rank, token) writes its rank's softmax for the merge; a rank past the token's S writes
+// an empty one.
+kernel void m17_attention_split(constant M17AttnArgs& a [[buffer(0)]], uint2 tg [[threadgroup_position_in_grid]],
+                                uint tid [[thread_index_in_threadgroup]]) {
+  threadgroup float tile[kM17Tile * kM17Dh];
+  threadgroup int tile_pos[kM17Tile];
+  threadgroup float yr[66];
+  const int rank = int(tg.x), tok = int(tg.y);
+  const uint warp = tid >> 5, lane = tid & 31u;
+  const long at = (long(tok) * kM17AttnSplit + rank) * kM17Heads + warp;
+  const M17AttnKeys k = m17_attn_keys(a, tok);
+  const int S = m17_attn_ranks(k.total);
+  if (rank >= S) {
+    if (lane == 0) a.part_ml[at * 2] = -INFINITY;
+    return;
+  }
+  float qv[8];
+  m17_attn_query(a, k, tok, tid, warp, lane, yr, qv);
+  float m = -INFINITY, l = 0.0f, acc[8];
+  for (int i = 0; i < 8; ++i) acc[i] = 0.0f;
+  m17_attn_rank(a, k, tok, rank, S, tid, warp, lane, tile, tile_pos, yr, qv, m, l, acc);
+  device float* dst = a.part_acc + at * kM17Dh + lane * 8;
+  for (int i = 0; i < 8; ++i) dst[i] = acc[i];
+  if (lane == 0) {
+    a.part_ml[at * 2] = m;
+    a.part_ml[at * 2 + 1] = l;
+  }
+}
+
+// The split form's merge: threadgroup (head, token), a thread per dim, folds the token's ranks in rank order with
+// every rank's loads in flight at once (a rank past the token's S has m = -inf and is skipped).
+kernel void m17_attention_merge(constant M17AttnArgs& a [[buffer(0)]], uint2 tg [[threadgroup_position_in_grid]],
+                                uint tid [[thread_index_in_threadgroup]]) {
+  const int h = int(tg.x), tok = int(tg.y);
+  float m[kM17AttnSplit], l[kM17AttnSplit], acc[kM17AttnSplit];
+  for (int r = 0; r < kM17AttnSplit; ++r) {
+    const long at = (long(tok) * kM17AttnSplit + r) * kM17Heads + h;
+    m[r] = a.part_ml[at * 2];
+    l[r] = a.part_ml[at * 2 + 1];
+    acc[r] = a.part_acc[at * kM17Dh + tid];
+  }
+  float M = -INFINITY, L = 0.0f, ACC[1] = {0.0f};
+  for (int r = 0; r < kM17AttnSplit; ++r) m17_attn_merge<1>(M, L, ACC, m[r], l[r], &acc[r]);
+  m17_attn_finish<1>(M, L, ACC, a.sink[h], a.out + (long(tok) * kM17Heads + h) * kM17Dh + tid);
 }
 
 // The rings after the step: a token among its sequence's last 128 writes its key to the window ring, and one among the

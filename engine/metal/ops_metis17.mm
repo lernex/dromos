@@ -3,6 +3,7 @@
 // bits never depend on the other rows of its step.
 #include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <mutex>
 #include <unordered_map>
 #include <vector>
@@ -24,6 +25,7 @@ constexpr int kWindow = 128;     // the window ring
 constexpr int kMhcMaxD = 2048;   // the hyper-connection kernel: 256 threads x 8 columns
 constexpr int kConnMixCols = 256;  // and its mix: columns per threadgroup
 constexpr int kConnPart = 36;    // floats per column group's sums (kernels/metis17.metal, kM17ConnPart)
+constexpr int kAttnSplit = 16;     // most ranks of a token's attention (kernels/metis17.metal, kM17AttnSplit)
 constexpr int kMaxSlots = 16;    // routed slots per token
 constexpr int kMaxExperts = 512; // routing: 32 lanes x 16 experts
 constexpr int kStride = 16;      // tokens of a CSA selection group
@@ -62,7 +64,7 @@ M17CacheArgs cache_shape(const lx_m17_cache* c) {
 
 // Per-stream scratch, one buffer per use (kScratch*), so two uses never look like a hazard to each other. Old buffers
 // are kept when one grows: a recorded step may still point into them.
-enum { kScratchConnect, kScratchCount };
+enum { kScratchConnect, kScratchAttention, kScratchCount };
 void* m17_scratch(void* stream, int which, size_t bytes) {
   struct Scratch {
     void* ptr = nullptr;
@@ -269,9 +271,32 @@ int lx_m17_attn_pool(const float* proj, int ld, const lx_m17_cache* cache, const
 int lx_m17_attention(const float* qfull, const void* q_head_norm, float eps, const void* key, const lx_m17_cache* cache,
                      const float* sink, const float* rope, int horizon, const int32_t* selected, int top_k,
                      const lx_m17_step* step, float* out, int T, void* stream) {
-  static Kernel k("m17_attention");
+  static Kernel k("m17_attention"), ranked_k("m17_attention_ranked"), split_k("m17_attention_split"),
+      merge_k("m17_attention_merge");
   if (T <= 0) return kOk;
   if (!qfull || !q_head_norm || !key || !cache || !sink || !rope || !step || !out) return kInvalidValue;
+  // A step of few tokens (decode) leaves most of the GPU idle a threadgroup per token: there each token's keys are
+  // dealt to up to kAttnSplit threadgroups and merged after (kernels/metis17.metal). On a 10-core M5 that takes 3.1 to
+  // 3.3x less GPU time at one token, 1.1x at five, ties at six and loses past it, so a step takes it while it has a
+  // token for every two cores or fewer; a larger step runs a threadgroup per token, as one softmax over the token's
+  // keys. Batch-invariant runs (LX_BATCH_INVARIANT=1, as cuda/common.cuh reads it) run a larger step's tokens ranked,
+  // with the split form's bits, so a token's bits never depend on its step. LX_M17_ATTN_SPLIT=0 keeps a threadgroup
+  // per token.
+  static const int cores = [] {
+    lx_device_props p{};
+    return lx_rt_device_props(0, &p) == 0 && p.sms > 0 ? p.sms : 10;
+  }();
+  const char* inv = std::getenv("LX_BATCH_INVARIANT");
+  const bool invariant = inv && inv[0] && inv[0] != '0';
+  const char* env = std::getenv("LX_M17_ATTN_SPLIT");
+  const bool split = 2 * T <= cores && !(env && env[0] == '0');
+  const size_t acc_bytes = size_t(T) * kAttnSplit * kHeads * kDh * 4;
+  const size_t ml_bytes = size_t(T) * kAttnSplit * kHeads * 2 * 4;
+  char* part = nullptr;
+  if (split) {
+    part = static_cast<char*>(m17_scratch(stream, kScratchAttention, acc_bytes + ml_bytes));
+    if (!part) return kOutOfMemory;
+  }
   M17AttnArgs a{};
   a.qfull = addr(stream, qfull, size_t(T) * kHeads * kDh * 4);
   a.q_head_norm = addr(stream, q_head_norm, size_t(kDh) * 2);
@@ -288,7 +313,12 @@ int lx_m17_attention(const float* qfull, const void* q_head_norm, float eps, con
   a.horizon = horizon;
   a.top_k = top_k;
   a.eps = eps;
-  return k.launch(stream, a, size1(NSUInteger(T)), size1(512));
+  if (!split) return (invariant ? ranked_k : k).launch(stream, a, size1(NSUInteger(T)), size1(512));
+  a.part_acc = addr_w(stream, part, acc_bytes);
+  a.part_ml = addr_w(stream, part + acc_bytes, ml_bytes);
+  if (int e = split_k.launch(stream, a, size2(NSUInteger(kAttnSplit), NSUInteger(T)), size1(512))) return e;
+  stream_of(stream)->again();
+  return merge_k.launch(stream, a, size2(NSUInteger(kHeads), NSUInteger(T)), size1(NSUInteger(kDh)));
 }
 
 int lx_m17_attn_store(const float* proj, int ld, const void* key, const lx_m17_cache* cache, const lx_m17_step* step,

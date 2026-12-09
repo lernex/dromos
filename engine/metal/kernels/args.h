@@ -699,6 +699,8 @@ struct M17AttnArgs {
   LX_CPTR(float) rope;
   LX_CPTR(int) selected;
   LX_PTR(float) out;
+  LX_PTR(float) part_acc;  // the split form's ranks: [T, kM17AttnSplit, 16, 256] unnormalised outputs
+  LX_PTR(float) part_ml;   // and [T, kM17AttnSplit, 16, 2] their running max and sum
   M17CacheArgs cache;
   M17StepArgs step;
   int horizon, top_k;
