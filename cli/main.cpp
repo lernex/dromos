@@ -36,7 +36,7 @@ void usage() {
   std::fprintf(stderr,
                "usage: dromos <command>\n"
                "  run MODEL [--think on|off] [--context N]  chat in the terminal\n"
-               "  speak --ref FILE --text TEXT [--out WAV]  generate speech with Aura (speak --help)\n"
+               "  speak --text TEXT [--voice NAME]          generate speech with Aura (speak --help)\n"
                "  serve MODEL [--host H] [--port P] [--context N] [--sequences N]\n"
                "                                            the OpenAI API on this machine\n"
                "  pull MODEL                                download a model into the cache\n"

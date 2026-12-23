@@ -28,15 +28,21 @@ dromos serve logos     # the OpenAI API on http://127.0.0.1:8080/v1
 
 ## Speech with Aura
 
-Build from this branch for `dromos speak`. Check `dromos speak --help` to see if your installed binary includes it.
+Generate speech from a preset or a short recording. Use a build with `dromos speak --help`.
+If your binary predates this command, [run Aura directly](https://huggingface.co/Lernex/Aura-1.0-Teacher#generate-speech)
+or build Dromos from source below.
 
 ```bash
+dromos speak --list-voices
+dromos speak --text "Hello there."                      # Evelyn, saved as speech.wav
+dromos speak --voice julian --text "The lighthouse blinked twice, then went dark." --out story.wav
 dromos speak --ref voice.wav --text "[happy] Welcome to Aura!" --out hello.wav
 dromos speak --ref voice.wav --save-voice narrator.safetensors
 dromos speak --voice narrator.safetensors --text "Another take." --out take.wav --offline
 ```
 
-Use 1–12 seconds of clean speech at 44.1 or 48 kHz (WAV or FLAC), with the speaker's permission.
+The 12 presets are Evelyn, Claire, Margaret, Owen, Julian, Eleanor, Nora, Grace, Arthur, Clara, Audrey and Liam.
+Listing them needs no downloads. Use 1–12 seconds of clean speech at 44.1 or 48 kHz (WAV or FLAC), with the speaker's permission.
 The [Aura 1.0 Teacher](https://huggingface.co/Lernex/Aura-1.0-Teacher) Python runtime renders a 44.1 kHz WAV locally.
 The first speech command needs Python 3.10+ with venv (`python3` on macOS/Linux, `python.exe` on Windows).
 It installs the hash-pinned Aura wheel and its dependencies, including PyTorch, in the Dromos cache.
@@ -45,7 +51,8 @@ the Aura wheel already installed to use an existing environment.
 
 Synthesis caches about 2.32 GB of weights on first use. Use `--model-dir DIR` to point to the three local
 safetensors files or `--offline` to block setup and downloads. Speech uses PyTorch on CUDA or CPU, including
-CPU on Macs. The teacher uses BF16 on supported CUDA GPUs and FP32 elsewhere. Director, codec and saved
+CPU by default on Macs. Experimental `--device mps` runs the teacher in BF16 on compatible Apple GPUs.
+The teacher uses BF16 on supported CUDA GPUs and FP32 on CPU. Director, codec and saved
 voices use FP32. Keep voice files private unless you have permission to share them.
 
 

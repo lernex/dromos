@@ -14,16 +14,17 @@ using lx::platform::run_process;
 
 constexpr char kWheel[] =
     "https://huggingface.co/Lernex/Aura-1.0-Teacher/resolve/main/lernex_aura-1.0.0-py3-none-any.whl"
-    "#sha256=3da4e52f59019aa53d37c041487dc595696253cc35e8ef0b6f60bc02f33d760b";
+    "#sha256=3431fb6cd86773c6dbf46f256567a0b55cd3341eade3379595b56fbc54b25ce9";
 
 void help() {
-  std::puts("usage: dromos speak (--ref voice.wav | --voice voice.safetensors) --text TEXT [--out speech.wav]\n"
+  std::puts("usage: dromos speak [--voice NAME | --ref voice.wav] --text TEXT [--out speech.wav]\n"
             "       dromos speak --ref voice.wav --save-voice voice.safetensors\n"
             "Aura 1.0 Teacher generates a 44.1 kHz WAV locally. Use a voice with permission.\n"
             "  --ref FILE          1-12 seconds of speech at 44.1 or 48 kHz (WAV or FLAC)\n"
             "  --save-voice FILE   save reusable FP32 latents from --ref\n"
-            "  --voice FILE        reuse saved latents instead of the reference recording\n"
-            "  --device auto|cpu|cuda   --steps 24   --guidance 1.8   --seed 0   --speed 1.0\n"
+            "  --voice NAME|FILE   preset name (default evelyn) or saved .safetensors voice\n"
+            "  --list-voices       show all 12 presets without downloading anything\n"
+            "  --device auto|cpu|cuda|mps   --steps 24   --guidance 1.8   --seed 0   --speed 1.0\n"
             "  --model-dir DIR     read the three weight files from DIR\n"
             "  --offline           require installed runtime and local weights, no downloads\n"
             "  --force             replace existing output files\n"
@@ -44,7 +45,9 @@ std::string runtime(bool offline) {
   const char* bootstrap = "python3";
 #endif
   const auto ready = root / ".installed";
-  if (fs::is_regular_file(python) && fs::is_regular_file(ready)) return python.string();
+  std::string installed;
+  if (fs::is_regular_file(python) && std::getline(std::ifstream(ready), installed) && installed == kWheel)
+    return python.string();
   if (offline) {
     std::fputs("dromos speak: Aura is not installed. Run once online or set DROMOS_AURA_PYTHON.\n", stderr);
     return {};
@@ -52,7 +55,8 @@ std::string runtime(bool offline) {
 
   std::fprintf(stderr, "Setting up Aura and PyTorch in %s. Synthesis downloads 2.32 GB of weights on first use.\n",
                lx::platform::display(root).c_str());
-  if (run_process({bootstrap, "-I", "-m", "venv", root.string()}) != 0) {
+  if (run_process({bootstrap, "-I", "-m", "venv", root.string()}) != 0 ||
+      !fs::is_regular_file(root / "pyvenv.cfg")) {
     std::fprintf(stderr, "dromos speak: need %s (Python 3.10+ with venv) on PATH or set DROMOS_AURA_PYTHON.\n",
                  bootstrap);
     return {};
@@ -62,14 +66,17 @@ std::string runtime(bool offline) {
     std::fputs("dromos speak: Aura installation failed. Check Python 3.10+ and the connection, then retry.\n", stderr);
     return {};
   }
-  std::ofstream(ready) << kWheel << '\n';
+  if (!(std::ofstream(ready) << kWheel << '\n')) {
+    std::fputs("dromos speak: could not save the runtime marker. Check the Dromos cache permissions.\n", stderr);
+    return {};
+  }
   return python.string();
 }
 }  // namespace
 
 int cmd_speak(int argc, char** argv) {
   std::vector<std::string> args(argv + 1, argv + argc);
-  bool offline = false, source = false, output = false;
+  bool offline = false, output = false;
   for (const auto& arg : args) {
     if (arg == "-h" || arg == "--help") {
       help();
@@ -77,10 +84,24 @@ int cmd_speak(int argc, char** argv) {
     }
     const auto key = arg.substr(0, arg.find('='));
     offline |= key == "--offline";
-    source |= key == "--ref" || key == "--voice";
+    if (arg == "--list-voices") {
+      std::puts("evelyn      Warm storyteller / narrator\n"
+                "claire      Bright expressive storyteller\n"
+                "margaret    Crisp clear audiobook narrator\n"
+                "owen        Bright articulate studio male\n"
+                "julian      Deep warm baritone narrator\n"
+                "eleanor     Poised British studio female\n"
+                "nora        Calm smooth studio female\n"
+                "grace       Classic warm audiobook female\n"
+                "arthur      Warm British studio male\n"
+                "clara       Crisp lively British female\n"
+                "audrey      Expressive dramatic storyteller\n"
+                "liam        Clean balanced studio male");
+      return 0;
+    }
     output |= key == "--text" || key == "--save-voice";
   }
-  if (!source || !output) {
+  if (!output) {
     help();
     return 2;
   }
