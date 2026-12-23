@@ -1,0 +1,62 @@
+name: Aura release voice checks
+on:
+  push:
+    branches: [aura-teacher-speech]
+    paths: ['.github/workflows/aura-voices.yml']
+permissions:
+  contents: read
+jobs:
+  render:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [0, 1, 2]
+    env:
+      OMP_NUM_THREADS: '4'
+      DROMOS_NO_UPDATE_CHECK: '1'
+      HF_HUB_DISABLE_XET: '1'
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Check released archive and CPU runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          url=https://github.com/lernex/dromos/releases/download/v0.4.0
+          file=dromos-linux-x86_64-cpu.tar.gz
+          curl -fsSL --retry 3 "$url/$file" -o "$file"
+          curl -fsSL --retry 3 "$url/SHA256SUMS" | grep " $file$" | sha256sum -c -
+          tar xf "$file"
+          bin/dromos --version | grep 'dromos 0.4.0 '
+          bin/dromos speak --list-voices > names
+          python -m pip install --quiet torch --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install --quiet "https://huggingface.co/Lernex/Aura-1.0-Teacher/resolve/main/lernex_aura-1.0.1-py3-none-any.whl#sha256=f104db572ce23ee41fe622e86a85a37aa3b98eccba7bdb450fb36fcb4cc727d9"
+          echo "DROMOS_AURA_PYTHON=$(which python)" >> "$GITHUB_ENV"
+      - name: Verify both presets and seed control with full quality renders
+        shell: python
+        run: |
+          import subprocess, wave, pathlib, array
+          lines = {"claire": "By the time we reached the coast, the last of the fog had lifted.", "evelyn": "Every summer, my grandmother would leave a bowl of peaches on the windowsill.", "owen": "If you listen closely, you can hear the waves breaking against the rocks.", "margaret": "There was a tiny silver key tucked inside the envelope.", "julian": "The first train leaves at dawn. I'll meet you at the station.", "nora": "[calm] Take a slow breath in, and let your shoulders relax.", "arthur": "It was, without a doubt, the finest cup of tea I had ever tasted.", "eleanor": "The garden was full of roses, and every single one was white.", "liam": "We took the long way home, just to watch the sun go down.", "grace": "I remember the exact moment I first heard that song.", "audrey": "She opened the door, and there he was, standing in the rain.", "clara": "I thought you said you couldn't dance. Look at you go!"}
+          names = [line.split()[0] for line in open("names")]
+          assert set(names) == set(lines)
+          pathlib.Path("renders").mkdir()
+          for seed in [42, 77]:
+              for name in list(lines)[${{ matrix.group }}::3]:
+                  f = f"renders/{name}-{seed}.wav"
+                  subprocess.run(["bin/dromos", "speak", "--device", "cpu", "--voice", name, "--text", lines[name], "--steps", "24", "--seed", str(seed), "--out", f], check=True)
+                  with wave.open(f) as w:
+                      assert w.getframerate()==44100 and w.getnchannels()==1 and w.getsampwidth()==2
+                      assert 44100 < w.getnframes() < 441000
+                      samples = array.array('h',w.readframes(w.getnframes()))
+                      assert max(samples)>500 and min(samples)<-500
+                  if seed==77:
+                      assert pathlib.Path(f).read_bytes()!=pathlib.Path(f"renders/{name}-42.wav").read_bytes()
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: voice-check-${{ matrix.group }}
+          path: renders/*.wav
+          retention-days: 2
