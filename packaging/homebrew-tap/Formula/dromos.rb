@@ -6,9 +6,9 @@
 class Dromos < Formula
   desc "Local Metis inference and Aura speech on Apple silicon"
   homepage "https://github.com/lernex/dromos"
-  url "https://github.com/lernex/dromos/releases/download/v0.4.0/dromos-darwin-arm64.tar.gz"
-  version "0.4.0"
-  sha256 "ba6f5088551081137cfb501135264511da11b1137011b5e7620619cc3796894c"
+  url "https://github.com/lernex/dromos/releases/download/v0.4.1/dromos-darwin-arm64.tar.gz"
+  version "0.4.1"
+  sha256 "71e68a1bd85f924e89e61df81ba5bed704af5dcd9889d319e11654818eb022c5"
   license "Apache-2.0"
 
   depends_on arch: :arm64
