@@ -12,9 +12,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        group: [0, 1, 2]
+        group: [2]
     env:
       OMP_NUM_THREADS: '4'
+      PIP_DEFAULT_TIMEOUT: '120'
+      PIP_RETRIES: '7'
       DROMOS_NO_UPDATE_CHECK: '1'
       HF_HUB_DISABLE_XET: '1'
     steps:
