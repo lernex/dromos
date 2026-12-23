@@ -27,6 +27,7 @@ int cmd_weights(int argc, char** argv);
 int cmd_prefill(int argc, char** argv);
 int cmd_ngram(int argc, char** argv);
 int cmd_update(int argc, char** argv);
+int cmd_speak(int argc, char** argv);
 int cmd_vision(int argc, char** argv);
 
 namespace {
@@ -35,6 +36,7 @@ void usage() {
   std::fprintf(stderr,
                "usage: dromos <command>\n"
                "  run MODEL [--think on|off] [--context N]  chat in the terminal\n"
+               "  speak --ref FILE --text TEXT [--out WAV]  generate speech with Aura (speak --help)\n"
                "  serve MODEL [--host H] [--port P] [--context N] [--sequences N]\n"
                "                                            the OpenAI API on this machine\n"
                "  pull MODEL                                download a model into the cache\n"
@@ -92,6 +94,7 @@ int main(int argc, char** argv) {
     if (!std::strcmp(cmd, "tune")) return cmd_tune(argc - 1, argv + 1);
     if (!std::strcmp(cmd, "bench")) return cmd_bench(argc - 1, argv + 1);
     if (!std::strcmp(cmd, "run")) return cmd_run(argc - 1, argv + 1);
+    if (!std::strcmp(cmd, "speak")) return cmd_speak(argc - 1, argv + 1);
     if (!std::strcmp(cmd, "serve")) return cmd_serve(argc - 1, argv + 1);
     if (!std::strcmp(cmd, "pull")) return cmd_pull(argc - 1, argv + 1);
     if (!std::strcmp(cmd, "list")) return cmd_list(argc - 1, argv + 1);

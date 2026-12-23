@@ -26,6 +26,29 @@ dromos run praxis      # chat in the terminal (downloads the model the first tim
 dromos serve logos     # the OpenAI API on http://127.0.0.1:8080/v1
 ```
 
+## Speech with Aura
+
+Build from this branch for `dromos speak`. Check `dromos speak --help` to see if your installed binary includes it.
+
+```bash
+dromos speak --ref voice.wav --text "[happy] Welcome to Aura!" --out hello.wav
+dromos speak --ref voice.wav --save-voice narrator.safetensors
+dromos speak --voice narrator.safetensors --text "Another take." --out take.wav --offline
+```
+
+Use 1–12 seconds of clean speech at 44.1 or 48 kHz (WAV or FLAC), with the speaker's permission.
+The [Aura 1.0 Teacher](https://huggingface.co/Lernex/Aura-1.0-Teacher) Python runtime renders a 44.1 kHz WAV locally.
+The first speech command needs Python 3.10+ with venv (`python3` on macOS/Linux, `python.exe` on Windows).
+It installs the hash-pinned Aura wheel and its dependencies, including PyTorch, in the Dromos cache.
+Metis commands don't need Python or these packages. Set `DROMOS_AURA_PYTHON` to a Python executable with
+the Aura wheel already installed to use an existing environment.
+
+Synthesis caches about 2.32 GB of weights on first use. Use `--model-dir DIR` to point to the three local
+safetensors files or `--offline` to block setup and downloads. Speech uses PyTorch on CUDA or CPU, including
+CPU on Macs. The teacher uses BF16 on supported CUDA GPUs and FP32 elsewhere. Director, codec and saved
+voices use FP32. Keep voice files private unless you have permission to share them.
+
+
 ## Build from source
 
 ```bash
