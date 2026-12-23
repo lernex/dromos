@@ -12,12 +12,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: windows-2022
-            asset: dromos-windows-x86_64-cpu
+          - os: macos-15
+            asset: dromos-darwin-arm64
     runs-on: ${{ matrix.os }}
-    defaults:
-      run:
-        shell: bash
     timeout-minutes: 25
     steps:
       - uses: actions/setup-python@v5
@@ -30,7 +27,7 @@ jobs:
           github-token: ${{ github.token }}
       - name: Check release binary and voice catalog
         run: |
-          if [[ "$RUNNER_OS" == Windows ]]; then python -m zipfile -e "${{ matrix.asset }}.zip" .; else tar xzf "${{ matrix.asset }}.tar.gz"; fi
+          tar xzf "${{ matrix.asset }}.tar.gz"
           bin/dromos --version | grep '0.4.0 .*caca7be'
           bin/dromos speak --list-voices | tee voices.txt
           test "$(wc -l < voices.txt)" -eq 12
@@ -44,7 +41,7 @@ jobs:
           bin/dromos speak --offline --ref first.wav --save-voice local.safetensors
           bin/dromos speak --offline --voice local.safetensors --text 'Hello there.' --steps 3 --out second.wav
           bin/dromos speak --offline --text 'A third take.' --steps 3 --out third.wav
-          python - <<'PY'
+          python3 - <<'PY'
           import array, wave
           for name in ['first.wav', 'second.wav', 'third.wav']:
               with wave.open(name) as w:
