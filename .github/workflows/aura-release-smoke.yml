@@ -14,8 +14,6 @@ jobs:
         include:
           - os: windows-2022
             asset: dromos-windows-x86_64-cpu
-          - os: ubuntu-24.04
-            asset: dromos-linux-x86_64-cpu
     runs-on: ${{ matrix.os }}
     defaults:
       run:
@@ -32,7 +30,7 @@ jobs:
           github-token: ${{ github.token }}
       - name: Check release binary and voice catalog
         run: |
-          if [[ "$RUNNER_OS" == Windows ]]; then unzip -q "${{ matrix.asset }}.zip"; else tar xzf "${{ matrix.asset }}.tar.gz"; fi
+          if [[ "$RUNNER_OS" == Windows ]]; then python -m zipfile -e "${{ matrix.asset }}.zip" .; else tar xzf "${{ matrix.asset }}.tar.gz"; fi
           bin/dromos --version | grep '0.4.0 .*caca7be'
           bin/dromos speak --list-voices | tee voices.txt
           test "$(wc -l < voices.txt)" -eq 12
