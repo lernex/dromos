@@ -1,0 +1,36 @@
+name: Check public Aura downloads
+on:
+  push:
+    branches: [aura-teacher-speech]
+    paths: ['.github/workflows/aura-media.yml']
+permissions:
+  contents: read
+jobs:
+  media:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - name: Verify the wheel and every model card example without credentials
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > checksums <<'EOF'
+          9ca4fa0eece5954ef43076e2d895947ec6cc63537f834e73520f44318321d98f  aura-teacher.png
+          1a180d30c10eb074eaa58fe7f29d20bb7aa7fbf7b0230453c1e172dce81688fe  demo-arthur.wav
+          3d1c8a33a5bd46ffab50fbd5e8d4052a5b4165285eeee12975eb0725c7cb48c5  demo-audrey.wav
+          fe642f1b720144a3c66bd6bf561ea02ffd6e4be1b61aae8202d0a8ee52c9dd7c  demo-claire.wav
+          d4b363cdd2deaa0a29b81c30c96155b7798b69eee8dd6aeeca5e933095f0411b  demo-clara.wav
+          092a5d332ae33317bc81fef9da75d3dc574ef81591c33af5fb6053aff4140f4c  demo-eleanor.wav
+          7db46ed58d3f9c793147884787fa20c197fa8c5e4d9ceebd1ac267e77d672ed8  demo-evelyn.wav
+          b184e0efbeeb69c8d50acec0e4b474d4cef1b7322ac278b787eadd4daddf0e38  demo-grace.wav
+          e0ba0404f48245f628b7f888aa3461a609b83f76bb3c8f50fbd8a88f8ab222f1  demo-julian.wav
+          e0af661d10141f0395970229433976cbc7e3bf3f6e9f8a2d51d1953376891c48  demo-laugh.wav
+          d2db7e366e1a3da43ec2248b071d5d2e632428f0bf1eb9204e11636d827948c5  demo-liam.wav
+          31922f1ffef2f1b1ff61eaa90fbebf07bce8192b69a40b709df65344e52f8eb4  demo-margaret.wav
+          d4f884068e94d44d3617b857e539746a12c30a429bd9e9bf8c3514567c4fcb58  demo-nora.wav
+          8f60df6b82ec53fe84da2f8a25bba5d4b8865b2be387797a8e9d4c33e8e56cad  demo-owen.wav
+          0cad2c8137ddb23d8a49d39f2dec12c3d0c88a6126ad348290bd69de07c87d5e  demo-whisper.wav
+          c5565fc2fad4300ab6f831e43fa865015abe7f7c2a37a2a2b55e56a6cec61045  lernex_aura-1.0.2-py3-none-any.whl
+          EOF
+          awk '{print $2}' checksums | xargs -P 4 -n1 bash -c 'curl -fsSL --connect-timeout 15 --max-time 90 --retry 2 -o "$1" "https://huggingface.co/Lernex/Aura-1.0-Teacher/resolve/main/$1" || echo "Download failed for $1"' _
+          sha256sum -c checksums
