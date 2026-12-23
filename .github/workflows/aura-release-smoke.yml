@@ -12,9 +12,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-15
-            asset: dromos-darwin-arm64
+          - os: windows-2022
+            asset: dromos-windows-x86_64-cpu
+          - os: ubuntu-24.04
+            asset: dromos-linux-x86_64-cpu
     runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
     timeout-minutes: 25
     steps:
       - uses: actions/setup-python@v5
@@ -23,12 +28,12 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: ${{ matrix.asset }}
-          run-id: 51271825612
+          run-id: 51274129094
           github-token: ${{ github.token }}
       - name: Check release binary and voice catalog
         run: |
-          tar xzf "${{ matrix.asset }}.tar.gz"
-          bin/dromos --version | grep '0.4.0 .*bdef59a'
+          if [[ "$RUNNER_OS" == Windows ]]; then unzip -q "${{ matrix.asset }}.zip"; else tar xzf "${{ matrix.asset }}.tar.gz"; fi
+          bin/dromos --version | grep '0.4.0 .*caca7be'
           bin/dromos speak --list-voices | tee voices.txt
           test "$(wc -l < voices.txt)" -eq 12
       - name: Install from the public model and render, then clone offline
@@ -36,29 +41,12 @@ jobs:
           HF_HOME: ${{ runner.temp }}/hf
           OMP_NUM_THREADS: '3'
         run: |
-          export DROMOS_AURA_PYTHON="$(which python3)"
-          python3 -m pip install -q "https://huggingface.co/Lernex/Aura-1.0-Teacher/resolve/main/lernex_aura-1.0.0-py3-none-any.whl#sha256=3431fb6cd86773c6dbf46f256567a0b55cd3341eade3379595b56fbc54b25ce9"
-          cat > check.py <<'PY'
-          import torch, os
-          from aura import release
-          import numpy as np
-          if os.environ.get("NO_MKLDNN"):
-              torch.backends.mkldnn.enabled=False
-          print(torch.__version__, torch.backends.mkldnn.enabled,flush=True)
-          m=release.load()
-          z=release.preset("claire")
-          y=release.synthesize(m, "Welcome to Aura.", z, steps=3)
-          print("audio",len(y),np.std(y))
-          release.write_wav("check.wav",y)
-          PY
-          python3 check.py || NO_MKLDNN=1 python3 check.py || echo "Testing pinned version below"
-          python3 -m pip install -q "torch==2.11.0"
           bin/dromos speak --voice claire --text 'Welcome to Aura.' --steps 3 --out first.wav
           export HF_HUB_OFFLINE=1
           bin/dromos speak --offline --ref first.wav --save-voice local.safetensors
           bin/dromos speak --offline --voice local.safetensors --text 'Hello there.' --steps 3 --out second.wav
           bin/dromos speak --offline --text 'A third take.' --steps 3 --out third.wav
-          python3 - <<'PY'
+          python - <<'PY'
           import array, wave
           for name in ['first.wav', 'second.wav', 'third.wav']:
               with wave.open(name) as w:
