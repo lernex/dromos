@@ -13,8 +13,8 @@ namespace fs = std::filesystem;
 using lx::platform::run_process;
 
 constexpr char kWheel[] =
-    "https://huggingface.co/Lernex/Aura-1.0-Teacher/resolve/main/lernex_aura-1.0.0-py3-none-any.whl"
-    "#sha256=3431fb6cd86773c6dbf46f256567a0b55cd3341eade3379595b56fbc54b25ce9";
+    "https://huggingface.co/Lernex/Aura-1.0-Teacher/resolve/main/lernex_aura-1.0.1-py3-none-any.whl"
+    "#sha256=f104db572ce23ee41fe622e86a85a37aa3b98eccba7bdb450fb36fcb4cc727d9";
 
 void help() {
   std::puts("usage: dromos speak [--voice NAME | --ref voice.wav] --text TEXT [--out speech.wav]\n"
@@ -36,7 +36,7 @@ std::string runtime(bool offline) {
   const char* custom = std::getenv("DROMOS_AURA_PYTHON");
   if (custom && *custom) return custom;
 
-  const auto root = lx::platform::cache_root() / "speech" / "aura-1.0.0";
+  const auto root = lx::platform::cache_root() / "speech" / "aura-1.0.1";
 #if defined(_WIN32)
   const auto python = root / "Scripts" / "python.exe";
   const char* bootstrap = "python.exe";
