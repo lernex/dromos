@@ -7,14 +7,19 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "dromos"
 dynamic = ["version", "dependencies"]
-description = "Dromos, Lernex's inference engine for the Metis models: the dromos command, run locally."
-readme = { text = """Dromos, Lernex's inference engine for the Metis models, run on your own machine.
+description = "Dromos, Lernex's inference engine for Metis and Aura: the dromos command, run locally."
+readme = { text = """Dromos, Lernex's inference engine for Metis and Aura, run on your own machine.
 
     pip install dromos
+    dromos speak --voice julian --text "Hello there." --out hello.wav
+    dromos speak --list-voices
     dromos run praxis       chat in the terminal
     dromos serve logos      the OpenAI API on this machine
 
-The engine picks its backend when it starts: CUDA on an NVIDIA GPU (Linux x86_64 and Windows x64; the CUDA runtime
+Aura speech requires Python 3.10+ with venv. The first render installs PyTorch and downloads 2.32 GB of model weights.
+See https://huggingface.co/Lernex/Aura-1.0-Teacher for audio samples, voice cloning and offline use.
+
+For Metis, the engine picks its backend when it starts: CUDA on an NVIDIA GPU (Linux x86_64 and Windows x64; the CUDA runtime
 comes from NVIDIA's own wheels, which this package installs), Metal on Apple silicon (macOS 14 or later), and the CPU
 otherwise.
 """, content-type = "text/plain" }

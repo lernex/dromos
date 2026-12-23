@@ -28,7 +28,7 @@ export PROMPT='[calm] Say "$HOME" & $(echo test) literally.'
 speak=("$bin" speak --ref "my voice.wav" --text "$PROMPT")
 "$bin" speak --help | grep -q 'Aura 1.0 Teacher'
 test "$("$bin" speak --list-voices | wc -l)" -eq 12
-"$bin" speak --list-voices | grep -q claire
+"$bin" speak --list-voices | grep -q "^cole .*claire"
 if "${speak[@]}" --offline; then exit 1; fi
 test ! -e "$LOG"
 "${speak[@]}"

@@ -13,8 +13,8 @@ namespace fs = std::filesystem;
 using lx::platform::run_process;
 
 constexpr char kWheel[] =
-    "https://huggingface.co/Lernex/Aura-1.0-Teacher/resolve/main/lernex_aura-1.0.1-py3-none-any.whl"
-    "#sha256=f104db572ce23ee41fe622e86a85a37aa3b98eccba7bdb450fb36fcb4cc727d9";
+    "https://huggingface.co/Lernex/Aura-1.0-Teacher/resolve/main/lernex_aura-1.0.2-py3-none-any.whl"
+    "#sha256=c5565fc2fad4300ab6f831e43fa865015abe7f7c2a37a2a2b55e56a6cec61045";
 
 void help() {
   std::puts("usage: dromos speak [--voice NAME | --ref voice.wav] --text TEXT [--out speech.wav]\n"
@@ -36,7 +36,7 @@ std::string runtime(bool offline) {
   const char* custom = std::getenv("DROMOS_AURA_PYTHON");
   if (custom && *custom) return custom;
 
-  const auto root = lx::platform::cache_root() / "speech" / "aura-1.0.1";
+  const auto root = lx::platform::cache_root() / "speech" / "aura-1.0.2";
 #if defined(_WIN32)
   const auto python = root / "Scripts" / "python.exe";
   const char* bootstrap = "python.exe";
@@ -62,7 +62,7 @@ std::string runtime(bool offline) {
     return {};
   }
   if (run_process({python.string(), "-I", "-m", "pip", "--isolated", "install", "--disable-pip-version-check",
-                   kWheel}) != 0) {
+                   "--timeout", "120", kWheel}) != 0) {
     std::fputs("dromos speak: Aura installation failed. Check Python 3.10+ and the connection, then retry.\n", stderr);
     return {};
   }
@@ -86,7 +86,7 @@ int cmd_speak(int argc, char** argv) {
     offline |= key == "--offline";
     if (arg == "--list-voices") {
       std::puts("evelyn      Warm storyteller / narrator\n"
-                "claire      Bright expressive storyteller\n"
+                "cole        Low, measured storytelling (alias: claire)\n"
                 "margaret    Crisp clear audiobook narrator\n"
                 "owen        Bright articulate studio male\n"
                 "julian      Deep warm baritone narrator\n"

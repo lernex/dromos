@@ -28,7 +28,7 @@ dromos serve logos     # the OpenAI API on http://127.0.0.1:8080/v1
 
 ## Speech with Aura
 
-Generate speech from a preset or a short recording. Use a build with `dromos speak --help`.
+Generate speech from a preset or a short recording with Dromos 0.4.0 or newer.
 If your binary predates this command, [run Aura directly](https://huggingface.co/Lernex/Aura-1.0-Teacher#generate-speech)
 or build Dromos from source below.
 
@@ -41,7 +41,8 @@ dromos speak --ref voice.wav --save-voice narrator.safetensors
 dromos speak --voice narrator.safetensors --text "Another take." --out take.wav --offline
 ```
 
-The 12 presets are Evelyn, Claire, Margaret, Owen, Julian, Eleanor, Nora, Grace, Arthur, Clara, Audrey and Liam.
+The 12 presets are Evelyn, Cole, Margaret, Owen, Julian, Eleanor, Nora, Grace, Arthur, Clara, Audrey and Liam.
+Listen to [all twelve voices](https://huggingface.co/Lernex/Aura-1.0-Teacher#voice-directory). Cole uses the same voice as `claire`, which remains an alias. On Dromos 0.4.0 use `--voice claire`.
 Listing them needs no downloads. Use 1–12 seconds of clean speech at 44.1 or 48 kHz (WAV or FLAC), with the speaker's permission.
 The [Aura 1.0 Teacher](https://huggingface.co/Lernex/Aura-1.0-Teacher) Python runtime renders a 44.1 kHz WAV locally.
 The first speech command needs Python 3.10+ with venv (`python3` on macOS/Linux, `python.exe` on Windows).
